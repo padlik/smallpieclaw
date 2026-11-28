@@ -1,0 +1,129 @@
+# Synthetic example configuration for the model-config helper tests.
+# All values are fake; no real tokens, hosts or paths.
+
+[telegram]
+bot_token = "env:EXAMPLE_BOT_TOKEN"
+allowed_users = [1001, 1002]
+
+[agent]
+# migration: agent.max_retries and agent.retry_delay are now agent-wide; missing values were copied from the old main model's effective settings.
+name = "example-agent"
+# migration: agent.default_model was removed; select the active model with /models.
+# --- BEGIN deprecated: agent.default_model ---
+# default_model   = "example-chat:cloud"   # main model
+# --- END deprecated: agent.default_model ---
+# migration: agent.fallback_models was removed; fallback models no longer exist.
+# --- BEGIN deprecated: agent.fallback_models ---
+# fallback_models = [
+#     "example-small:cloud",
+    # "example-old:cloud",
+# ]
+# --- END deprecated: agent.fallback_models ---
+# migration: agent.ctx_max_tokens was removed and is not converted: its meaning differs from agent.compaction_threshold_tokens (estimated input tokens before compaction, default 60000); set that field if you need another value.
+# --- BEGIN deprecated: agent.ctx_max_tokens ---
+# ctx_max_tokens = 32000
+# --- END deprecated: agent.ctx_max_tokens ---
+max_retries = 3
+retry_delay = 2
+
+# migration: legacy provider-default tables are disabled; the generated [providers.<id>] connections carry their connection settings.
+# --- BEGIN deprecated: providers ---
+# [providers.ollama]
+# api_key = "env:EXAMPLE_OLLAMA_KEY"
+# base_url = "https://ollama.com"
+# request_timeout = 90
+# --- END deprecated: providers ---
+
+[providers.ollama]
+type = "ollama"
+api_key = "env:EXAMPLE_OLLAMA_KEY"
+base_url = "https://ollama.com"
+request_timeout = 90
+
+# --- BEGIN deprecated: providers ---
+# [providers.openai]
+# api_key = "env:EXAMPLE_OPENAI_KEY"
+# base_url = "https://api.example-openai.test/v1"
+# --- END deprecated: providers ---
+
+[providers.openai]
+type = "openai"
+api_key = "env:EXAMPLE_OPENAI_KEY"
+base_url = "https://api.example-openai.test/v1"
+request_timeout = 120
+
+# --- chat models -------------------------------------------------------
+# migration: [[models]] was removed: name, provider, model, max_tokens, temperature, top_p, vision, reasoning, aliases, context_window, max_retries and retry_delay are not connection fields; connections are [providers.<id>] and models are selected with /models.
+# --- BEGIN deprecated: models ---
+# [[models]]
+# name = "Example Chat"
+# provider = "ollama"
+# model = "example-chat:cloud"
+# max_tokens = 8192
+# temperature = 0.4
+# aliases = ["chat", "main"]
+# --- END deprecated: models ---
+
+# --- BEGIN deprecated: models ---
+# [[models]]
+# name = "Example Small"
+# provider = "ollama"
+# model = "example-small:cloud"
+# vision = true
+# --- END deprecated: models ---
+
+# --- BEGIN deprecated: models ---
+# [[models]]
+# name = "Example GPT"
+# provider = "openai"
+# model = "example-gpt"
+# reasoning = true
+# description = """
+# [agent]
+# Long text that merely looks like a header.
+# """
+# --- END deprecated: models ---
+
+[embeddings]
+provider = "openai"
+model = "example-embedding"
+base_url = "https://api.example-openai.test/v1"
+api_key = "env:EXAMPLE_OPENAI_KEY"
+
+[graph_memory]
+enabled = true
+# migration: graph_memory.extraction_model was replaced by the reconstructed value that follows.
+# --- BEGIN deprecated: graph_memory.extraction_model ---
+# extraction_model = "chat"   # resolved through an alias
+# --- END deprecated: graph_memory.extraction_model ---
+extraction_model = "example-chat:cloud"
+max_entities = 25
+extraction_provider = "ollama"
+extraction_base_url = "https://ollama.com"
+extraction_api_key = "env:EXAMPLE_OLLAMA_KEY"
+
+# MCP servers -------------------------------------------------------------
+[[mcp_servers]]
+name = "files"
+transport = "stdio"
+command = "example-mcp-files"
+args = ["--root", "/srv/example"]
+
+[mcp_servers.env]
+EXAMPLE_TOKEN = "sec:EXAMPLE_MCP_TOKEN"
+
+[[mcp_servers]]
+name = "remote"
+transport = "http"
+url = "https://mcp.example.test/mcp"
+
+[mcp_servers.oauth]
+client_id = "example-client"
+client_secret = "sec:EXAMPLE_OAUTH_SECRET"
+redirect_uri = "https://callback.example.test/oauth"
+scope = "read write"
+cert_path = "/example/certs/client.pem"   # fake path
+key_path = "/example/certs/client.key"
+
+# [[mcp_servers]]
+# name = "disabled-example"

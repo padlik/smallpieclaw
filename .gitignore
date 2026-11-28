@@ -272,3 +272,8 @@ opencode.json
 
 #Codegraph
 .codegraph/
+
+# Private local config copies for manual migrate_model_config experiments
+/docs/config.toml
+/docs/.config.toml.swp
+/docs/config.new.toml

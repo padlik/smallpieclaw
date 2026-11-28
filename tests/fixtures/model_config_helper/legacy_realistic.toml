@@ -1,0 +1,85 @@
+# Synthetic example configuration for the model-config helper tests.
+# All values are fake; no real tokens, hosts or paths.
+
+[telegram]
+bot_token = "env:EXAMPLE_BOT_TOKEN"
+allowed_users = [1001, 1002]
+
+[agent]
+name = "example-agent"
+default_model   = "example-chat:cloud"   # main model
+fallback_models = [
+    "example-small:cloud",
+    # "example-old:cloud",
+]
+ctx_max_tokens = 32000
+max_retries = 3
+
+[providers.ollama]
+api_key = "env:EXAMPLE_OLLAMA_KEY"
+base_url = "https://ollama.com"
+request_timeout = 90
+
+[providers.openai]
+api_key = "env:EXAMPLE_OPENAI_KEY"
+base_url = "https://api.example-openai.test/v1"
+
+# --- chat models -------------------------------------------------------
+[[models]]
+name = "Example Chat"
+provider = "ollama"
+model = "example-chat:cloud"
+max_tokens = 8192
+temperature = 0.4
+aliases = ["chat", "main"]
+
+[[models]]
+name = "Example Small"
+provider = "ollama"
+model = "example-small:cloud"
+vision = true
+
+[[models]]
+name = "Example GPT"
+provider = "openai"
+model = "example-gpt"
+reasoning = true
+description = """
+[agent]
+Long text that merely looks like a header.
+"""
+
+[embeddings]
+provider = "openai"
+model = "example-embedding"
+
+[graph_memory]
+enabled = true
+extraction_model = "chat"   # resolved through an alias
+max_entities = 25
+
+# MCP servers -------------------------------------------------------------
+[[mcp_servers]]
+name = "files"
+transport = "stdio"
+command = "example-mcp-files"
+args = ["--root", "/srv/example"]
+
+[mcp_servers.env]
+EXAMPLE_TOKEN = "sec:EXAMPLE_MCP_TOKEN"
+
+[[mcp_servers]]
+name = "remote"
+transport = "http"
+url = "https://mcp.example.test/mcp"
+
+[mcp_servers.oauth]
+client_id = "example-client"
+client_secret = "sec:EXAMPLE_OAUTH_SECRET"
+redirect_uri = "https://callback.example.test/oauth"
+scope = "read write"
+cert_path = "/example/certs/client.pem"   # fake path
+key_path = "/example/certs/client.key"
+
+# [[mcp_servers]]
+# name = "disabled-example"

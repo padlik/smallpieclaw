@@ -125,7 +125,7 @@ If any field is missing, blank, not a string, or invalid, the bot still starts a
 
 ### Obsolete model configuration is rejected
 
-There is no model-configuration migration tool, and nothing is converted or ignored. Two different things happen depending on the file.
+The daemon does not convert old model configuration. An optional standalone helper can print suggestions for manual review (see below); startup validation stays unchanged. Two different things happen depending on the file.
 
 #### `config.toml`: startup errors
 
@@ -149,10 +149,18 @@ Error messages never print the rejected values. Old files that may still sit on 
 
 **Removed in this release (no compatibility wrappers):** a leftover `models-config.toml` is ignored and left untouched on disk — choose a model with `/models` (you may delete the file yourself); `agent.diagnose_empty_responses` is rejected at startup, so remove the key (empty-response diagnostics were removed; empty replies are still classified and retried as before); and the internal `chat_with_fallback` / `chat_with_tools_fallback` aliases, `ModelSettings`, the graph helper chain (`prepare_backfill_prerequisites`, `resolve_graph_prerequisites`, `ModelRegistry.resolve_graph_model`) and the provider retry stubs no longer exist, with no replacements other than `chat`, `chat_with_tools` and `resolve_graph_startup`. Explicit `[graph_memory]` extraction settings are unchanged.
 
-Nothing is migrated for you. Do this with the agent stopped:
+Nothing is activated or overwritten for you. Do this with the agent stopped:
 
 1. **Back up** (copy, do not move) `config.toml`, `scheduler.toml`, `models-config.toml`, the state-directory `scheduler_jobs.json` (if present) and `model-selection.toml` (if present).
-2. **Transcribe `config.toml` by hand.** For each distinct account in the old `[[models]]` entries add one `[providers.<id>]` with only `type`, `api_key` (keep your `env:`/`sec:` reference), `base_url` and `request_timeout`; delete the `[[models]]` tables and the obsolete `[agent]` keys above. Move retry settings to `[agent] max_retries`/`retry_delay`. Set `agent.compaction_threshold_tokens` yourself (an estimated-input token count, not a model limit) and, if you use Anthropic, `agent.required_output_cap_tokens`. Give `[embeddings]` its four fields and, for graph memory, the four `extraction_*` fields — neither inherits from the old model entries.
+2. **Prepare and review `config.toml`.** Optionally run `python migrate_model_config.py` from the directory containing the old `config.toml`, with no arguments. It reads only that configuration file and prints suggested TOML to stdout; it does not write files, resolve environment/vault references, access the network, or change selection/cache state. To save the suggestion separately, use `python migrate_model_config.py > config.new.toml`. **Never redirect onto the input `config.toml`: the shell would truncate it before the helper reads it. Stdout can contain secrets**, so review/store it privately.
+
+   The helper exits with an error if stdout points to the input file, including through a hard link or symlink, instead of writing the suggestion there. This also rejects append redirection (`>> config.toml`), but cannot restore data already truncated by the shell's `>` redirection.
+
+   The helper targets the pre-catalog `[[models]]` format and reconstructs distinct provider connections and explicit embeddings/graph extraction settings. It keeps original lines in order, including comments, indentation, blank lines and unrelated sections such as MCP definitions. Deprecated or superseded statements stay in place as comments inside explanatory `BEGIN`/`END` blocks; replacements appear nearby. Generated connections are grouped immediately after the commented original provider section, or before the first deprecated model block if that provider section was absent. Missing fields are added to the relevant section; wholly absent sections are appended.
+
+   **Commented-out originals can still contain secrets.** They are retained for review, not redacted. Newly generated explanations identify fields without repeating their values. Review every warning and edit as needed before manually adopting the suggestion; it is not a guarantee that providers or auxiliary services will work. Current-shape input passes through exactly unchanged, including comments and formatting, without cleanup or runtime validation. The helper does not process `scheduler.toml` or retired files.
+
+   Alternatively, transcribe by hand: for each distinct account add one `[providers.<id>]` with only `type`, `api_key` (keep your `env:`/`sec:` reference), `base_url` and `request_timeout`; delete the `[[models]]` tables and obsolete keys above. Move retries to `[agent] max_retries`/`retry_delay`. Review `agent.compaction_threshold_tokens` yourself (default 60000 estimated input tokens, not the old model context limit) and, if you use Anthropic, `agent.required_output_cap_tokens`. Give `[embeddings]` its four fields and graph memory its four `extraction_*` fields — neither inherits from chat configuration at runtime.
 3. **Transcribe jobs.** In `scheduler.toml` remove `fallback_models`, rewrite `daily`/`interval` schedules as `cron` or `once` and delete the old `time`, `hours` and `minutes` fields (leaving any of them behind keeps the job invalid even next to `cron`), and change any job `model` to `<connection-id>/<upstream-id>` (or delete it to inherit the Main selection). Recreate any job you still need from `scheduler_jobs.json` as a `cron`/`once` job.
 4. **Restart**, then use `/models` (Refresh first if the cache is empty) and press a button to choose a model. Until you do, only the unsaved automatic choice may be active.
 
