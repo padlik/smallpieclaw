@@ -1578,9 +1578,9 @@ _PROVIDER_EXPECTED = {
     'unknown-field': ('ERR', 'providers.a.temperature is unsupported; a provider connection accepts only type, api_key, base_url and request_timeout (model selection and generation settings are not connection fields)'),
     'api_key_file': ('ERR', 'providers.a.api_key_file is unsupported; configure the credential source at providers.a.api_key'),
     'retry-field': ('ERR', 'providers.a.max_retries is unsupported; a provider connection accepts only type, api_key, base_url and request_timeout (retries are configured under [agent] max_retries/retry_delay)'),
-    'type-missing': ('ERR', 'providers.a.type must be one of: openai, openrouter, anthropic, google, ollama'),
-    'type-nonstr': ('ERR', 'providers.a.type must be one of: openai, openrouter, anthropic, google, ollama'),
-    'type-unsupported': ('ERR', 'providers.a.type must be one of: openai, openrouter, anthropic, google, ollama'),
+    'type-missing': ('ERR', 'providers.a.type must be one of: openai, anthropic, google, ollama'),
+    'type-nonstr': ('ERR', 'providers.a.type must be one of: openai, anthropic, google, ollama'),
+    'type-unsupported': ('ERR', 'providers.a.type must be one of: openai, anthropic, google, ollama'),
     'key-nonstr': ('ERR', 'providers.a.api_key must be a string'),
     'url-nonstr': ('ERR', 'providers.a.base_url must be a string'),
     'url-bad': ('ERR', 'providers.a.base_url must be a valid HTTP(S) URL'),
@@ -1598,7 +1598,7 @@ _PROVIDER_EXPECTED = {
     'env-url': ('ERR', 'providers.a.base_url must be a valid HTTP(S) URL'),
     'deferred-ref': ('OK', {'a': ['openai', 'env:NOT_SET_ANYWHERE', '', 120]}),
     'mixed-first': ('ERR', "'models' / [[models]] is no longer supported; configure [providers.<connection-id>] and select a discovered model with /models"),
-    'mixed-struct-before-sec': ('ERR', 'providers.a.type must be one of: openai, openrouter, anthropic, google, ollama'),
+    'mixed-struct-before-sec': ('ERR', 'providers.a.type must be one of: openai, anthropic, google, ollama'),
     'legacy-models': ('ERR', "'models' / [[models]] is no longer supported; configure [providers.<connection-id>] and select a discovered model with /models"),
 }
 

@@ -44,7 +44,7 @@ def test_native_tool_definition_payload_is_not_projected_or_duplicated() -> None
         ModelMetadata(context_tokens=8192, output_tokens=2048, tool_calling=True),
     )
     connection = ResolvedProviderConnection(
-        "p", "openrouter", "https://router.example.test/prefix/api/v1", 22, "fake-key"
+        "p", "openai", "https://router.example.test/prefix/api/v1", 22, "fake-key"
     )
     client = LLMClient(
         RunModel(model, connection, 4, 2),

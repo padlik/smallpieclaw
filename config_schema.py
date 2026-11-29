@@ -375,7 +375,7 @@ class ProviderConfig:
     """A named provider connection with an unresolved credential source."""
 
     name: str
-    type: Literal["openai", "openrouter", "anthropic", "google", "ollama"]
+    type: Literal["openai", "anthropic", "google", "ollama"]
     api_key: str = field(default="", repr=False)
     base_url: str = field(default="", repr=False)
     request_timeout: int | float = 120
@@ -386,7 +386,7 @@ class ResolvedProviderConnection:
     """Runtime-only provider transport and credential for one connection."""
 
     provider_id: str
-    adapter: Literal["openai", "openrouter", "anthropic", "google", "ollama"]
+    adapter: Literal["openai", "anthropic", "google", "ollama"]
     base_url: str = field(repr=False)
     request_timeout: int | float
     api_key: str = field(repr=False)
@@ -1078,7 +1078,7 @@ def resolve_model_id(selected: str, configured_models: list[dict]) -> str:
 # Provider parsing and credential-inheritance helpers
 # ---------------------------------------------------------------------------
 
-_PROVIDER_TYPES = ("openai", "openrouter", "anthropic", "google", "ollama")
+_PROVIDER_TYPES = ("openai", "anthropic", "google", "ollama")
 _PROVIDER_FIELDS = {"type", "api_key", "base_url", "request_timeout"}
 
 

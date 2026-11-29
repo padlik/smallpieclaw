@@ -126,7 +126,7 @@ buffer_pool_mb = 256
 # Graph extraction has its own route: all four fields are required when enabled.
 # Nothing is inherited from [providers.*], the model catalog, the Main selection
 # or [embeddings], and the extraction credential is sent only to extraction_base_url.
-extraction_provider = "openai"                      # adapter: openai|openrouter|anthropic|google|ollama
+extraction_provider = "openai"                      # adapter: openai|anthropic|google|ollama
 extraction_base_url = "https://api.openai.com/v1"
 extraction_api_key  = "sec:graph_extraction_key"    # literal, env:VAR or sec:KEY (whole string)
 extraction_model    = "gpt-example-mini"            # upstream model string, sent verbatim

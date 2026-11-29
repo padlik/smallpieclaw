@@ -31,7 +31,6 @@ def _client(
     )
     base_urls = {
         "openai": "https://openai.example.test/v1",
-        "openrouter": "https://openrouter.example.test/api/v1",
         "google": "https://google.example.test/v1beta",
         "anthropic": "https://anthropic.example.test",
         "ollama": "https://ollama.com",

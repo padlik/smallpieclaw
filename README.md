@@ -15,7 +15,7 @@ A lightweight autonomous Telegram bot that controls and queries your server usin
 - **Cron scheduler** — jobs defined in `scheduler.toml`; manage from chat or `/jobs`; ±5 min jitter, hot-reload, overlap policy
 - **Streaming responses** — bot edits its message in real time as the agent works
 - **MCP server support** — [Model Context Protocol](https://modelcontextprotocol.io) via `stdio` (subprocess) and `http` transports
-- **Multi-provider LLM** — OpenAI, OpenRouter, Google Gemini, Anthropic Claude, Ollama Cloud
+- **Multi-provider LLM** — OpenAI (and OpenAI-compatible services such as OpenRouter), Google Gemini, Anthropic Claude, Ollama Cloud
 - **Multimodal vision** — send a photo with a caption; image + text sent to the pinned model (provider support determines whether it succeeds)
 - **File uploads** — any Telegram file saved to `downloads/`
 - **Context compaction** — auto-summarises older history when the estimated request input exceeds `agent.compaction_threshold_tokens` (default 60000); no manual intervention
@@ -29,7 +29,7 @@ A lightweight autonomous Telegram bot that controls and queries your server usin
 
 - Python 3.9+ (3.11+ recommended)
 - A Telegram bot token — create one with [@BotFather](https://t.me/BotFather)
-- At least one LLM provider API key (OpenAI, Anthropic, Google, OpenRouter, Ollama Cloud)
+- At least one LLM provider API key (OpenAI or an OpenAI-compatible service such as OpenRouter, Anthropic, Google, Ollama Cloud)
 - An embeddings API key — can be the same as the LLM key
 - Your Telegram user ID — message [@userinfobot](https://t.me/userinfobot) to find it
 
@@ -113,7 +113,7 @@ Selection is by buttons only. `/models` lists up to 20 cached candidates with a 
 
 ```toml
 [embeddings]
-provider = "openai"                       # adapter type: openai, openrouter or google
+provider = "openai"                       # adapter type: openai or google
 base_url = "https://api.openai.com/v1"    # endpoint of the embedding service
 api_key  = "env:OPENAI_API_KEY"           # env:/sec: reference (or a literal key)
 model    = "text-embedding-3-small"
@@ -654,7 +654,7 @@ Add to `config.toml`:
 [graph_memory]
 enabled               = true
 buffer_pool_mb        = 256          # use 64 on low-memory hosts
-extraction_provider   = "openai"                    # adapter type: openai, openrouter, anthropic, google or ollama
+extraction_provider   = "openai"                    # adapter type: openai, anthropic, google or ollama
 extraction_base_url   = "https://api.openai.com/v1"  # graph extraction's own endpoint
 extraction_api_key    = "sec:graph_extraction_key"   # literal, env:VAR or sec:KEY — used only for extraction
 extraction_model      = "gpt-example-mini"           # upstream model string, sent verbatim
@@ -722,11 +722,12 @@ During shutdown, queued sub-agents are cancelled and cleaned up before the norma
 | `type` value | Provider | Notes |
 |--------------|----------|-------|
 | `openai` | OpenAI | GPT-4o, GPT-4o-mini, etc. |
-| `openrouter` | OpenRouter | `base_url = "https://openrouter.ai/api/v1"` |
 | `google` | Google Gemini | Leave `base_url` empty |
 | `anthropic` | Anthropic Claude | Leave `base_url` empty |
 | `ollama` | Ollama Cloud | `base_url = "https://ollama.com"`, API key required (local/keyless Ollama is not supported) |
-| `openai` | Any OAI-compatible | Custom `base_url` (xAI Grok, Together, Fireworks, LM Studio) |
+| `openai` | Any OAI-compatible | Explicit `base_url`, e.g. OpenRouter `https://openrouter.ai/api/v1`, xAI Grok, Together, Fireworks, LM Studio. Handled exactly like OpenAI: single-page model list, no context/output/vision metadata. Without `base_url` requests go to api.openai.com |
+
+There is no `openrouter` type: a config with `type = "openrouter"` fails at startup. Use `type = "openai"` with `base_url = "https://openrouter.ai/api/v1"` (likewise `provider = "openai"` + `base_url` under `[embeddings]`, and `extraction_provider = "openai"` + `extraction_base_url` under `[graph_memory]`).
 
 Ollama requires the official Python package: `pip install "ollama>=0.4.0"`.
 

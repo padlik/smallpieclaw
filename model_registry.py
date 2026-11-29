@@ -610,7 +610,7 @@ def _validate_connection(provider_id: str, config: ProviderConfig) -> None:
 def _adapter(config: ProviderConfig) -> str:
     """Return a supported adapter name without exposing config values."""
     value = getattr(config, "type", None)
-    if value not in {"openai", "openrouter", "anthropic", "google", "ollama"}:
+    if value not in {"openai", "anthropic", "google", "ollama"}:
         raise ModelRegistryError("invalid_connection")
     return value
 

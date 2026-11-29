@@ -44,12 +44,11 @@ _ChatResult = TypeVar("_ChatResult", str, ChatResponse)
 
 _PROVIDER_MODULES: dict[str, Any] = {
     "openai": openai_provider,
-    "openrouter": openai_provider,
     "anthropic": anthropic_provider,
     "google": google_provider,
     "ollama": ollama_provider,
 }
-_NATIVE_TOOL_PROVIDERS = frozenset({"openai", "openrouter", "google", "ollama"})
+_NATIVE_TOOL_PROVIDERS = frozenset({"openai", "google", "ollama"})
 _LLM_CHAT_ERRORS = (
     LLMError,
     LLMEmptyResponseError,
@@ -61,7 +60,6 @@ _LLM_CHAT_ERRORS = (
 )
 _DEFAULT_ENDPOINTS = {
     "openai": "https://api.openai.com/v1",
-    "openrouter": "https://openrouter.ai/api/v1",
     "anthropic": "https://api.anthropic.com",
     "google": "https://generativelanguage.googleapis.com",
     "ollama": "https://ollama.com",
@@ -639,7 +637,7 @@ class LLMClient:
         adapter = self._run_model.connection.adapter
         url = self._route(mode)
         headers = {"Content-Type": "application/json"}
-        if adapter in {"openai", "openrouter"}:
+        if adapter == "openai":
             if self._api_key:
                 headers["Authorization"] = f"Bearer {self._api_key}"
         elif adapter == "anthropic":
@@ -656,8 +654,6 @@ class LLMClient:
         adapter = self._run_model.connection.adapter
         if adapter == "openai":
             path = _api_path(self._endpoint, "/v1/chat/completions", "/chat/completions", "/v1")
-        elif adapter == "openrouter":
-            path = _api_path(self._endpoint, "/api/v1/chat/completions", "/chat/completions", "/api/v1")
         elif adapter == "anthropic":
             path = _api_path(self._endpoint, "/v1/messages", "/messages", "/v1")
         elif adapter == "google":
@@ -685,8 +681,8 @@ class LLMClient:
         policy = self._graph_policy
         if policy is None:
             return
-        if adapter in {"openai", "openrouter"} or (adapter == "google" and mode == "native"):
-            cap_key = "max_completion_tokens" if adapter in {"openai", "openrouter"} else "max_tokens"
+        if adapter == "openai" or (adapter == "google" and mode == "native"):
+            cap_key = "max_completion_tokens" if adapter == "openai" else "max_tokens"
             payload[cap_key] = policy.output_cap
             if not _is_reasoning_model(self._run_model.model.upstream_id):
                 payload["temperature"] = policy.temperature

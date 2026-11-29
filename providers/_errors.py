@@ -46,10 +46,10 @@ class LLMContextOverflowError(LLMPermanentError):
         )
 
 
-# Error codes (from OpenAI / OpenRouter / Anthropic) that are permanent — retrying
+# Error codes (from OpenAI-compatible services / Anthropic) that are permanent — retrying
 # them wastes quota, burns time, and can trigger duplicate billing on some providers.
 _PERMANENT_ERROR_CODES = frozenset({
-    # OpenAI / OpenRouter
+    # OpenAI-compatible
     "content_filter",
     "content_policy_violation",
     "invalid_request_error",

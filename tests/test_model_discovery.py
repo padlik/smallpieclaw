@@ -146,26 +146,6 @@ def test_google_pages_use_exact_base_model_id_not_resource_name() -> None:
     assert [m.id for m in inventory.models] == ["account/gemini-1.5", "account/exact/second"]
 
 
-def test_openrouter_uses_same_origin_next_link_and_false_capability() -> None:
-    seen = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        seen.append((request.url, request.headers.get("authorization")))
-        if len(seen) == 1:
-            return httpx.Response(200, json={"data": [{"id": "x"}],
-                                             "links": {"next": "/api/v1/models?offset=1&limit=2"}})
-        return httpx.Response(200, json={"data": [{"id": "x/second", "context_length": 90,
-                                                    "architecture": {"input_modalities": ["text"]},
-                                                    "top_provider": {"max_completion_tokens": None}}]})
-
-    inventory = _discovery(handler).fetch(Connection(adapter="openrouter"))
-    assert [request[0].path for request in seen] == ["/api/v1/models", "/api/v1/models"]
-    assert dict(seen[1][0].params) == {"offset": "1", "limit": "2"}
-    assert inventory.models[1].metadata.context_tokens == 90
-    assert inventory.models[1].metadata.vision is False
-    assert inventory.models[1].metadata.output_tokens is None
-
-
 def test_empty_inventory_is_valid_and_invalid_response_is_safe() -> None:
     inventory = _discovery(lambda _: httpx.Response(200, json={"data": []})).fetch(Connection())
     assert inventory.models == ()
@@ -173,20 +153,6 @@ def test_empty_inventory_is_valid_and_invalid_response_is_safe() -> None:
         _discovery(lambda _: httpx.Response(200, json={"data": "bad"})).fetch(Connection())
     assert error.value.code == "invalid_response"
     assert "test-secret" not in str(error.value)
-
-
-def test_foreign_pagination_is_rejected_before_credentialed_request() -> None:
-    captured = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        captured.append(request)
-        return httpx.Response(200, json={"data": [{"id": "x"}],
-                                         "links": {"next": "https://attacker.example/steal"}})
-
-    with pytest.raises(ModelDiscoveryError) as error:
-        _discovery(handler).fetch(Connection(adapter="openrouter"))
-    assert error.value.code == "unsafe_pagination_url"
-    assert [request.url.host for request in captured] == ["openrouter.ai"]
 
 
 @pytest.mark.parametrize("methods", [None, [], ["generateContent", "countTokens"]])
@@ -271,8 +237,6 @@ def test_ollama_cloud_path_auth_and_no_duplicate_api_segment() -> None:
         ("google", "https://api.example.test/account/v1beta", "/account/v1beta/models",
          {"models": [{"name": "models/r", "baseModelId": "m"}]},
          {"x-goog-api-key": "key-google"}),
-        ("openrouter", "https://api.example.test/account/api/v1", "/account/api/v1/models",
-         {"data": [{"id": "m"}]}, {"authorization": "Bearer key-openrouter"}),
         ("ollama", "https://ollama.com/api", "/api/tags",
          {"models": [{"name": "m"}]}, {"authorization": "Bearer key-ollama"}),
     ],
@@ -316,7 +280,6 @@ def test_provider_requests_use_only_connection_auth_and_clean_endpoint(
             {"name": "models/one", "baseModelId": "same"},
             {"name": "models/two", "baseModelId": "same"},
         ]}),
-        ("openrouter", {"data": [{"id": "same"}, {"id": "same"}]}),
         ("ollama", {"models": [{"name": "same"}, {"name": "same"}]}),
     ],
 )
@@ -333,8 +296,6 @@ def test_duplicate_canonical_models_in_page_fail_before_inventory(adapter, paylo
          {"data": [{"id": "same"}], "has_more": False}),
         ("google", {"models": [{"name": "models/one", "baseModelId": "same"}], "nextPageToken": "next"},
          {"models": [{"name": "models/two", "baseModelId": "same"}]}),
-        ("openrouter", {"data": [{"id": "same"}], "links": {"next": "/api/v1/models?offset=1"}},
-         {"data": [{"id": "same"}]}),
     ],
 )
 def test_duplicate_canonical_models_across_pages_fail(adapter, first, second) -> None:
@@ -351,7 +312,6 @@ def test_duplicate_canonical_models_across_pages_fail(adapter, first, second) ->
         ("anthropic", {"data": [{"id": "model-a", "name": "A"}], "has_more": False}),
         ("google", {"models": [{"name": "models/model-a", "baseModelId": "model-a",
                                   "supportedGenerationMethods": []}]}),
-        ("openrouter", {"data": [{"id": "model-a"}]}),
         ("ollama", {"models": [{"name": "model-a"}]}),
     ],
 )
@@ -409,16 +369,14 @@ def test_pagination_cycle_fails_without_partial_inventory() -> None:
 _FIRST_PAGES = {
     "anthropic": {"data": [{"id": "fresh-a"}], "has_more": True, "last_id": "cursor"},
     "google": {"models": [{"name": "models/fresh-a", "baseModelId": "fresh-a"}], "nextPageToken": "next"},
-    "openrouter": {"data": [{"id": "fresh-a"}], "links": {"next": "/api/v1/models?offset=1"}},
 }
 _BAD_SECOND_PAGES = {
     "anthropic": {"data": "not-a-list", "has_more": False},
     "google": {"models": "not-a-list"},
-    "openrouter": {"data": "not-a-list"},
 }
 
 
-@pytest.mark.parametrize("adapter", ["anthropic", "google", "openrouter"])
+@pytest.mark.parametrize("adapter", ["anthropic", "google"])
 @pytest.mark.parametrize("failure", ["http-503", "malformed"])
 def test_second_page_failure_keeps_last_good_inventory_stale_without_partial_merge(
     adapter, failure, tmp_path
@@ -483,7 +441,7 @@ def test_cloud_ollama_empty_api_key_requires_authentication_before_any_request()
     assert provider_requests == []
 
 
-@pytest.mark.parametrize("adapter", ["openai", "anthropic", "google", "openrouter", "ollama"])
+@pytest.mark.parametrize("adapter", ["openai", "anthropic", "google", "ollama"])
 def test_no_supplement_network_call_occurs(adapter: str) -> None:
     """Discovery contacts only the owning provider endpoint: no public supplement service.
 
@@ -495,14 +453,12 @@ def test_no_supplement_network_call_occurs(adapter: str) -> None:
         "openai": "https://api.openai.com/v1/models",
         "anthropic": "https://api.anthropic.com/v1/models",
         "google": "https://generativelanguage.googleapis.com/v1beta/models",
-        "openrouter": "https://openrouter.ai/api/v1/models",
         "ollama": "https://ollama.com/api/tags",
     }[adapter]
     payloads = {
         "openai": {"data": [{"id": "m"}]},
         "anthropic": {"data": [{"id": "m"}], "has_more": False},
         "google": {"models": [{"name": "models/m", "baseModelId": "m"}]},
-        "openrouter": {"data": [{"id": "m"}]},
         "ollama": {"models": [{"name": "m"}]},
     }
     seen: list[str] = []
@@ -542,7 +498,7 @@ def _registry_for(adapter, handler, tmp_path):
 
 
 @pytest.mark.parametrize("padded", ["Padded Name ", " Padded Name", "\tPadded Name\n"])
-def test_presentation_whitespace_does_not_invalidate_openrouter_inventory(padded, tmp_path) -> None:
+def test_presentation_whitespace_does_not_invalidate_openai_inventory(padded, tmp_path) -> None:
     """A padded display name is trimmed; the whole inventory is still committed fresh."""
     payload = {"data": [
         {"id": "vendor/good", "name": "Good"},
@@ -550,7 +506,7 @@ def test_presentation_whitespace_does_not_invalidate_openrouter_inventory(padded
         {"id": "vendor/last", "name": "Last"},
     ]}
     registry, stores = _registry_for(
-        "openrouter", lambda _: httpx.Response(200, json=payload), tmp_path
+        "openai", lambda _: httpx.Response(200, json=payload), tmp_path
     )
     assert registry.view().models == ()
 
@@ -572,7 +528,7 @@ def test_presentation_whitespace_does_not_invalidate_openrouter_inventory(padded
 def test_blank_display_name_falls_back_to_exact_upstream_id() -> None:
     payload = {"data": [{"id": "vendor/blank", "name": "  \t "}]}
     inventory = _discovery(lambda _: httpx.Response(200, json=payload)).fetch(
-        Connection(adapter="openrouter")
+        Connection(adapter="openai")
     )
     assert inventory.models[0].display_name == "vendor/blank"
     assert inventory.models[0].upstream_id == "vendor/blank"
@@ -582,14 +538,14 @@ def test_blank_display_name_falls_back_to_exact_upstream_id() -> None:
 def test_identity_whitespace_and_unsafe_ids_still_reject_inventory(model_id) -> None:
     payload = {"data": [{"id": "ok", "name": "Ok"}, {"id": model_id, "name": "Bad"}]}
     with pytest.raises(ModelDiscoveryError) as error:
-        _discovery(lambda _: httpx.Response(200, json=payload)).fetch(Connection(adapter="openrouter"))
+        _discovery(lambda _: httpx.Response(200, json=payload)).fetch(Connection(adapter="openai"))
     assert error.value.code == "invalid_response"
 
 
 def test_padded_display_reflecting_credential_still_fails_closed(tmp_path) -> None:
     payload = {"data": [{"id": "vendor/m", "name": " prefix test-secret "}]}
     registry, stores = _registry_for(
-        "openrouter", lambda _: httpx.Response(200, json=payload), tmp_path
+        "openai", lambda _: httpx.Response(200, json=payload), tmp_path
     )
     report = registry.refresh()
     assert report.refreshed_provider_ids == ()
@@ -601,16 +557,14 @@ _FRESH_PAGE = {
     "anthropic": lambda n: {"data": [{"id": f"m{n}"}], "has_more": True, "last_id": f"c{n}"},
     "google": lambda n: {"models": [{"name": f"models/m{n}", "baseModelId": f"m{n}"}],
                          "nextPageToken": f"t{n}"},
-    "openrouter": lambda n: {"data": [{"id": f"m{n}"}], "links": {"next": f"/api/v1/models?offset={n}"}},
 }
 _LAST_PAGE = {
     "anthropic": lambda n: {"data": [{"id": f"m{n}"}], "has_more": False},
     "google": lambda n: {"models": [{"name": f"models/m{n}", "baseModelId": f"m{n}"}]},
-    "openrouter": lambda n: {"data": [{"id": f"m{n}"}]},
 }
 
 
-@pytest.mark.parametrize("adapter", ["anthropic", "google", "openrouter"])
+@pytest.mark.parametrize("adapter", ["anthropic", "google"])
 def test_endless_fresh_continuations_stop_at_page_cap(adapter, monkeypatch) -> None:
     import model_discovery
 
@@ -630,7 +584,7 @@ def test_endless_fresh_continuations_stop_at_page_cap(adapter, monkeypatch) -> N
     assert error.value.code == "pagination_limit"
 
 
-@pytest.mark.parametrize("adapter", ["anthropic", "google", "openrouter"])
+@pytest.mark.parametrize("adapter", ["anthropic", "google"])
 def test_finishing_exactly_on_last_allowed_page_succeeds(adapter, monkeypatch) -> None:
     import model_discovery
 
@@ -905,7 +859,7 @@ _UNUSABLE_IDS = ["null", "bool", "int", "float", "list", "object"]
 @pytest.mark.parametrize("unusable", _UNUSABLE, ids=_UNUSABLE_IDS)
 def test_unusable_presentation_json_value_falls_back_to_exact_upstream_id(unusable, tmp_path) -> None:
     payload = {"data": [{"id": "vendor/good", "name": "Good"}, {"id": "vendor/odd", "name": unusable}]}
-    registry, stores = _registry_for("openrouter", lambda _: httpx.Response(200, json=payload), tmp_path)
+    registry, stores = _registry_for("openai", lambda _: httpx.Response(200, json=payload), tmp_path)
     assert registry.view().models == ()
 
     report = registry.refresh()
@@ -948,7 +902,7 @@ _SECRET_CASES = {
 
 
 @pytest.mark.parametrize("value", list(_SECRET_CASES.values()), ids=list(_SECRET_CASES))
-@pytest.mark.parametrize("adapter", ["openrouter", "google"])
+@pytest.mark.parametrize("adapter", ["openai", "google"])
 def test_credential_inside_discarded_presentation_value_fails_the_whole_refresh(
     adapter, value, tmp_path, caplog
 ) -> None:
@@ -984,7 +938,7 @@ def test_ollama_identity_name_that_is_not_a_nonempty_string_still_fails(name) ->
 def test_malformed_identity_still_fails_even_with_unusable_presentation(identity) -> None:
     payload = {"data": [{"id": identity, "name": None}]}
     with pytest.raises(ModelDiscoveryError):
-        _discovery(lambda _: httpx.Response(200, json=payload)).fetch(Connection(adapter="openrouter"))
+        _discovery(lambda _: httpx.Response(200, json=payload)).fetch(Connection(adapter="openai"))
 
 
 def test_unknown_python_object_presentation_is_rejected_without_stringifying_it() -> None:
@@ -998,7 +952,7 @@ def test_unknown_python_object_presentation_is_rejected_without_stringifying_it(
         __format__ = lambda self, spec: (_ for _ in ()).throw(AssertionError("format called"))  # noqa: E731
 
     with pytest.raises(ModelDiscoveryError) as error:
-        model_discovery._normalize_model("account", "openrouter", {"id": "m", "name": Boom()})
+        model_discovery._normalize_model("account", "openai", {"id": "m", "name": Boom()})
     assert error.value.code == "invalid_response"
 
 
@@ -1012,7 +966,7 @@ def test_unknown_python_object_presentation_is_rejected_without_stringifying_it(
 def test_presentation_walk_exhaustion_fails_closed(value) -> None:
     payload = {"data": [{"id": "m", "name": value()}]}
     with pytest.raises(ModelDiscoveryError) as error:
-        _discovery(lambda _: httpx.Response(200, json=payload)).fetch(Connection(adapter="openrouter"))
+        _discovery(lambda _: httpx.Response(200, json=payload)).fetch(Connection(adapter="openai"))
     assert error.value.code == "invalid_response"
 
 
@@ -1027,7 +981,7 @@ def test_presentation_walk_checks_the_cooperative_deadline(monkeypatch) -> None:
 
         discovery = _discovery(lambda _: httpx.Response(200, json=payload))
         monkeypatch.setattr(discovery, "_monotonic", clock)
-        discovery.fetch(Connection(adapter="openrouter"))
+        discovery.fetch(Connection(adapter="openai"))
         return calls[0]
 
     base = run(1, None)
@@ -1041,8 +995,8 @@ def test_presentation_walk_checks_the_cooperative_deadline(monkeypatch) -> None:
 _CRED_PAYLOADS = {
     "google-resource-name-display-null": ("google", {"models": [{"baseModelId": "safe-model", "name": "models/test-secret", "displayName": None}]}),
     "google-ignored-legacy-field": ("google", {"models": [{"baseModelId": "safe-model", "name": "models/safe", "displayName": "Safe", "display_name": "x test-secret"}]}),
-    "string-display-other-field-value": ("openrouter", {"data": [{"id": "vendor/a", "name": "Fine", "extra": {"k": ["test-secret"]}}]}),
-    "string-display-other-field-key": ("openrouter", {"data": [{"id": "vendor/a", "name": "Fine", "architecture": {"test-secret": 1}}]}),
+    "string-display-other-field-value": ("openai", {"data": [{"id": "vendor/a", "name": "Fine", "extra": {"k": ["test-secret"]}}]}),
+    "string-display-other-field-key": ("openai", {"data": [{"id": "vendor/a", "name": "Fine", "architecture": {"test-secret": 1}}]}),
 }
 
 

@@ -14,7 +14,7 @@ from config_schema import (
     _load_vault,
 )
 
-_SUPPORTED = frozenset({"openai", "openrouter", "google"})
+_SUPPORTED = frozenset({"openai", "google"})
 _REQUEST_TIMEOUT = 120.0
 _CACHE_MAX = 512
 
@@ -42,8 +42,9 @@ class EmbeddingClient:
     """Dispatch embedding requests using only their explicit configuration.
 
     Credentials and endpoints are resolved once and kept private. The client
-    supports OpenAI, OpenRouter, and Google embedding wire formats; chat-only
-    adapters are deliberately unavailable.
+    supports the OpenAI (including OpenAI-compatible services via ``base_url``)
+    and Google embedding wire formats; chat-only adapters are deliberately
+    unavailable.
     """
 
     def __init__(

@@ -141,7 +141,7 @@ def _build_world(
     removed = _model("retired-run", context=4096)
     connections = {
         "alpha": ProviderConfig("alpha", "openai", ALPHA_REF, ALPHA_URL),
-        "bravo": ProviderConfig("bravo", "openrouter", BRAVO_REF, BRAVO_URL),
+        "bravo": ProviderConfig("bravo", "openai", BRAVO_REF, BRAVO_URL),
     }
     states = tuple(
         ProviderState(name, cfg.type, "2026-09-01T00:00:00Z", "fresh") for name, cfg in connections.items()
@@ -159,7 +159,7 @@ def _build_world(
 
     discovery.responses["alpha"] = _inventory("alpha", "openai", alpha_models)
     discovery.responses["bravo"] = (
-        RuntimeError(DISCOVERY_ERROR_TEXT) if fail_bravo else _inventory("bravo", "openrouter", bravo_models)
+        RuntimeError(DISCOVERY_ERROR_TEXT) if fail_bravo else _inventory("bravo", "openai", bravo_models)
     )
     report = registry.refresh()
 

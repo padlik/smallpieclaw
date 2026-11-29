@@ -279,7 +279,7 @@ discovered metadata, which stay advisory display data. Graph-memory extraction
 is separate: its private client applies a fixed wire policy
 (output cap 1024 and `temperature` 0.1) that the setting neither changes nor
 feeds. That policy is subject to the existing adapter/model compatibility
-rules, for example the temperature is omitted for OpenAI/OpenRouter reasoning
+rules, for example the temperature is omitted for OpenAI (and OpenAI-compatible) reasoning
 models, which then receive only `max_completion_tokens` 1024.
 
 **Separate paths.** Manual `/compress` (hidden, see below) and `reset_task()`
@@ -395,7 +395,7 @@ enabled                = false          # opt-in
 buffer_pool_mb         = 256
 # When enabled, all four extraction_* fields are required; nothing is inherited from
 # [providers.*], the Main selection, the model catalog or [embeddings].
-extraction_provider    = "openai"                      # adapter: openai|openrouter|anthropic|google|ollama
+extraction_provider    = "openai"                      # adapter: openai|anthropic|google|ollama
 extraction_base_url    = "https://api.openai.com/v1"   # receives only the extraction credential
 extraction_api_key     = "sec:graph_extraction_key"    # literal, env:VAR or sec:KEY
 extraction_model       = "gpt-example-mini"            # upstream model string, sent verbatim

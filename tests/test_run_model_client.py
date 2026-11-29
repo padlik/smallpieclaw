@@ -53,7 +53,6 @@ def _openai_response() -> httpx.Response:
     ("adapter", "base_url", "expected_path", "auth_header"),
     [
         ("openai", "https://gw.test/proxy/v1", "/proxy/v1/chat/completions", "authorization"),
-        ("openrouter", "https://gw.test/proxy", "/proxy/api/v1/chat/completions", "authorization"),
         ("anthropic", "https://gw.test/proxy", "/proxy/v1/messages", "x-api-key"),
         (
             "google",
@@ -252,7 +251,7 @@ def _send_text_once(
 
 def _assert_exact_auth(request: httpx.Request, adapter: str) -> None:
     """Assert the adapter's credential header carries exactly the fake key."""
-    if adapter in {"openai", "openrouter"}:
+    if adapter == "openai":
         assert request.headers["authorization"] == "Bearer fake-key"
     elif adapter == "anthropic":
         assert request.headers["x-api-key"] == "fake-key"
@@ -266,7 +265,6 @@ def _assert_exact_auth(request: httpx.Request, adapter: str) -> None:
     ("adapter", "base_url", "expected_path"),
     [
         ("openai", "https://gw.test/proxy/v1", "/proxy/v1/chat/completions"),
-        ("openrouter", "https://gw.test/proxy/api/v1", "/proxy/api/v1/chat/completions"),
     ],
 )
 def test_keyless_openai_compatible_request_omits_authorization_header(
@@ -289,12 +287,6 @@ def test_keyless_openai_compatible_request_omits_authorization_header(
             "openai",
             "https://gw.test/proxy/v1?tenant=a",
             b"/proxy/v1/chat/completions",
-            "upstream/model",
-        ),
-        (
-            "openrouter",
-            "https://gw.test/proxy/api/v1?tenant=a",
-            b"/proxy/api/v1/chat/completions",
             "upstream/model",
         ),
         (

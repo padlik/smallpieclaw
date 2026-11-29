@@ -7,7 +7,7 @@ import json
 import time
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Callable, Iterator
-from urllib.parse import urljoin, urlsplit, urlunsplit
+from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 
@@ -79,7 +79,7 @@ class ModelDiscovery:
             _provider_id(provider_id)
         except ModelSettingsError:
             raise ModelDiscoveryError("invalid_connection") from None
-        if adapter not in {"openai", "anthropic", "google", "openrouter", "ollama"}:
+        if adapter not in {"openai", "anthropic", "google", "ollama"}:
             raise ModelDiscoveryError("unsupported_adapter")
         base_url = getattr(connection, "base_url", None)
         api_key = getattr(connection, "api_key", None)
@@ -135,7 +135,6 @@ class ModelDiscovery:
         requested = 0
         while True:
             remaining = self._remaining(deadline)
-            _require_same_origin(endpoint, url)
             page_key = (url, tuple(sorted((params or {}).items())))
             if page_key in seen:
                 raise ModelDiscoveryError("pagination_cycle")
@@ -198,22 +197,6 @@ class ModelDiscovery:
                 if not isinstance(token, str) or not token:
                     raise ModelDiscoveryError("invalid_pagination")
                 url, params = endpoint, {"pageToken": token}
-            elif adapter == "openrouter":
-                if not isinstance(payload, dict) or not isinstance(payload.get("data"), list):
-                    raise ModelDiscoveryError("invalid_response")
-                page = payload["data"]
-                _model_rows(page)
-                rows.extend(page)
-                links = payload.get("links", {})
-                if not isinstance(links, dict):
-                    raise ModelDiscoveryError("invalid_pagination")
-                next_url = links.get("next")
-                if next_url is None:
-                    break
-                if not isinstance(next_url, str):
-                    raise ModelDiscoveryError("invalid_pagination")
-                url = urljoin(endpoint, next_url)
-                params = None
             else:  # cloud Ollama has a single /api/tags inventory response
                 if not isinstance(payload, dict) or not isinstance(payload.get("models"), list):
                     raise ModelDiscoveryError("invalid_response")
@@ -257,20 +240,6 @@ def _normalize_model(provider_id: str, adapter: str, row: dict[str, Any]) -> Mod
     elif adapter == "google":
         _positive_optional(row, "inputTokenLimit", values, "input_tokens")
         _positive_optional(row, "outputTokenLimit", values, "output_tokens")
-    elif adapter == "openrouter":
-        _positive_optional(row, "context_length", values, "context_tokens")
-        architecture = row.get("architecture", {})
-        if not isinstance(architecture, dict):
-            raise ModelDiscoveryError("invalid_response")
-        modalities = architecture.get("input_modalities")
-        if modalities is not None:
-            if not isinstance(modalities, list) or not all(isinstance(item, str) for item in modalities):
-                raise ModelDiscoveryError("invalid_response")
-            values["vision"] = "image" in modalities
-        top_provider = row.get("top_provider", {})
-        if not isinstance(top_provider, dict):
-            raise ModelDiscoveryError("invalid_response")
-        _positive_optional(top_provider, "max_completion_tokens", values, "output_tokens")
     metadata = ModelMetadata(**values)
     if adapter == "google" and "displayName" in row:
         raw_display = row["displayName"]  # Google's friendly name; identity stays baseModelId
@@ -404,12 +373,11 @@ def _endpoint(adapter: str, base_url: str | None) -> str:
         "openai": "https://api.openai.com",
         "anthropic": "https://api.anthropic.com",
         "google": "https://generativelanguage.googleapis.com",
-        "openrouter": "https://openrouter.ai",
         "ollama": _OLLAMA_ORIGIN,
     }[adapter]
     base = (base_url or default).rstrip("/")
     path = {"openai": "/v1/models", "anthropic": "/v1/models", "google": "/v1beta/models",
-            "openrouter": "/api/v1/models", "ollama": "/api/tags"}[adapter]
+            "ollama": "/api/tags"}[adapter]
     parsed = urlsplit(base)
     if parsed.scheme not in {"http", "https"} or not parsed.netloc or parsed.query or parsed.fragment:
         raise ModelDiscoveryError("invalid_endpoint")
@@ -420,10 +388,6 @@ def _endpoint(adapter: str, base_url: str | None) -> str:
         suffix = ""
     elif adapter in {"openai", "anthropic"} and prefix.endswith("/v1"):
         suffix = "/models"
-    elif adapter == "openrouter" and prefix.endswith("/api/v1"):
-        suffix = "/models"
-    elif adapter == "openrouter" and prefix.endswith("/api"):
-        suffix = "/v1/models"
     elif adapter == "ollama" and prefix.endswith("/api"):
         suffix = "/tags"
     elif adapter == "google" and prefix.endswith("/v1beta"):
@@ -437,12 +401,6 @@ def _is_official_ollama_url(value: str) -> bool:
     except (TypeError, ValueError):
         return False
     return parsed.scheme == "https" and parsed.netloc.lower() == "ollama.com" and parsed.path in {"", "/", "/api", "/api/tags"} and not parsed.query and not parsed.fragment
-
-
-def _require_same_origin(endpoint: str, candidate: str) -> None:
-    original, target = urlsplit(endpoint), urlsplit(candidate)
-    if (original.scheme, original.netloc) != (target.scheme, target.netloc):
-        raise ModelDiscoveryError("unsafe_pagination_url")
 
 
 def _timestamp(clock: Callable[[], datetime]) -> str:

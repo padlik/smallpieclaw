@@ -185,7 +185,7 @@ Run a single test: `pytest tests/test_react_loop.py::TestExtractJsonCandidates::
 
 | Module | Role |
 |---|---|
-| `llm_client.py` | Multi-provider LLM (openai, openrouter, google, anthropic, ollama) + embeddings |
+| `llm_client.py` | Multi-provider LLM (openai, incl. OpenAI-compatible services via `base_url`; google, anthropic, ollama) + embeddings |
 | `builtin_executor.py` | Dispatcher/facade for built-in tools; confirmation-token management and error-classification contract; imports from `builtin_tools/` |
 | `builtin_tools/` | Built-in tool subpackage: `shell.py`, `files.py`, `memory.py`, `agents.py`, `schedule.py`, `context_io.py`, `descriptors.py` (registry), `schemas.py`, `patterns.py`, `logquery_helpers.py`, `secrets_log.py`, `text_utils.py` |
 | `agent_logging.py` | structlog-based dual-sink logging; `LogEvent` enum (TOOL_START/END/FAILED, LLM_CALL/FAILED, STEP_BEGIN/END, RUN_BEGIN/END, ERROR); `setup_logging()`, `log_event()`, `bind_run_context()`; structured sink wired to `sqlite_log.py` |

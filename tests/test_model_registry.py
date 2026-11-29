@@ -2034,7 +2034,7 @@ def _wire(adapter: str, seen: list[httpx.Request]) -> Callable[[httpx.Request], 
     return handler
 
 
-@pytest.mark.parametrize("adapter", ["openai", "openrouter", "google"])
+@pytest.mark.parametrize("adapter", ["openai", "google"])
 def test_uncached_explicit_upstream_is_sent_once_verbatim_to_its_own_connection(
     tmp_path: Path, adapter: str
 ) -> None:

@@ -48,7 +48,6 @@ def _llm(
     model = ModelRecord("c/m", "c", "m", "M", metadata)
     base = {
         "openai": "https://openai.example.test/v1",
-        "openrouter": "https://openrouter.example.test/api/v1",
         "google": "https://google.example.test/v1beta",
         "anthropic": "https://anthropic.example.test",
     }[adapter]
@@ -82,7 +81,7 @@ _LIMITS = {
 # --- A. no live send path consults cached limits -------------------------------------
 
 
-@pytest.mark.parametrize("adapter", ["openai", "openrouter", "google", "anthropic"])
+@pytest.mark.parametrize("adapter", ["openai", "google", "anthropic"])
 @pytest.mark.parametrize("mode", ["text", "json"])
 def test_http_send_is_not_rejected_by_tiny_cached_limits(adapter: str, mode: str) -> None:
     requests: list[httpx.Request] = []

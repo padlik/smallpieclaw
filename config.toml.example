@@ -77,6 +77,14 @@ api_key = "sec:OPENAI_API_KEY"
 base_url = "https://api.openai.com/v1"
 request_timeout = 120
 
+# OpenAI-compatible services (OpenRouter, other gateways) use type = "openai"
+# with an explicit base_url; without one the request goes to api.openai.com.
+# [providers.openrouter]
+# type = "openai"
+# api_key = "env:OPENROUTER_API_KEY"
+# base_url = "https://openrouter.ai/api/v1"
+# request_timeout = 120
+
 # [providers.anthropic-main]
 # type = "anthropic"
 # api_key = "env:ANTHROPIC_API_KEY"
@@ -96,7 +104,7 @@ request_timeout = 120
 # connection, even one of the same adapter type. A missing/invalid field keeps
 # chat working but degrades tool search and disables graph memory (the startup
 # warning names the field).
-provider = "openai"                      # adapter type: openai, openrouter or google
+provider = "openai"                      # adapter type: openai or google
 base_url = "https://api.openai.com/v1"   # embedding endpoint
 api_key = "sec:OPENAI_EMBEDDING_KEY"     # env:/sec: reference to the embedding credential
 model = "text-embedding-3-small"
@@ -246,7 +254,7 @@ type = "file"
 # # db_path is not configurable — always <XDG_DATA_HOME>/<agent_name>/graph_memory
 # buffer_pool_mb        = 256          # RAM for DB buffer pool (lower on Pi 3/4)
 # # Graph extraction's own route (one LLM call per batch, fixed 1024-token output cap).
-# extraction_provider = "openai"                     # adapter: openai|openrouter|anthropic|google|ollama
+# extraction_provider = "openai"                     # adapter: openai|anthropic|google|ollama
 # extraction_base_url = "https://api.openai.com/v1"  # endpoint that receives the extraction key
 # extraction_api_key  = "sec:graph_extraction_key"   # literal, env:VAR or sec:KEY; extraction only
 # extraction_model    = "gpt-example-mini"           # upstream model string, sent verbatim

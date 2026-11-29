@@ -28,7 +28,7 @@ _FIELDS: tuple[str, ...] = (
 )
 _INTEGER_FIELDS = frozenset({"context_tokens", "input_tokens", "output_tokens"})
 _BOOLEAN_FIELDS = frozenset({"vision", "tool_calling", "reasoning"})
-_ADAPTERS = frozenset({"openai", "openrouter", "anthropic", "google", "ollama"})
+_ADAPTERS = frozenset({"openai", "anthropic", "google", "ollama"})
 _IDENTIFIER = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _ERROR_CODE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 _SECRETISH = re.compile(

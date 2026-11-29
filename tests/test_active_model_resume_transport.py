@@ -43,7 +43,6 @@ HISTORY = [
 
 SUCCESS = {
     "openai": lambda: {"choices": [{"message": {"content": FINISH}}], "usage": {}},
-    "openrouter": lambda: {"choices": [{"message": {"content": FINISH}}], "usage": {}},
     "anthropic": lambda: {"content": [{"type": "text", "text": FINISH}], "usage": {}},
     # Google's native-tool wire is OpenAI-compatible (``messages``/``choices``).
     "google": lambda: {"choices": [{"message": {"content": FINISH}}], "usage": {}},
@@ -53,7 +52,7 @@ SUCCESS = {
         "prompt_eval_count": 4, "eval_count": 2,
     },
 }
-NATIVE_ADAPTERS = ["openai", "openrouter", "google", "ollama"]
+NATIVE_ADAPTERS = ["openai", "google", "ollama"]
 
 
 def _saved_checkpoint(history: list | None = None) -> dict:

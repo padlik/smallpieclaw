@@ -199,7 +199,7 @@ def test_google_wire_uses_explicit_local_style_endpoint_and_key() -> None:
     assert requests[0].headers["x-goog-api-key"] == "dummy-local"
 
 
-@pytest.mark.parametrize("provider", ["openai", "openrouter", "google"])
+@pytest.mark.parametrize("provider", ["openai", "google"])
 def test_missing_base_url_is_unavailable_with_no_default_endpoint_and_no_request(provider: str) -> None:
     from config_schema import EmbeddingsConfig
 

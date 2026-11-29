@@ -19,7 +19,6 @@ from model_registry import ModelMetadata, ModelRecord, RunModel
 
 _BASE_URLS = {
     "openai": "https://api.example.test/v1",
-    "openrouter": "https://openrouter.ai/api/v1",
     "google": "https://generativelanguage.googleapis.com",
     "ollama": "https://ollama.com",
     "anthropic": "https://api.example.test",
@@ -38,7 +37,6 @@ _OLLAMA_OK = {
 }
 _RESPONSES: dict[str, dict[str, Any]] = {
     "openai": {"choices": [{"message": {"content": "ok"}}]},
-    "openrouter": {"choices": [{"message": {"content": "ok"}}]},
     "google": {"candidates": [{"content": {"parts": [{"text": "ok"}]}}]},
     "ollama": _OLLAMA_OK,
     "anthropic": {"content": [{"type": "text", "text": "ok"}]},
@@ -46,14 +44,18 @@ _RESPONSES: dict[str, dict[str, Any]] = {
 
 
 def _run_model(
-    adapter: str, *, context: int | None = 4096, output: int | None = 2048
+    adapter: str,
+    *,
+    context: int | None = 4096,
+    output: int | None = 2048,
+    base_url: str | None = None,
 ) -> RunModel:
     model = ModelRecord(
         "p/model", "p", "model", "Model",
         ModelMetadata(context_tokens=context, output_tokens=output, tool_calling=True),
     )
     connection = ResolvedProviderConnection(
-        "p", adapter, _BASE_URLS[adapter], 15, "fake-key"
+        "p", adapter, base_url or _BASE_URLS[adapter], 15, "fake-key"
     )
     return RunModel(model, connection, 1, 1)
 
@@ -110,7 +112,7 @@ def _send(
     return json.loads(requests[0].content), requests[0]
 
 
-_ORDINARY = ["openai", "openrouter", "google", "ollama"]
+_ORDINARY = ["openai", "google", "ollama"]
 _MODES = ["text", "json", "native"]
 
 
@@ -163,7 +165,8 @@ class TestOrdinaryWireSemanticsPreserved:
         assert native["tool_choice"] == "auto"
 
     def test_openrouter_origin_and_credentials_unchanged(self) -> None:
-        _, request = _send("openrouter", "text")
+        run_model = _run_model("openai", base_url="https://openrouter.ai/api/v1")
+        _, request = _send("openai", "text", run_model=run_model)
         assert str(request.url).startswith("https://openrouter.ai/api/v1")
         assert request.headers["authorization"] == "Bearer fake-key"
 

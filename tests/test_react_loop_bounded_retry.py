@@ -577,7 +577,7 @@ _SHELL_ACTION = '{"action": "tool", "tool": "shell", "args": {"command": "touch 
 _FINISH_ACTION = '{"action": "finish", "result": "done"}'
 
 
-@pytest.mark.parametrize("adapter", ["openai", "openrouter", "anthropic", "google"])
+@pytest.mark.parametrize("adapter", ["openai", "anthropic", "google"])
 @pytest.mark.parametrize(
     "response",
     [

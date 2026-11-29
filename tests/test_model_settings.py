@@ -22,7 +22,7 @@ def sample_document() -> CatalogDocument:
     return CatalogDocument(
         schema_version=1,
         revision=3,
-        providers=(ProviderState("router", "openrouter", "2026-01-01T00:00:00Z", "stale", "rate_limited"),),
+        providers=(ProviderState("router", "openai", "2026-01-01T00:00:00Z", "stale", "rate_limited"),),
         models=(
             ModelRecord(
                 "router/vendor/model/revision",
@@ -312,7 +312,7 @@ def build() -> CatalogDocument:
     return CatalogDocument(
         schema_version=1,
         revision=3,
-        providers=(ProviderState("router", "openrouter", "2026-01-01T00:00:00Z", "stale", "rate_limited"),),
+        providers=(ProviderState("router", "openai", "2026-01-01T00:00:00Z", "stale", "rate_limited"),),
         models=(
             ModelRecord(
                 "router/vendor/model/revision", "router", "vendor/model/revision", "Vendor Model",
@@ -328,7 +328,7 @@ _CACHE_WIRE = {
     "schema_version": 1,
     "providers": {
         "router": {
-            "adapter": "openrouter",
+            "adapter": "openai",
             "last_success_at": "2026-01-01T00:00:00Z",
             "sanitized_last_error_code": "rate_limited",
             "status": "stale",
