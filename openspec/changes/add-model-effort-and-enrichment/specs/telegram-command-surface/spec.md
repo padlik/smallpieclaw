@@ -43,12 +43,25 @@ Authorized `/effort` SHALL show model, saved/effective choice and future-run not
 - **GIVEN** a selected Ollama model advertises toggle and low/high/max
 - **WHEN** an authorized operator runs `/effort`
 - **THEN** the command shows the selected model, saved/effective effort and future-run notice
-- **AND** offers default, on, off and exactly those named levels
+- **AND** offers default, toggle:on, toggle:off and exactly those named levels
 
 #### Scenario: Typed choice uses the same controls
 - **GIVEN** the active model advertises high but not extreme
 - **WHEN** the operator sends `/effort extreme`
 - **THEN** an actionable valid-choice response is returned without preference or model mutation
+
+#### Scenario: Named off is distinct from a boolean toggle
+- **GIVEN** an Ollama model advertises a toggle and named effort `"off"`
+- **WHEN** the operator selects `/effort off` or `/effort toggle:off`
+- **THEN** the former selects the exact named string and the latter selects boolean false
+- **AND** typed commands and buttons use the same typed-choice validation
+
+#### Scenario: Reserved prefixes cannot introduce aliases
+- **GIVEN** advertised named values are `"high"`, `"toggle:off"` and `"level:high"`
+- **WHEN** choices are rendered
+- **THEN** their command forms are `high`, `level:toggle:off` and `level:level:high`
+- **AND** `/effort level:high` is rejected rather than interpreted as named high
+- **AND** default is reserved for omission and callback data contains only opaque tokens within 64 bytes, never advertised strings
 
 #### Scenario: Default remains available without enrichment
 - **GIVEN** the selected model has no matched controls or uses an adapter without effort encoding

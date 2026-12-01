@@ -53,6 +53,22 @@ Preserve all known provider values, including false and explicit modality lists;
 
 No metadata value automatically enables/disables tools/images, changes sampling/output caps, or changes compaction thresholds.
 
+#### Verified public reasoning-control contract
+
+The published `api.json` shape was checked on 2026-12-01 against the live response and [upstream schema](https://github.com/anomalyco/models.dev/blob/dev/packages/core/src/schema.ts). `reasoning_options` is an optional array of additive, `type`-discriminated objects, not a single exclusive control:
+
+| Source object | Normalized meaning |
+| --- | --- |
+| `{"type":"toggle"}` | Advertised boolean on/off control |
+| `{"type":"effort","values":[...]}` | Advertised named effort strings |
+| `{"type":"budget_tokens","min":...,"max":...}` | Advisory reasoning-token budget; either bound may be absent |
+
+Known option objects accept only their listed keys. Ignore an unknown option type or malformed option independently; never discard valid sibling options or unrelated model fields. An absent/null/non-array `reasoning_options` is unknown; an empty array is known to advertise no caller controls. Normalize to immutable option values, preserving this distinction. Multiple valid objects are additive; deduplicate named values in source order and identical controls. Do not infer reasoning=true from controls or infer reasoning=false from their absence. Explicit reasoning=false suppresses all effective controls.
+
+For effort values, accept strings that are not empty and not whitespace-only, without trimming, case folding or a hardcoded level enum. Ignore null, the upstream null sentinel `"null"`, non-string entries and the reserved `"default"` omission marker. An effort object requires an array; malformed entries do not invalidate valid sibling values. The named `"none"` remains an explicit string. Budget bounds must be finite JSON numbers (not booleans), with min >= -1, max >= 0 and min <= max when both exist; missing bounds are valid, invalid bounds discard that option. Budgets never become output caps or selectable settings.
+
+Small checked-in fixtures must include toggle plus effort together, effort/null/default handling, an unbounded budget and malformed sibling options. For example, the verified Ollama Cloud `deepseek-v4.1-flash` entry advertises `[{"type":"toggle"},{"type":"effort","values":["low","high","max"]}]`, while the exact Cortecs model advertises only effort `["low","medium","high"]`. These are decoder fixtures, not runtime capability tables.
+
 ### 3. Resolve catalog identity without guessing
 
 Add optional nonempty string `models_dev_provider` to `ProviderConfig` and the provider allowlist. It is a literal catalog identifier, not a URL or secret reference. Validate shape locally, not catalog existence; an unknown ID produces no enrichment.
@@ -98,7 +114,7 @@ At admission, under the registry lock capture target, current preference and mat
 | Advertised toggle on/off | No inferred encoding; not selectable | `think` = true/false |
 | Token-budget-only or unknown control kind | Metadata only | Metadata only |
 
-Treat catalog `default` as omission; ignore null/non-string effort values. A named `none` is an explicit advertised string, never invented as a synonym for toggle-off. Never collapse a named level into a guessed boolean or budget. Known selectable labels are derived from normalized metadata rather than a hardcoded model/level matrix. Internal toggle labels are `on`/`off`, separate from named choices.
+Treat catalog `default` as omission; ignore null/non-string effort values. A named `none` is an explicit advertised string, never invented as a synonym for toggle-off. Never collapse a named level into a guessed boolean or budget. Known selectable labels are derived from normalized metadata rather than a hardcoded model/level matrix. Boolean command/display choices are `toggle:on`/`toggle:off`, distinct from exact named `on`/`off` strings. Reserve the `toggle:` and `level:` command namespaces: a named string beginning with either prefix is represented as `level:<exact-string>`; all other named strings represent themselves. This escaping is presentation only, never part of a persisted named value or its wire encoding; typed commands and callbacks use the same typed-choice mapping.
 
 Pass pinned settings through `ProviderContext`. Guard by the actual adapter, not merely reuse of OpenAI's builder: Google's native-tools path currently delegates to that builder and must not receive effort. Keep all existing text/JSON/native modes and transport/attempt hooks. Ollama 0.6.2 accepts only boolean/low/medium/high at SDK validation: omit `think` from SDK kwargs and inject the exact validated pinned boolean/string in the existing `_handle_ollama_transport_request` hook, after origin/auth/model/stream checks and before re-encoding body/content-length and existing attempt counting. Reject any conflicting SDK-serialized `think`; do not weaken pin validation, upgrade dependencies, or maintain model tables. Default leaves the field absent.
 
@@ -108,9 +124,11 @@ All root/on-demand/plan/diagnostic/scheduled admissions use their target pair's 
 
 ### 7. Minimal Telegram interaction
 
-Follow the designer's existing-`/models` pattern: bare `/effort` shows the exact active selector, saved/effective choice and a short “New runs only” note. A compact keyboard offers default, available named levels and separately advertised Ollama on/off choices. Also accept `/effort <choice>` as a thin convenience against exactly the same choices; typed values cannot change the model or inject a field. No `/variant` alias, new refresh command or general keyboard framework; refresh remains `/models`.
+Follow the designer's existing-`/models` pattern: bare `/effort` shows the exact active selector, saved/effective choice and a short “New runs only” note. A compact keyboard offers default, available named levels and separately advertised Ollama `toggle:on`/`toggle:off` choices. Also accept `/effort <choice>` as a thin convenience against exactly the same choices; typed values cannot change the model or inject a field. No `/variant` alias, new refresh command or general keyboard framework; refresh remains `/models`.
 
 Default must remain selectable to clear a preference even when metadata is missing or the adapter has no nondefault encoding. When no public snapshot exists, explain that choices can be loaded by refreshing `/models`; do not trigger inference or a hidden refresh. No active model gives `/models` guidance without mutation. Reject invalid choices actionably; no normalization to a different effort. Opaque callback tokens are bounded by Telegram's 64-byte limit and bind principal, connection/model and existing model-selection revision. Recheck current target and advertised choice on use; stale/expired/wrong-principal callbacks mutate nothing. No new settings-revision framework is needed. Run the existing auth and command synchronization policies. Command/help/README registration all expose `/effort`; hidden commands stay hidden.
+
+Choice parsing is an exact lookup in the currently rendered typed-choice map, never free prefix stripping: `level:foo` cannot alias named `foo`; named `level:foo` is rendered as `level:level:foo`. `default` is reserved for omission and is never a named choice. Callback payloads contain only opaque tokens, never choice strings, including arbitrarily long advertised strings.
 
 ## Risks / Trade-offs
 

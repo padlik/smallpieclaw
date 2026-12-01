@@ -67,3 +67,59 @@ The next strict run had zero errors but rejected ten long-requirement warnings. 
 ### 🔴 Outstanding
 
 Reviewer verdict: FAIL then PASS once those two declarative scenarios are added; both are now present. No decision changed, and all other obligations were confirmed intact. Re-run strict validation after this final spec edit.
+
+## Apply readiness — 2026-12-01
+
+Oracle identified two blockers: undefined public reasoning-option shapes and ambiguous toggle/named command labels. User authorized schema research and selected `toggle:on`/`toggle:off`. Design and downstream specs/ADR/tasks were unfrozen; proposal remains frozen. Implementation paused at 0/18. Approved feature branch created; baseline `PATH="$PWD/.venv/bin:$PATH" make check` exited 0 with 6665 passed and 2 pre-existing skips.
+
+## design Round 2 — 2026-12-01
+### 🔴 Fixed
+- Defined the verified additive public control schema and independent malformed-option handling.
+- Distinguished boolean toggle labels from exact named effort, including reserved-prefix escaping.
+### 🟡 Addressed
+- Clarified exact rendered-choice lookup, reserved default, nonempty/non-whitespace-only strings and opaque callback payloads.
+- Recorded public API/schema retrieval date for fixture provenance.
+### 🔴 Outstanding
+
+Reviewer verdict: PASS, confirmed after checking the exploration brief and previous review log. Design refrozen with user-approved wording clarifications. Downstream batches remain unfrozen pending reconciliation and review.
+
+## specs Round 3 — 2026-12-01
+### 🔴 Fixed
+- Made additive control shapes and dynamic named values explicit in the durable delta.
+- Added toggle/named collision and exact reserved-prefix lookup scenarios.
+### 🟡 Addressed
+- No additional edits required for passing; remaining suggested test cases are already obligations of the frozen design and belong in implementation coverage.
+### 🔴 Outstanding
+
+Reviewer verdict: PASS across all four deltas, checked against proposal, refrozen design, exploration brief and relevant main-spec scenarios. Specs refrozen. ADR and tasks remain pending downstream review.
+
+## adr Round 2 — 2026-12-01
+### 🔴 Fixed
+- None required.
+### 🟡 Addressed
+- Confirmed control-schema and command-label clarifications fit the existing advertised-and-encodable policy without altering supersession boundaries.
+### 🔴 Outstanding
+
+Reviewer verdict: PASS. ADR-0052 and its review manifest remain unchanged and are refrozen. Tasks are the remaining downstream batch.
+
+## tasks Round 2 — 2026-12-01
+### 🔴 Fixed
+- Made verified decoder edge cases and collision-safe command validation explicit in tasks 1.2 and 5.1.
+### 🟡 Addressed
+- No additional edits required for passing.
+### 🔴 Outstanding
+
+Reviewer verdict: PASS. Exactly 18 tasks retain complete traceability and focused verification scopes. Tasks refrozen.
+
+## Predecessor scenario preservation — 2026-12-01
+
+Strict validation exited 1 because the catalog delta omitted two scenarios added to main by the archived OpenRouter-removal predecessor. User approved copying both scenarios unchanged from the authoritative main specification. This is a declarative preservation repair, not a change to the four-adapter or provider-only-discovery decisions. `git diff --check` exited 0; strict validation must be rerun after this repair.
+
+## specs Round 4 — 2026-12-01
+### 🔴 Fixed
+- Restored both predecessor scenarios word-for-word, preserving their requirement and ordering.
+### 🟡 Addressed
+- Confirmed unknown provider-discovered metadata remains separate from public effective-view supplementation.
+### 🔴 Outstanding
+
+Reviewer verdict: PASS. All planning batches are refrozen. `openspec validate add-model-effort-and-enrichment --type change --strict` exited 0 with the change valid; `git diff --check` exited 0 before this log-only append. Revised planning must be committed and reach main before implementation resumes. No source changes or implementation tasks completed.

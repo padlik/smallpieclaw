@@ -13,8 +13,8 @@ Initial or unmatched effort SHALL be `default` (omission). Choices SHALL require
 #### Scenario: Ollama advertises a toggle and named levels
 - **GIVEN** an official-cloud model advertises a toggle and levels `low`, `high`, `max`
 - **WHEN** `/effort` presents choices
-- **THEN** default, on, off, low, high and max are available
-- **AND** selecting off sends boolean false while selecting max sends the exact string `max`
+- **THEN** default, toggle:on, toggle:off, low, high and max are available
+- **AND** selecting toggle:off sends boolean false while selecting max sends the exact string `max`
 
 #### Scenario: OpenAI-compatible provider advertises named effort
 - **GIVEN** an `openai` connection's exact matched model advertises `none`, `low`, `high`
@@ -27,6 +27,34 @@ Initial or unmatched effort SHALL be `default` (omission). Choices SHALL require
 - **WHEN** `/effort` presents encodable settings
 - **THEN** only default is offered
 - **AND** no effort field or inferred budget is added to requests
+
+### Requirement: Public reasoning controls have a narrow dynamic schema
+
+The decoder SHALL normalize additive `reasoning_options` array entries of type `toggle`, `effort` with `values`, and `budget_tokens` with optional finite bounds. Known objects SHALL accept only documented keys; malformed or unknown options SHALL NOT discard valid siblings. Named values SHALL remain dynamic and exact; null, `"null"`, `"default"`, non-string, empty and whitespace-only entries SHALL NOT become selectable.
+
+#### Scenario: Mixed control objects retain their typed meanings
+- **GIVEN** options contain `{"type":"toggle"}`, `{"type":"effort","values":["off","max",null,"null","default"]}` and `{"type":"budget_tokens"}`
+- **WHEN** the model's public metadata is normalized
+- **THEN** toggle and named off/max controls remain distinct and the unbounded budget remains advisory
+- **AND** no null/default value becomes a named choice
+
+#### Scenario: Malformed sibling options do not erase valid controls
+- **GIVEN** valid effort values beside an unknown type, an extra-key toggle or an invalid budget
+- **WHEN** the decoder normalizes the model
+- **THEN** valid named values and unrelated model metadata remain usable
+- **AND** invalid options supply no control
+
+#### Scenario: Optional budget bounds use the public numeric contract
+- **GIVEN** budget min and max may each be absent
+- **WHEN** bounds are present
+- **THEN** min must be a finite JSON number at least -1 and max must be a finite JSON number at least 0, excluding booleans
+- **AND** min must not exceed max when both exist; invalid bounds discard that option without creating a selectable setting
+
+#### Scenario: Missing controls differ from known empty controls
+- **GIVEN** one model omits reasoning_options and another supplies an empty array
+- **WHEN** metadata is normalized
+- **THEN** the former controls are unknown and the latter advertise no caller controls
+- **AND** neither case infers a reasoning boolean or invents a selectable option
 
 ### Requirement: Deliberate effort is remembered independently per connection and model
 
