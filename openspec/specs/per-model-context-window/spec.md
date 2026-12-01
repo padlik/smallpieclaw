@@ -55,7 +55,7 @@ A provider context-length rejection SHALL propagate through the existing error c
 - **THEN** the wire payload carries `max_tokens = 1024` regardless of input size or discovered limits
 
 #### Scenario: Optional adapters omit generation fields
-- **GIVEN** a run is pinned to an `openai`, `openrouter`, `google`, or `ollama` connection
+- **GIVEN** a run is pinned to an `openai`, `google`, or `ollama` connection
 - **WHEN** an ordinary chat, native-tool, or JSON request is sent
 - **THEN** the payload contains no output cap, `temperature`, or `top_p`
 
