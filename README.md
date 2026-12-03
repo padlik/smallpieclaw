@@ -93,11 +93,13 @@ base_url       = "https://api.openai.com/v1"
 request_timeout = 120
 ```
 
-Connection fields are exactly `type`, `api_key` (optional), `base_url` (optional) and `request_timeout` — nothing else is accepted. A credential resolves only when the matching provider client is constructed, never at config load, and per-model keys, endpoints, tuning (`temperature`, `top_p`, `max_tokens`) and retry overrides are rejected with an actionable error. Retries are configured agent-wide with `[agent] max_retries` / `retry_delay`.
+Connection fields are exactly `type`, `api_key` (optional), `base_url` (optional), `request_timeout` and optional `models_dev_provider` — nothing else is accepted. The last field is a literal models.dev provider ID for advisory catalog matching, not an endpoint or secret reference; see [Public model information](#public-model-information). A credential resolves only when the matching provider client is constructed, never at config load, and per-model keys, endpoints, tuning (`temperature`, `top_p`, `max_tokens`) and retry overrides are rejected with an actionable error. Retries are configured agent-wide with `[agent] max_retries` / `retry_delay`.
 
-Provider connections are read once at startup and stay fixed for the life of the process: editing a `[providers.<id>]` section (adding, removing or changing `type`, `api_key` reference, `base_url` or `request_timeout`) takes effect only after a restart. Until then, `/models` refresh and new runs keep using the connections the process started with. The value behind an `env:`/`sec:` reference is still read when a provider client is constructed.
+Provider connections are read once at startup and stay fixed for the life of the process: editing a `[providers.<id>]` section (including `models_dev_provider`) takes effect only after a restart. Until then, `/models` refresh and new runs keep using the connections the process started with. The value behind an `env:`/`sec:` reference is still read when a provider client is constructed.
 
-There is no default-model setting: the remembered selection is made (and changed) with `/models` and survives restarts. It is stored on its own in `$XDG_CONFIG_HOME/<agent>/model-selection.toml` as a single line `model = "<connection-id>/<upstream-id>"` — never a key, key reference or endpoint. A `/models` choice is written there (temporary file, then atomic replace) before it becomes active; if the write fails you get an error and the previous choice and file stay as they were. A preference file that cannot be read or parsed is left byte-for-byte untouched (nothing is remembered) until you pick a model with `/models`, which replaces it immediately. The older `models-config.toml` is retired: it is never opened, read, parsed, changed or deleted, and nothing is derived from it. The runtime no longer references it at all, so it produces no notice; select a model deliberately with `/models`. Discovered models are kept apart from that choice, in a disposable cache at `$XDG_CACHE_HOME/<agent>/models-cache.json` (candidate ids, per-provider fresh/stale state and provider-reported display data only — no selection, key, key reference or endpoint). The cache is written atomically but best-effort: if it cannot be saved, `/models` and the startup log say so, the models just discovered stay usable for the session, and your saved choice is unchanged. A cache that cannot be read or parsed is treated as empty (a startup warning is logged), is not rewritten at startup, and is replaced by the next successful refresh; it can always be deleted safely. The retired `models-config.toml` is neither read nor written for the cache. Discovery contacts only your configured provider endpoints (no public model-metadata service). Provider-reported vision and tool-calling flags are display-only: false or unknown flags do not locally block image or native-tool requests. Provider-reported token limits are display-only and never reject or shrink a request locally: an oversized request is sent as is and a genuine provider context-length rejection is reported as a normal failure (see "Context compaction"). The agent never switches models on its own — a pinned model the provider rejects fails that request with the provider's sanitized error instead of substituting another model.
+There is no default-model setting: the remembered selection is made (and changed) with `/models` and survives restarts. It is stored on its own in `$XDG_CONFIG_HOME/<agent>/model-selection.toml` as a single line `model = "<connection-id>/<upstream-id>"` — never a key, key reference or endpoint. A `/models` choice is written there (temporary file, then atomic replace) before it becomes active; if the write fails you get an error and the previous choice and file stay as they were. A preference file that cannot be read or parsed is left byte-for-byte untouched (nothing is remembered) until you pick a model with `/models`, which replaces it immediately. The older `models-config.toml` is retired: it is never opened, read, parsed, changed or deleted, and nothing is derived from it. The runtime no longer references it at all, so it produces no notice; select a model deliberately with `/models`.
+
+Discovered models are kept apart from that choice, in a disposable cache at `$XDG_CACHE_HOME/<agent>/models-cache.json` (candidate ids, per-provider fresh/stale state and provider-reported display data only — no selection, key, key reference or endpoint). The cache is written atomically but best-effort: if it cannot be saved, `/models` and the startup log say so, the models just discovered stay usable for the session, and your saved choice is unchanged. A cache that cannot be read or parsed is treated as empty (a startup warning is logged), is not rewritten at startup, and is replaced by the next successful refresh; it can always be deleted safely. The retired `models-config.toml` is neither read nor written for the cache. Provider discovery contacts only configured provider endpoints; a registry refresh separately fetches public models.dev metadata as described below. Effective vision, tool-calling and token-limit metadata remain advisory: false or unknown flags never locally block image/native-tool requests, and limits never reject or shrink a request. An oversized request is sent as is and a genuine provider context-length rejection is reported as a normal failure (see "Context compaction"). The agent never switches models on its own — a pinned model the provider rejects fails that request with the provider's sanitized error instead of substituting another model.
 
 ### Choosing a model (`/models`)
 
@@ -105,9 +107,54 @@ Selection is by buttons only. `/models` lists up to 20 cached candidates with a 
 
 - **Unsaved bootstrap.** With no `model-selection.toml`, the first cached candidate (ascending code-point order of `<connection-id>/<upstream-id>`) is chosen in memory only: it is active but unsaved (shown as "automatic, unsaved"), is derived again at every restart, and is never written. Press a candidate's button to make a deliberate, saved choice.
 - **Saved choice.** A well-formed saved selector naming a configured connection stays active and displayed whether or not it is cached; the agent never falls back to another model, and a provider rejection of that model is reported as a normal failure.
-- **Empty cache: Refresh first.** Select buttons are drawn from the cache, so with no cached candidates press Refresh first and choose a model once candidates appear. Refresh changes only the cache; it never writes or repairs your selection.
+- **Empty cache: Refresh first.** Select buttons are drawn from the cache, so with no cached candidates press Refresh first and choose a model once candidates appear. Refresh updates inventory/public caches; it never writes or repairs your selection.
 - **Corrupt or unreadable preference.** Nothing is active, nothing is chosen automatically and the file stays byte-for-byte untouched. If candidates are cached, press one button: it replaces the file atomically before the choice becomes active, with no restart. With an empty cache, Refresh first, then press a button. If every provider still returns nothing, chat cannot repair it: fix or delete `model-selection.toml` (one line, `model = "<connection-id>/<upstream-id>"`) yourself and restart.
 - **Explicit routes.** A spawned sub-agent's `model` argument and a job's `model` key take the same exact `<connection-id>/<upstream-id>` form (split at the first `/`; the connection must be a configured `[providers.<id>]` exactly and the rest is sent verbatim, using only that connection's credential). No cache entry or active Main is needed — this holds even when the preference file is corrupt — and nothing is ever substituted. Only requests that omit the selector inherit the active Main selection and are refused while there is none.
+
+### Public model information
+
+All four adapters (`openai`, `anthropic`, `google`, `ollama`) can receive advisory enrichment from [models.dev](https://models.dev). Known provider facts, including explicit false values, take precedence; public data fills only unknown fields. `/models`, prompts and model-selecting tool descriptions share the effective view: separate context/input/output limits, input/output modalities, vision/tool/reasoning support, reasoning controls and temperature support. These are not availability guarantees, request-size gates, sampling settings or output caps. No prices or per-field source labels are shown.
+
+Matching uses an explicit `models_dev_provider`, otherwise a recognized official endpoint, otherwise a unique exact normalized public endpoint match; the upstream model ID must then match exactly. It never searches other providers for a similar model name. Missing/ambiguous matches leave supplemental fields unknown. For a custom proxy or unmatched API-root path, add the correct catalog ID to that connection and restart, then Refresh in `/models`:
+
+```toml
+[providers.my-proxy]
+type = "openai"
+base_url = "https://proxy.example.test/v1"
+api_key = "env:PROXY_API_KEY"
+models_dev_provider = "openai"  # only if this catalog describes this proxy's models
+```
+
+The override is a nonempty literal ID, not `env:`/`sec:` expansion. Unknown IDs give no enrichment; an explicit unknown override does not fall back to endpoint matching. Neither the override nor a catalog URL changes inference routing or credentials.
+
+Each registry refresh (including `/models` Refresh and an existing empty-startup bootstrap refresh) fetches one shared `https://models.dev/api.json` snapshot independently of provider discovery. Otherwise startup loads caches without an extra fetch; there is no polling or inference probe. The public request sends no configured connection/model IDs, private endpoints, credentials or conversation content. It uses no redirects, a 15-second cooperative deadline and a 16-MiB decoded limit.
+
+| Managed file | Purpose |
+|---|---|
+| `$XDG_CACHE_HOME/<agent>/models-cache.json` | Disposable provider-only inventory; owns the candidate list |
+| `$XDG_CACHE_HOME/<agent>/models-dev-cache.json` | Disposable normalized public metadata, fetch time and optional ETag |
+| `$XDG_CONFIG_HOME/<agent>/model-selection.toml` | Durable deliberate model selection |
+| `$XDG_CONFIG_HOME/<agent>/model-effort.toml` | Durable effort intent per configured connection and exact upstream ID |
+
+Public fetch/read/decode/write failures log sanitized warnings only, without an extra Telegram warning or stale badge. Last-good public data remains usable indefinitely; without it, supplemental fields stay unknown. A failed public-cache write still leaves the valid new in-memory data usable. A valid successful refresh may remove entries/options, but never changes saved intent or a running pin. The public catalog cannot add provider candidates or select a model. Both caches can be deleted to discard cached data; keep the two config files to preserve deliberate choices.
+
+### Choosing reasoning effort (`/effort`)
+
+Open `/effort` to see the active model's saved and effective setting and currently available choices. Use its buttons or `/effort <choice>`; both validate the same exact choices and save before reporting success. For example, `/effort high` works only when `high` is currently offered. `/effort default` clears that model's saved override and omits the effort parameter for future admissions; it remains available even without catalog metadata.
+
+| Actual adapter | Selectable advertised controls | Request encoding |
+|---|---|---|
+| `openai` (including compatible services) | Named efforts | `reasoning_effort` = exact string |
+| `ollama` (official cloud only) | Named efforts and boolean toggles | `think` = exact string or boolean |
+| `anthropic`, `google` | Default only | No effort override |
+
+Token budgets and unknown controls are advisory only, never selectable. Boolean choices are `toggle:on` / `toggle:off`; a named `off` is a string, not boolean false. Named values starting with `toggle:` or `level:` are entered as `level:<exact-name>` (for example named `toggle:off` uses `/effort level:toggle:off`). Use the displayed spelling exactly: no aliases or case folding. A named `none` is explicit effort only when advertised; it is not `default`.
+
+Preferences survive switching models and restart and are separate for different configured connections, even when they share a catalog model. If a saved choice disappears or becomes unmatched/unsupported, its saved intent remains but effective effort becomes default. `/effort` shows the distinction. Refresh in `/models` to load current choices; `/effort` does not refresh or probe a provider. Unreadable/corrupt effort state warns and defaults without changing model selection or automatically rewriting the file; a deliberate valid `/effort` save can replace it. Failed saves leave the previous preference unchanged. Expired buttons or a changed model/choice require reopening `/effort`.
+
+**New runs only.** Each Main, on-demand, plan, diagnostic or scheduled execution pins its target pair's effective effort at its one admission, including explicit scheduled targets. Settings changes and metadata refresh never change a running request or its automatic summaries. Idle `/compress` and `/resume` admit current settings afresh, not an earlier run/checkpoint's effort. Graph extraction and embeddings never inherit conversational effort.
+
+Catalog controls can be stale or wrong: advertised does not mean accepted by your provider/account. A rejection uses normal sanitized failure handling; the agent never removes/substitutes effort or switches models to make the request succeed. Choose another advertised setting or `default` deliberately before a new run. See [ADR-0052](adr/0052-enrich-advisory-models-with-explicit-pinned-effort.md) and [the architecture contract](ARCHITECTURE.md#model-metadata-and-effort).
 
 ### Embeddings
 
@@ -134,7 +181,7 @@ Chat configuration that still uses the old model settings stops startup with an 
 - a top-level `[[models]]` table (any field) — configure `[providers.<connection-id>]` and choose a model with `/models`;
 - `[agent]` `default_model`, `background_model`, `fallback_model`, `fallback_models` — choose models with `/models`;
 - `[agent]` `ctx_max_tokens` — use `agent.compaction_threshold_tokens`;
-- any `[providers.<id>]` field other than `type`, `api_key`, `base_url` and `request_timeout` (for example `model`, `max_tokens`, `temperature`, `top_p`, `max_retries`, `retry_delay`, `retries`) — retries are configured once under `[agent]` (`max_retries`, `retry_delay`).
+- any `[providers.<id>]` field other than `type`, `api_key`, `base_url`, `request_timeout` and `models_dev_provider` (for example `model`, `max_tokens`, `temperature`, `top_p`, `max_retries`, `retry_delay`, `retries`) — retries are configured once under `[agent]` (`max_retries`, `retry_delay`).
 
 #### `scheduler.toml`: contained per job
 
@@ -224,7 +271,8 @@ systemctl --user enable --now telegram-agent
 | `/context` | Estimated input tokens by category (system prompt, chat history, tool definitions), the compaction threshold, and the per-MCP-server tool-def breakdown |
 | `/tools` | List all built-in and MCP tools |
 | `/skills` | List available agent skills |
-| `/models` | List discovered models, Refresh them, and select one with its button — no typed selection (👁 = provider reports vision) |
+| `/models` | List discovered models, Refresh them, and select one with its button — no typed selection (👁 = advisory vision support) |
+| `/effort [choice]` | Show saved/effective reasoning effort or save an exact offered choice; new runs only |
 | `/jobs` | Scheduled jobs; sub-commands: `reload`, `pause <tag>`, `resume <tag>`, `remove <tag>`; read-only views: `history <tag>`, `result <execution-id>` |
 | `/agents` | Active sub-agents, scheduled jobs, and plan-step agents (with source category); `/agents cancel <id>` to stop one |
 | `/prompts` | Recent prompts with status and elapsed time; `/prompts search <query> [Nd/Nh] [--status=<S>] [--trace=<T>] [--since=<ISO>] [--until=<ISO>] [--page=<N>]` to search history; `/prompts show <id>` for full record |
@@ -249,15 +297,16 @@ each provider's fresh/stale status, the current selection state
 (active and saved, active as an unsaved automatic choice, no selection, or a saved
 choice that's no longer available — an active selector is shown even when it is
 not in the cache), and each
-model's provider-reported capabilities and token limits (known/unknown/unsupported).
-Everything shown is advisory, provider-reported display data: capability flags and
+model's effective capabilities and token limits (known/unknown/unsupported),
+supplemented by exact matched public metadata where provider facts are unknown.
+Everything shown is advisory display data: capability flags and
 context/token limits never cause a local admission decision or rejection, although the
 provider or its adapter can still reject a request.
 Appearing in this list reflects what a provider advertises, not a guarantee the
 model is currently callable.
 An unreadable model cache or an invalid saved selection is reported in `/models`
 with a fixed message and never shows file content. With an empty cache the list
-tells you to tap Refresh (which updates only the cache, never your selection)
+tells you to tap Refresh (which updates inventory/public caches, never your selection)
 and choose a model with its button once candidates appear.
 Selection buttons use opaque tokens bound to your user and chat for five minutes.
 Expired buttons, a bot restart, or token-cache eviction require reopening `/models`.
@@ -360,7 +409,7 @@ Send any file to Telegram to save it to `downloads/`. Photos with a caption are 
 📷 + "Is there anything wrong with this network diagram?"
 ```
 
-Supported vision providers: OpenAI (`gpt-4o`), Anthropic (`claude-3+`), Google Gemini, Ollama (LLaVA, llama3.2-vision). The `/models` view badges models whose provider reports vision support; that badge is advisory (there is no `vision` config field) and never blocks a request. Images are always sent to the run's pinned model on its own route; if that model cannot accept images the provider's sanitized rejection is reported as a normal failure — select a vision-capable model yourself (for example via `/models`); the agent never switches models automatically.
+Supported vision providers: OpenAI (`gpt-4o`), Anthropic (`claude-3+`), Google Gemini, Ollama (LLaVA, llama3.2-vision). The `/models` view badges models whose effective metadata reports vision support; that badge is advisory (there is no `vision` config field) and never blocks a request. Images are always sent to the run's pinned model on its own route; if that model cannot accept images the provider's sanitized rejection is reported as a normal failure — select a vision-capable model yourself (for example via `/models`); the agent never switches models automatically.
 
 ### Built-in tools reference
 
@@ -725,7 +774,7 @@ During shutdown, queued sub-agents are cancelled and cleaned up before the norma
 | `google` | Google Gemini | Leave `base_url` empty |
 | `anthropic` | Anthropic Claude | Leave `base_url` empty |
 | `ollama` | Ollama Cloud | `base_url = "https://ollama.com"`, API key required (local/keyless Ollama is not supported) |
-| `openai` | Any OAI-compatible | Explicit `base_url`, e.g. OpenRouter `https://openrouter.ai/api/v1`, xAI Grok, Together, Fireworks, LM Studio. Handled exactly like OpenAI: single-page model list, no context/output/vision metadata. Without `base_url` requests go to api.openai.com |
+| `openai` | Any OAI-compatible | Explicit `base_url`, e.g. OpenRouter `https://openrouter.ai/api/v1`, xAI Grok, Together, Fireworks, LM Studio. Handled exactly like OpenAI: single-page provider model list; unknown metadata can be supplemented by an exact public match. Without `base_url` requests go to api.openai.com |
 
 There is no `openrouter` type: a config with `type = "openrouter"` fails at startup. Use `type = "openai"` with `base_url = "https://openrouter.ai/api/v1"` (likewise `provider = "openai"` + `base_url` under `[embeddings]`, and `extraction_provider = "openai"` + `extraction_base_url` under `[graph_memory]`).
 

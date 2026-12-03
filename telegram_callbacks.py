@@ -10,7 +10,8 @@ import logging
 import os
 from typing import TYPE_CHECKING
 
-from telegram import Update
+from telegram import CallbackQuery, Update
+from telegram.error import TelegramError
 from telegram.constants import ParseMode
 from telegram.ext import ContextTypes
 
@@ -167,6 +168,67 @@ async def cb_model_switch(iface: "TelegramInterface", update: Update, ctx: Conte
         await query.edit_message_text(_MODELS_REOPEN_TEXT)
     except Exception:
         pass
+
+
+_EFFORT_REOPEN_TEXT = "⌛ This selection is no longer valid. Send /effort to see current choices."
+_EFFORT_UNKNOWN_TEXT = "❌ Could not confirm the effort change. Send /effort to check the saved value."
+
+
+async def _ack_effort_query(query: CallbackQuery) -> None:
+    """Acknowledge an effort button press; a Telegram failure is logged by fixed label only."""
+    try:
+        await query.answer()
+    except TelegramError:
+        logger.warning("effort selection acknowledgement failed")
+
+
+@_require_cb_auth
+async def cb_effort_select(iface: "TelegramInterface", update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    """Redeem an opaque `/effort` button through ``registry.set_effort`` only.
+
+    The token's selector, selection revision and exact choice key are passed
+    to the registry, which atomically rechecks the active target, revision
+    and current choices and persists before any success is shown. Every
+    stale cause (unknown, expired, foreign, changed model, removed choice)
+    gets one generic reopen message; nothing about the token is logged.
+    Any other ordinary registry failure has an unknown outcome and gets fixed
+    "could not confirm" copy; cancellation propagates.
+    """
+    from model_registry import ModelRegistryError
+    from telegram_commands import _EFFORT_SAVE_FAILED
+    from telegram_formatter import render_effort_saved
+
+    query = update.callback_query
+    registry = getattr(iface, "model_registry", None)
+    tokens = getattr(iface, "effort_tokens", None)
+    user_id = _principal_id(query.from_user.id if query.from_user else None)
+    chat_id = _callback_chat_id(update)
+
+    issuance = None
+    if registry is not None and tokens is not None and user_id is not None and chat_id is not None:
+        issuance = tokens.resolve(query.data, user_id=user_id, chat_id=chat_id)
+
+    text = _EFFORT_REOPEN_TEXT
+    if issuance is not None:
+        try:
+            result = await asyncio.to_thread(
+                registry.set_effort, issuance.selector, issuance.choice,
+                expected_selection_revision=issuance.selection_revision,
+            )
+        except ModelRegistryError as exc:
+            if exc.code == "persistence_failed":
+                text = _EFFORT_SAVE_FAILED
+        except Exception:  # contain any ordinary registry failure; the outcome is unknown
+            logger.warning("effort selection failed unexpectedly")
+            text = _EFFORT_UNKNOWN_TEXT
+        else:
+            text = render_effort_saved(issuance.selector, issuance.choice, recovered=result.status == "recovered")
+
+    await _ack_effort_query(query)
+    try:
+        await query.edit_message_text(text, parse_mode=ParseMode.HTML)
+    except TelegramError:
+        logger.debug("Could not edit effort selection message")
 
 
 @_require_cb_auth

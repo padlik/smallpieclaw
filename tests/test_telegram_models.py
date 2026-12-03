@@ -304,17 +304,24 @@ def _reported_shown_and_total(text: str) -> tuple[int, int]:
 
 
 def _complete_entries(text: str, candidate_ids: list[str]) -> list[str]:
-    """Return the subset of `candidate_ids` that render with all six fields,
+    """Return the subset of `candidate_ids` that render with every field,
     using each id's position (and the next *present* candidate's position)
-    as the block boundary — so a cut mid-fields is caught, not hidden."""
+    as the block boundary — so a cut mid-fields is caught, not hidden.
+
+    A block is complete with all ten verbose field names, or (compact
+    layout, task 5.3) all ten legend-mapped compact keys."""
     present = [cid for cid in candidate_ids if cid in text]
     complete: list[str] = []
     for pos, cid in enumerate(present):
         start = text.index(cid)
         end = text.index(present[pos + 1]) if pos + 1 < len(present) else len(text)
         block = text[start:end]
-        fields = ("context_tokens", "input_tokens", "output_tokens", "vision", "tool_calling", "reasoning")
-        if all(field in block for field in fields):
+        verbose = (
+            "context_tokens", "input_tokens", "output_tokens", "vision", "tool_calling", "reasoning",
+            "input_modalities", "output_modalities", "temperature_param", "reasoning_controls",
+        )
+        compact = (" ctx:", " in:", " out:", " vis:", " tool:", " rsn:", " im:", " om:", " tp:", " rc:")
+        if all(field in block for field in verbose) or all(key in block for key in compact):
             complete.append(cid)
     return complete
 

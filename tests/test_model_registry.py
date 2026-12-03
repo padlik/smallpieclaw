@@ -18,6 +18,7 @@ import pytest
 
 from model_registry import (
     CatalogDocument,
+    CatalogView,
     ModelMetadata,
     ModelRecord,
     ModelRegistry,
@@ -26,6 +27,10 @@ from model_registry import (
     RunModel,
 )
 from model_settings import ModelCache, ModelPreference
+from models_dev_cache import ModelsDevCache
+from models_dev_catalog import ModelsDevCatalog
+from models_dev_fetch import FetchResult, PreviousSnapshot
+from models_dev_schema import PublicCatalog, PublicModelMetadata, PublicProvider
 from tests.model_stores import ModelStores
 from config_schema import ProviderConfig, ResolvedProviderConnection
 
@@ -2339,3 +2344,254 @@ def test_explicit_admission_without_main_still_works_with_corrupt_preference_and
     assert run.model.id == "p/not-cached"
     assert registry.selection_notice is not None
     assert selection.read_bytes() == b"model = 7\n"
+
+
+# ---------------------------------------------------------------------------
+# Task 2.3: public models.dev service at registry refresh
+# ---------------------------------------------------------------------------
+
+
+def _public_service(
+    tmp_path: Path, fetch: Callable[[PreviousSnapshot | None], FetchResult]
+) -> ModelsDevCatalog:
+    """A real ``ModelsDevCatalog`` over a temp cache with an injected fetch boundary."""
+    return ModelsDevCatalog(ModelsDevCache(tmp_path / "models-dev.json"), fetch=fetch, clock=lambda: 7.0)
+
+
+def _public_catalog(*model_ids: str) -> PublicCatalog:
+    """A one-provider public catalog listing ``model_ids``."""
+    from types import MappingProxyType
+
+    models = MappingProxyType({m: PublicModelMetadata(context_tokens=10) for m in model_ids})
+    return PublicCatalog(MappingProxyType({"acme": PublicProvider("acme", models)}))
+
+
+@pytest.mark.parametrize(
+    "provider_outcome",
+    ["success", "failure", "none"],
+)
+def test_refresh_fetches_public_once_per_invocation_independent_of_providers(
+    tmp_path: Path, provider_outcome: str
+) -> None:
+    """Each refresh fetches public once, whatever the providers do; construction never does."""
+    calls: list[PreviousSnapshot | None] = []
+
+    def fetch(previous: PreviousSnapshot | None) -> FetchResult:
+        """Record the call and return an updated public catalog."""
+        calls.append(previous)
+        return FetchResult("updated", _public_catalog("m"), None)
+
+    stores = ModelStores.at(tmp_path)
+    discovery = FakeDiscovery()
+    connections = {} if provider_outcome == "none" else {"p": config()}
+    discovery.responses["p"] = (
+        inventory(models=(model("a"),)) if provider_outcome == "success" else OSError("down")
+    )
+    public = _public_service(tmp_path, fetch)
+    registry = stores.registry(connections, discovery, resolve, public_catalog=public)
+    assert calls == []  # construction never fetches
+    registry.refresh()
+    assert len(calls) == 1
+    registry.refresh()
+    assert len(calls) == 2
+    snapshot = registry.public_snapshot()
+    assert snapshot is not None and snapshot.catalog == _public_catalog("m")
+
+
+def test_public_failure_is_not_a_provider_outcome_and_keeps_selection_and_pins(
+    tmp_path: Path,
+) -> None:
+    """A public failure stays out of the report and leaves selection and pins intact."""
+
+    def fetch(previous: PreviousSnapshot | None) -> FetchResult:
+        """Simulate a failed public fetch with no previous snapshot."""
+        return FetchResult("failed", None, None)
+
+    stores = ModelStores.at(tmp_path)
+    discovery = FakeDiscovery()
+    discovery.responses["p"] = inventory(models=(model("a"),))
+    registry = stores.registry({"p": config()}, discovery, resolve, public_catalog=_public_service(tmp_path, fetch))
+    registry.select("p/a")
+    pin = registry.admit()
+    before = registry.view()
+    report = registry.refresh()
+    assert report.error_codes == () and report.stale_provider_ids == () and report.persisted
+    assert report.refreshed_provider_ids == ("p",)
+    after = registry.view()
+    assert after.active_model_id == "p/a" and after.selection_revision == before.selection_revision
+    assert registry.selection_notice is None
+    assert pin.model.id == "p/a" and pin.selection_revision == before.selection_revision
+    assert registry.public_snapshot() is None
+
+
+def test_blocked_public_fetch_does_not_hold_selection_or_admission_lock(tmp_path: Path) -> None:
+    """Selection, admission and view stay responsive while the public fetch is blocked."""
+    entered, release = threading.Event(), threading.Event()
+
+    def fetch(previous: PreviousSnapshot | None) -> FetchResult:
+        """Block until released, then return an updated public catalog."""
+        entered.set()
+        assert release.wait(5)
+        return FetchResult("updated", _public_catalog("m"), None)
+
+    stores = ModelStores.at(tmp_path)
+    discovery = FakeDiscovery()
+    discovery.responses["p"] = inventory(models=(model("a"),))
+    registry = stores.registry({"p": config()}, discovery, resolve, public_catalog=_public_service(tmp_path, fetch))
+    worker = threading.Thread(target=registry.refresh)
+    worker.start()
+    try:
+        assert entered.wait(5)
+        done: list[CatalogView | RunModel] = []
+        probe = threading.Thread(target=lambda: done.extend([registry.select("p/b"), registry.admit(), registry.view()]))
+        probe.start()
+        probe.join(2)
+        assert not probe.is_alive() and len(done) == 3
+    finally:
+        release.set()
+        worker.join(5)
+    assert not worker.is_alive()
+    assert registry.view().active_model_id == "p/b"
+
+
+def test_registry_without_public_service_has_no_public_snapshot(tmp_path: Path) -> None:
+    """Without an injected public service the accessor reports no snapshot."""
+    registry, _stores, discovery = make_registry(tmp_path)
+    discovery.responses["p"] = inventory(models=(model("a"),))
+    registry.refresh()
+    assert registry.public_snapshot() is None
+
+
+# ---------------------------------------------------------------------------
+# Panel fix round 1: public refresh containment (BLOCKER) and per-view association (LOW4)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "boom", [RuntimeError("secret-detail"), UnicodeEncodeError("ascii", "é", 0, 1, "secret-detail")],
+    ids=["runtime", "unicode_encode"],
+)
+def test_unexpected_public_failure_never_aborts_provider_refresh(
+    tmp_path: Path, boom: Exception, caplog: pytest.LogCaptureFixture
+) -> None:
+    """An ordinary exception from the public service keeps providers refreshing and the last good snapshot."""
+    calls: list[int] = []
+
+    def fetch(previous: PreviousSnapshot | None) -> FetchResult:
+        """First refresh succeeds; the second raises unexpectedly."""
+        calls.append(1)
+        if len(calls) == 1:
+            return FetchResult("updated", _public_catalog("m"), None)
+        raise boom
+
+    stores = ModelStores.at(tmp_path)
+    discovery = FakeDiscovery()
+    discovery.responses["p"] = inventory(models=(model("a"),))
+    registry = stores.registry({"p": config()}, discovery, resolve, public_catalog=_public_service(tmp_path, fetch))
+    registry.refresh()
+    discovery.responses["p"] = inventory(models=(model("a"), model("b")))
+    with caplog.at_level("WARNING"):
+        report = registry.refresh()
+    assert report.refreshed_provider_ids == ("p",) and report.error_codes == ()
+    assert {m.id for m in registry.view().models} == {"p/a", "p/b"}
+    snapshot = registry.public_snapshot()
+    assert snapshot is not None and snapshot.catalog == _public_catalog("m")
+    assert "secret-detail" not in caplog.text
+    assert "models.dev catalog refresh failed unexpectedly" in caplog.text
+
+
+def test_public_cancellation_style_base_exception_is_not_swallowed(tmp_path: Path) -> None:
+    """Only ordinary exceptions are contained; BaseException (e.g. KeyboardInterrupt) propagates."""
+
+    def fetch(previous: PreviousSnapshot | None) -> FetchResult:
+        """Raise a non-ordinary exception."""
+        raise KeyboardInterrupt
+
+    stores = ModelStores.at(tmp_path)
+    discovery = FakeDiscovery()
+    discovery.responses["p"] = inventory(models=(model("a"),))
+    registry = stores.registry({"p": config()}, discovery, resolve, public_catalog=_public_service(tmp_path, fetch))
+    with pytest.raises(KeyboardInterrupt):
+        registry.refresh()
+
+
+def test_real_fetch_with_non_ascii_etag_then_next_refresh_works(tmp_path: Path) -> None:
+    """End-to-end regression: a non-ASCII response ETag cannot break the next refresh or bootstrap."""
+    from models_dev_fetch import fetch_public_catalog
+
+    body = (Path(__file__).parent / "fixtures" / "models_dev" / "public_snapshot_2026-12-01.json").read_bytes()
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        """Serve the fixture with a non-ASCII ETag."""
+        seen.append(request)
+        return httpx.Response(200, headers=[(b"ETag", b'"\xe9t"')], stream=httpx.ByteStream(body))
+
+    transport = httpx.MockTransport(handler)
+    cache = ModelsDevCache(tmp_path / "models-dev.json")
+    service = ModelsDevCatalog(cache, fetch=lambda previous: fetch_public_catalog(previous, transport=transport))
+    stores = ModelStores.at(tmp_path)
+    discovery = FakeDiscovery()
+    discovery.responses["p"] = inventory(models=(model("a"),))
+    registry = stores.registry({"p": config()}, discovery, resolve, public_catalog=service)
+    registry.refresh()
+    assert registry.public_snapshot() is not None and registry.public_snapshot().etag is None
+    # Bootstrap from the persisted cache, then refresh again.
+    reloaded = ModelsDevCatalog(cache, fetch=lambda previous: fetch_public_catalog(previous, transport=transport))
+    assert reloaded.snapshot() is not None and reloaded.snapshot().etag is None
+    registry2 = stores.registry({"p": config()}, discovery, resolve, public_catalog=reloaded)
+    report = registry2.refresh()
+    assert report.refreshed_provider_ids == ("p",)
+    assert len(seen) == 2 and all("if-none-match" not in r.headers for r in seen)
+
+
+def _associated_catalog(context: int) -> PublicCatalog:
+    """A public catalog whose ``acme`` provider associates with ``https://provider.invalid``."""
+    from types import MappingProxyType
+
+    models = MappingProxyType({m: PublicModelMetadata(context_tokens=context) for m in ("a", "b", "c")})
+    return PublicCatalog(
+        MappingProxyType({
+            "acme": PublicProvider("acme", models, "https://provider.invalid"),
+            "other": PublicProvider("other", MappingProxyType({"x": PublicModelMetadata(context_tokens=1)}), None),
+        })
+    )
+
+
+def test_view_resolves_association_once_per_connection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """view() resolves each connection's catalog provider once, not once per model, with exact semantics."""
+    import model_registry
+
+    catalogs = iter([_associated_catalog(10), _associated_catalog(20)])
+    stores = ModelStores.at(tmp_path)
+    discovery = FakeDiscovery()
+    ctx = None
+    discovery.responses["p"] = inventory(models=tuple(model(m, context=ctx) for m in ("a", "b", "c", "zz")))
+    discovery.responses["q"] = inventory("q", models=(model("x", "q", context=ctx),))
+    registry = stores.registry(
+        {"p": config(), "q": config("q", url="https://other.invalid")},
+        discovery, resolve,
+        public_catalog=_public_service(tmp_path, lambda previous: FetchResult("updated", next(catalogs), None)),
+    )
+    registry.refresh()
+    real = model_registry.resolve_catalog_provider
+    calls: list[str | None] = []
+
+    def counting(catalog: PublicCatalog, adapter: str, base_url: str | None, override: str | None = None):
+        """Count association resolutions."""
+        calls.append(base_url)
+        return real(catalog, adapter, base_url, override)
+
+    monkeypatch.setattr(model_registry, "resolve_catalog_provider", counting)
+    view = registry.view()
+    assert sorted(calls) == ["https://other.invalid", "https://provider.invalid"]
+    contexts = {m.id: m.metadata.context_tokens for m in view.models}
+    assert contexts == {"p/a": 10, "p/b": 10, "p/c": 10, "p/zz": None, "q/x": None}
+    # No persistent identity cache: the next operation re-resolves against the new snapshot.
+    registry.refresh()
+    calls.clear()
+    view = registry.view()
+    assert len(calls) == 2
+    assert {m.id: m.metadata.context_tokens for m in view.models}["p/a"] == 20

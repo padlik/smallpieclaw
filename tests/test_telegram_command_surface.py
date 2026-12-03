@@ -193,6 +193,19 @@ class TestBotCommandDiscovery:
         assert not (catalog_ish & set(bot_commands))
         assert not (catalog_ish & set(handler_commands))
 
+    def test_effort_is_registered_in_menu_handlers_and_help_without_aliases(self) -> None:
+        """Task 5.1: /effort is public next to /models; no /variant or refresh command."""
+        iface = _make_iface()
+        bot_commands = _collect_bot_commands(iface)
+        handler_commands = _collect_handler_command_names(iface)
+        assert bot_commands.count("effort") == 1
+        assert bot_commands.index("effort") == bot_commands.index("models") + 1
+        assert handler_commands.count("effort") == 1
+        assert not ({"variant", "refresh"} & (set(bot_commands) | set(handler_commands)))
+        help_text = _get_help_text(iface)
+        assert "  /effort  — show or set the active model's reasoning effort (/effort &lt;choice&gt;)\n" in help_text
+        assert "/variant" not in help_text
+
 
 # ---------------------------------------------------------------------------
 # Tests: /mcp auth commands

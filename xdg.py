@@ -55,6 +55,16 @@ class XDGPaths:
         """Path of the isolated graph-memory component log (mirrors ``graph_memory_db`` naming)."""
         return self.logs_dir / "graph_memory.log"
 
+    @property
+    def models_dev_cache_file(self) -> Path:
+        """Disposable public models.dev catalog cache (cache home; public metadata only)."""
+        return self.cache_home / "models-dev-cache.json"
+
+    @property
+    def model_effort_file(self) -> Path:
+        """Durable per-model effort preferences (protected config home)."""
+        return self.config_home / "model-effort.toml"
+
 
 def xdg_paths(agent_name: str) -> XDGPaths:
     """Resolve all XDG paths for *agent_name*.

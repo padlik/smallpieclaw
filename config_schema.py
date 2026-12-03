@@ -379,6 +379,8 @@ class ProviderConfig:
     api_key: str = field(default="", repr=False)
     base_url: str = field(default="", repr=False)
     request_timeout: int | float = 120
+    # Literal public models.dev catalog ID (never a reference); enrichment only.
+    models_dev_provider: str | None = None
 
 
 @dataclass(frozen=True)
@@ -1079,7 +1081,7 @@ def resolve_model_id(selected: str, configured_models: list[dict]) -> str:
 # ---------------------------------------------------------------------------
 
 _PROVIDER_TYPES = ("openai", "anthropic", "google", "ollama")
-_PROVIDER_FIELDS = {"type", "api_key", "base_url", "request_timeout"}
+_PROVIDER_FIELDS = {"type", "api_key", "base_url", "request_timeout", "models_dev_provider"}
 
 
 def _validate_provider_structure(raw: dict) -> None:
@@ -1120,7 +1122,7 @@ def _validate_provider_structure(raw: dict) -> None:
                 )
                 raise ConfigError(
                     f"providers.{connection_id}.{key} is unsupported; a provider connection "
-                    "accepts only type, api_key, base_url and request_timeout "
+                    "accepts only type, api_key, base_url, request_timeout and models_dev_provider "
                     f"({guidance})"
                 )
         adapter = entry.get("type")
@@ -1133,6 +1135,12 @@ def _validate_provider_structure(raw: dict) -> None:
             raise ConfigError(f"providers.{connection_id}.api_key must be a string")
         if "base_url" in entry and not isinstance(entry["base_url"], str):
             raise ConfigError(f"providers.{connection_id}.base_url must be a string")
+        if "models_dev_provider" in entry:
+            catalog_id = entry["models_dev_provider"]
+            if not isinstance(catalog_id, str) or not catalog_id.strip():
+                raise ConfigError(
+                    f"providers.{connection_id}.models_dev_provider must be a nonempty string"
+                )
         timeout = entry.get("request_timeout", 120)
         if (
             isinstance(timeout, bool)
@@ -1208,6 +1216,7 @@ def _parse_providers(raw: dict) -> dict[str, ProviderConfig]:
             api_key=api_key,
             base_url=urlunsplit(url_parts._replace(path=url_parts.path.rstrip("/"))),
             request_timeout=cast(int | float, timeout_value),
+            models_dev_provider=entry.get("models_dev_provider"),
         )
 
     return result

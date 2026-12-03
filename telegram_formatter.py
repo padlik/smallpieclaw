@@ -11,14 +11,20 @@ from __future__ import annotations
 
 import html
 import re
+import unicodedata
 from dataclasses import dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING, Callable
 
-from model_registry import bounded_selector_evidence
+from catalog_presentation import budget_bound_text, capped, quote_name
+from model_effort import EffortIntent, ToggleEffort
+from models_dev_schema import ReasoningControls
+from model_registry import DEFAULT_EFFORT_CHOICE, EffortState, bounded_selector_evidence
+from model_registry import effort_choice_key  # exact rendered-key rule, no copy
 
 if TYPE_CHECKING:
     from model_registry import CatalogView, ModelRecord, ProviderState
+    from models_dev_schema import TokenBudget
 
 # ---------------------------------------------------------------------------
 # HTML tag sanitisation
@@ -478,6 +484,10 @@ _MODELS_DISPLAY_CAP = 20
 #: model value can never push the whole message over Telegram's limit.
 _CATALOG_FIELD_BOUND = 200
 
+#: Tighter per-token bound for ``/effort`` values: many choice tokens share one
+#: line, so each is ellipsized (before escaping) well below the catalog bound.
+_EFFORT_TOKEN_BOUND = 60
+
 _SELECTION_STATUS_LABELS = {
     "active": "active",
     "no_selection": "no selection",
@@ -506,6 +516,46 @@ def _catalog_field_line(field_name: str, value_text: str) -> str:
     return f"  {html.escape(field_name)}: {html.escape(value_text)}"
 
 
+_VERBOSE_NAMED_CAP = 6
+_VERBOSE_BUDGET_CAP = 3
+
+
+def _verbose_modalities(values: tuple[str, ...] | None) -> str:
+    """Raw (unescaped, bounded) modality text: unknown, none advertised, or the list."""
+    if values is None:
+        return "unknown"
+    if not values:
+        return "none advertised"
+    return _bound_catalog_text(", ".join(values))
+
+
+def _verbose_budget(budget: TokenBudget) -> str:
+    """Comma-grouped advisory ``min–max``; an absent bound is ``unbounded``."""
+    low = budget_bound_text(budget.min_tokens, grouped=True, unknown="unbounded")
+    high = budget_bound_text(budget.max_tokens, grouped=True, unknown="unbounded")
+    return f"{low}–{high}"
+
+
+def _verbose_controls(controls: ReasoningControls | None) -> str:
+    """Escaped HTML reasoning-controls value: toggle, named values, advisory budgets."""
+    if controls is None:
+        return "unknown"
+    if controls == ReasoningControls():
+        return "none advertised"
+    clauses = [f"toggle: {'yes' if controls.toggle else 'no'}"]
+    if controls.effort_values:
+        names, more = capped(controls.effort_values, _VERBOSE_NAMED_CAP)
+        named = [_effort_code(value) for value in names] + ([f"+{more} more (see /effort)"] if more else [])
+        clauses.append("named: " + ", ".join(named))
+    else:
+        clauses.append("named: none")
+    if controls.budgets:
+        shown, more = capped(controls.budgets, _VERBOSE_BUDGET_CAP)
+        budgets = ", ".join([_verbose_budget(budget) for budget in shown] + ([f"+{more} more"] if more else []))
+        clauses.append(f"token budget: {budgets} (advisory only)")
+    return "; ".join(clauses)
+
+
 def _format_catalog_model(record: "ModelRecord", active_model_id: str | None) -> list[str]:
     """One multi-line, fully-labeled block — used while it still fits the budget."""
     active_mark = "✅" if record.id == active_model_id else "⬜"
@@ -528,14 +578,28 @@ def _format_catalog_model(record: "ModelRecord", active_model_id: str | None) ->
         _catalog_field_line("vision", _capability_label(metadata.vision)),
         _catalog_field_line("tool_calling", _capability_label(metadata.tool_calling)),
         _catalog_field_line("reasoning", _capability_label(metadata.reasoning)),
+        _catalog_field_line("input_modalities", _verbose_modalities(metadata.input_modalities)),
+        _catalog_field_line("output_modalities", _verbose_modalities(metadata.output_modalities)),
+        _catalog_field_line("temperature_param", _capability_label(metadata.temperature)),
+        f"  reasoning_controls: {_verbose_controls(metadata.reasoning_controls)}",
     ]
 
 
 #: Legend for the dense one-line-per-model layout used once the fully
 #: labeled layout cannot fit every ~20 capped entries in one message.
 _COMPACT_LEGEND = (
-    "<i>y=known-yes n=known-no ?=unknown · provider-reported, advisory only</i>"
+    "<i>ctx=context in=input out=output vis=vision tool=tool_calling rsn=reasoning "
+    "im=input_modalities om=output_modalities tp=temperature_param rc=reasoning_controls "
+    "y=known-yes n=known-no ?=unknown none=known empty "
+    "rc:toggle/names/budget:min-max(u=unbounded) 'name'=literal advertised value · effective metadata, advisory only</i>"
 )
+
+#: Per-value bound for dynamic strings (modalities, effort names) in a compact row.
+_COMPACT_VALUE_BOUND = 24
+
+#: Honest per-model count caps for reasoning controls (overflow is always counted).
+_COMPACT_NAMED_CAP = 3
+_COMPACT_BUDGET_CAP = 2
 
 
 def _compact_numeric(value: int | None) -> str:
@@ -550,21 +614,69 @@ def _compact_capability(value: bool | None) -> str:
     return "?"
 
 
-def _format_catalog_model_compact(record: "ModelRecord", active_model_id: str | None) -> str:
-    """One dense line carrying every field's literal name, value, and source.
+def _compact_text(value: str) -> str:
+    """Bound one dynamic compact value first, then escape it."""
+    return html.escape(_bound_catalog_text(value, _COMPACT_VALUE_BOUND))
 
-    Values are abbreviated (y/n/?) but every field *name* stays literal, so
-    completeness checks never mistake a compacted row for a half-rendered one.
+
+def _compact_name(value: str) -> str:
+    """Bound, quote as a literal name, then escape only ``&<>`` (text context)."""
+    return html.escape(quote_name(_bound_catalog_text(value, _COMPACT_VALUE_BOUND)), quote=False)
+
+
+def _compact_modalities(values: tuple[str, ...] | None) -> str:
+    """``?`` unknown, ``none`` known empty, else the joined list bounded as one field."""
+    if values is None:
+        return "?"
+    if not values:
+        return "none"
+    return _compact_text(",".join(values))
+
+
+def _compact_budget(budget: TokenBudget) -> str:
+    """Actual ``min-max`` bounds; ``u`` marks an absent bound."""
+    low = budget_bound_text(budget.min_tokens, grouped=False, unknown="u")
+    high = budget_bound_text(budget.max_tokens, grouped=False, unknown="u")
+    return f"{low}-{high}"
+
+
+def _compact_controls(controls: ReasoningControls | None) -> str:
+    """Dense ``rc`` token: toggle, named values and real budget bounds."""
+    if controls is None:
+        return "?"
+    segments: list[str] = ["toggle"] if controls.toggle else []
+    names, more_names = capped(controls.effort_values, _COMPACT_NAMED_CAP)
+    segments.extend(_compact_name(value) for value in names)
+    if more_names:
+        segments.append(f"{more_names}more")
+    if controls.budgets:
+        shown, more = capped(controls.budgets, _COMPACT_BUDGET_CAP)
+        bounds = [_compact_budget(budget) for budget in shown] + ([f"+{more}more"] if more else [])
+        segments.append("budget:" + ",".join(bounds))
+    return "+".join(segments) or "none"
+
+
+def _format_catalog_model_compact(record: "ModelRecord", active_model_id: str | None) -> str:
+    """One dense line carrying every field's value under a legend-mapped short key.
+
+    Keys (``ctx``, ``in``, ... ``rc``) and values (y/n/?) are abbreviated and
+    explained once by ``_COMPACT_LEGEND``; every one of the ten keys is always
+    present, so a compacted row is never mistaken for a half-rendered one.
+    The catalog-wide advisory wording lives in the section header.
     """
     active_mark = "✅" if record.id == active_model_id else "⬜"
     metadata = record.metadata
     fields = " ".join([
-        f"context_tokens:{_compact_numeric(metadata.context_tokens)}",
-        f"input_tokens:{_compact_numeric(metadata.input_tokens)}",
-        f"output_tokens:{_compact_numeric(metadata.output_tokens)}",
-        f"vision:{_compact_capability(metadata.vision)}",
-        f"tool_calling:{_compact_capability(metadata.tool_calling)}",
-        f"reasoning:{_compact_capability(metadata.reasoning)}",
+        f"ctx:{_compact_numeric(metadata.context_tokens)}",
+        f"in:{_compact_numeric(metadata.input_tokens)}",
+        f"out:{_compact_numeric(metadata.output_tokens)}",
+        f"vis:{_compact_capability(metadata.vision)}",
+        f"tool:{_compact_capability(metadata.tool_calling)}",
+        f"rsn:{_compact_capability(metadata.reasoning)}",
+        f"im:{_compact_modalities(metadata.input_modalities)}",
+        f"om:{_compact_modalities(metadata.output_modalities)}",
+        f"tp:{_compact_capability(metadata.temperature)}",
+        f"rc:{_compact_controls(metadata.reasoning_controls)}",
     ])
     return (
         f"{active_mark} <code>{html.escape(_bound_catalog_text(record.id))}</code> "
@@ -645,7 +757,7 @@ def _providers_header_line(total: int, shown: int) -> str:
     return "<b>Providers</b>"
 
 
-_MODELS_ADVISORY = "(advisory, provider-reported)"
+_MODELS_ADVISORY = "(effective metadata, advisory only)"
 _EMPTY_CACHE_GUIDANCE = "No models are cached yet. Tap 🔄 Refresh, then choose one with its button."
 
 
@@ -794,3 +906,100 @@ def _fit_blocks(blocks: list[list[str]], budget: int) -> list[list[str]]:
         kept.append(block)
         size += added
     return kept
+
+
+def _effort_label(intent: EffortIntent | None) -> str:
+    """Render one effort intent as its exact rendered choice key."""
+    if intent is None:
+        return DEFAULT_EFFORT_CHOICE
+    if isinstance(intent, ToggleEffort):
+        return "toggle:on" if intent.enabled else "toggle:off"
+    return effort_choice_key(intent.value)
+
+
+def _effort_code(value: str) -> str:
+    """Bound raw text first, then escape, then wrap in ``<code>``."""
+    return f"<code>{html.escape(_bound_catalog_text(value, _EFFORT_TOKEN_BOUND))}</code>"
+
+
+_EFFORT_NO_SNAPSHOT_NOTICE = (
+    "⚠️ <i>No public metadata for this model yet. Run /models to refresh; default remains available.</i>"
+)
+
+
+#: Character budget for the rendered ``Choices:`` tokens, leaving ample room
+#: under Telegram's 4096-character message limit for the fixed lines.
+_EFFORT_CHOICES_BUDGET = 3000
+
+
+def _effort_choice_tokens(keys: tuple[str, ...]) -> str:
+    """Join choice tokens in map order, capped with an explicit overflow count."""
+    rendered = [_effort_code(key) for key in keys]
+    kept = _fit_lines(rendered, _EFFORT_CHOICES_BUDGET)
+    text = " ".join(kept)
+    if len(kept) < len(rendered):
+        text += f" (+{len(rendered) - len(kept)} more; send /effort &lt;exact choice&gt; directly)"
+    return text
+
+
+def render_effort_state(state: EffortState, *, snapshot_available: bool = True) -> str:
+    """Render bare ``/effort``: selector, saved/effective effort and compact choices.
+
+    Without a public snapshot a fixed ``/models`` refresh notice precedes the
+    choices; it is informational only and never triggers any refresh.
+    """
+    tokens = _effort_choice_tokens(tuple(state.choices))
+    lines = [
+        "🧠 <b>Effort</b>",
+        f"Model: {_effort_code(state.selector)}",
+        f"Saved: {_effort_code(_effort_label(state.saved))}",
+        f"Effective: {_effort_code(_effort_label(state.effective))}  (New runs only)",
+    ]
+    if state.saved != state.effective:
+        lines.append("<i>Saved choice is no longer offered; using default.</i>")
+    if not snapshot_available:
+        lines.append(_EFFORT_NO_SNAPSHOT_NOTICE)
+    lines += [
+        f"Choices: {tokens}",
+        "",
+        "Send <code>/effort &lt;choice&gt;</code> to change it.",
+    ]
+    return "\n".join(lines)
+
+
+#: Plain-text character bound for one effort button label.
+_EFFORT_BUTTON_BOUND = 40
+
+_EFFORT_BUTTON_FIXED = {"default": "Default", "toggle:on": "Toggle: On", "toggle:off": "Toggle: Off"}
+
+
+def effort_button_label(key: str) -> str:
+    """Plain (unescaped) button label for a rendered choice key.
+
+    Fixed keys get friendly labels; a ``level:``-escaped key shows the
+    advertised name. Control characters become spaces, then the text is bounded.
+    """
+    fixed = _EFFORT_BUTTON_FIXED.get(key)
+    if fixed is not None:
+        return fixed
+    name = key[len("level:"):] if key.startswith("level:") else key
+    clean = "".join(" " if unicodedata.category(ch) == "Cc" else ch for ch in name)
+    return _bound_catalog_text(clean, _EFFORT_BUTTON_BOUND)
+
+
+def render_effort_saved(selector: str, choice: str, *, recovered: bool = False) -> str:
+    """Confirm one durably saved rendered choice; it applies to new runs only."""
+    verb = "Recovered and set effort to" if recovered else "Effort set to"
+    return (
+        f"✅ {verb} {_effort_code(choice)} for {_effort_code(selector)}.\n"
+        "New runs only — the current run, if any, is unaffected."
+    )
+
+
+def render_effort_rejected(choice: str, state: EffortState) -> str:
+    """Reject an unadvertised typed choice, echoing it safely with current choices."""
+    return (
+        f"❌ {_effort_code(choice)} isn't a current choice for {_effort_code(state.selector)}.\n"
+        f"Choices: {_effort_choice_tokens(tuple(state.choices))}\n"
+        "Send /effort to see current choices."
+    )

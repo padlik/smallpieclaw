@@ -52,12 +52,12 @@ from telegram_commands import (
     cmd_start, cmd_help, cmd_status, cmd_stop, cmd_reset, cmd_compress,
     cmd_verbose, cmd_jobs, cmd_agents, cmd_prompts, cmd_tools, cmd_skills,
     cmd_reindex, cmd_pair, cmd_unpair, cmd_myid,
-    cmd_show_ctx, cmd_show_env, cmd_memory, cmd_models, cmd_mode,
+    cmd_show_ctx, cmd_show_env, cmd_memory, cmd_models, cmd_effort, cmd_mode,
     cmd_resume, cmd_context,
 )
 from telegram_mcp_commands import cmd_mcp
 from telegram_callbacks import (
-    cb_confirm, cb_model_select, cb_model_switch, cb_models_refresh, cb_mode_switch,
+    cb_confirm, cb_effort_select, cb_model_select, cb_model_switch, cb_models_refresh, cb_mode_switch,
     cb_deferred, cb_subagent_confirm,
     cb_oauth_cancel, cb_llm_retry, cb_job_details,
 )
@@ -517,6 +517,9 @@ class TelegramInterface:
 
             model_selection_tokens = SelectionTokenCache()
         self.model_selection_tokens = model_selection_tokens  # SelectionTokenCache — /models selection (task 8.2)
+        from telegram_effort_tokens import EffortTokenCache
+
+        self.effort_tokens = EffortTokenCache()  # /effort keyboard callbacks (task 5.2)
         self._downloads_dir = os.path.abspath(downloads_dir)
         self._prompt_registry = None  # Optional[PromptRegistry] — wired by main.py
         self._start_time = time.time()
@@ -680,6 +683,7 @@ class TelegramInterface:
             BotCommand("tools", "List available tools"),
             BotCommand("skills", "List available agent skills"),
             BotCommand("models", "List and switch LLM models"),
+            BotCommand("effort", "Show or set the active model's reasoning effort"),
             BotCommand("mode", "Set creativity mode"),
             BotCommand("jobs", "List scheduled jobs"),
             BotCommand("agents", "List and manage active sub-agents"),
@@ -724,6 +728,7 @@ class TelegramInterface:
         app.add_handler(CommandHandler("tools", partial(cmd_tools, self)))
         app.add_handler(CommandHandler("skills", partial(cmd_skills, self)))
         app.add_handler(CommandHandler("models", partial(cmd_models, self)))
+        app.add_handler(CommandHandler("effort", partial(cmd_effort, self)))
         app.add_handler(CommandHandler("mode", partial(cmd_mode, self)))
         app.add_handler(CommandHandler("mcp", partial(cmd_mcp, self)))
         app.add_handler(CommandHandler("reindex", partial(cmd_reindex, self)))
@@ -742,6 +747,7 @@ class TelegramInterface:
         app.add_handler(CallbackQueryHandler(partial(cb_model_switch, self), pattern=r"^model:"))
         app.add_handler(CallbackQueryHandler(partial(cb_models_refresh, self), pattern=r"^models_refresh$"))
         app.add_handler(CallbackQueryHandler(partial(cb_model_select, self), pattern=r"^modelsel:"))
+        app.add_handler(CallbackQueryHandler(partial(cb_effort_select, self), pattern=r"^effortsel:"))
         app.add_handler(CallbackQueryHandler(partial(cb_mode_switch, self), pattern=r"^mode:"))
         app.add_handler(CallbackQueryHandler(partial(cb_confirm, self), pattern=r"^confirm_(yes|no|till_reset):"))
         app.add_handler(CallbackQueryHandler(partial(cb_llm_retry, self), pattern=r"^llm_retry:"))

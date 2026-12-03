@@ -25,13 +25,16 @@ def test_records_are_frozen_and_nested_metadata_is_immutable() -> None:
     assert document.models == (record,)
 
 
-def test_metadata_fields_are_the_six_provider_reported_values_with_unknown_defaults() -> None:
+def test_metadata_fields_are_provider_reported_then_effective_values_with_unknown_defaults() -> None:
     metadata = ModelMetadata()
 
     assert metadata.context_tokens is None
     assert metadata.vision is None
+    # Six provider-reported fields first (positional order kept), then the
+    # effective-only public fields composed by ``effective_metadata``.
     assert [item.name for item in fields(ModelMetadata)] == [
-        "context_tokens", "input_tokens", "output_tokens", "vision", "tool_calling", "reasoning"
+        "context_tokens", "input_tokens", "output_tokens", "vision", "tool_calling", "reasoning",
+        "input_modalities", "output_modalities", "temperature", "reasoning_controls",
     ]
     assert all(getattr(metadata, item.name) is None for item in fields(ModelMetadata))
 

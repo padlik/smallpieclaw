@@ -11,11 +11,28 @@ from datetime import datetime
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Callable, Literal, Mapping
 
+from model_effort import EffortIntent, EffortSaveResult, ModelEffortStore, NamedEffort, ToggleEffort
+from models_dev_association import resolve_catalog_provider
+from models_dev_schema import PublicModelMetadata, PublicProvider, ReasoningControls
+
 if TYPE_CHECKING:
     from config_schema import ProviderConfig, ResolvedProviderConnection
     from model_discovery import ModelDiscovery, ProviderInventory
     from model_settings import ModelCache, ModelPreference
+    from models_dev_cache import CachedSnapshot
+    from models_dev_catalog import ModelsDevCatalog
 
+_SHARED_METADATA_FIELDS = (
+    "context_tokens",
+    "input_tokens",
+    "output_tokens",
+    "tool_calling",
+    "reasoning",
+    "input_modalities",
+    "output_modalities",
+    "temperature",
+    "reasoning_controls",
+)
 ProviderStatus = Literal["fresh", "stale"]
 SelectionStatus = Literal["active", "no_selection", "saved_selection_unavailable"]
 logger = logging.getLogger(__name__)
@@ -40,6 +57,7 @@ _SAFE_ERROR_CODES = frozenset(
         "selection_changed",
         "settings_load_failed",
         "unknown_connection",
+        "unsupported_effort",
     }
 )
 _ERROR_MESSAGES = {
@@ -88,7 +106,14 @@ def bounded_selector_evidence(raw: object, *, redact: Callable[[str], str] | Non
 
 @dataclass(frozen=True)
 class ModelMetadata:
-    """Provider-reported limits used by current budgeting, and display-only capabilities."""
+    """Advisory model limits and display-only capabilities.
+
+    Provider inventory records carry only the first six provider-reported
+    fields (the only ones the inventory cache persists). The remaining
+    fields are filled solely in effective records composed by
+    :func:`effective_metadata` from the public models.dev catalog; ``None``
+    is unknown throughout.
+    """
 
     context_tokens: int | None = None
     input_tokens: int | None = None
@@ -96,6 +121,71 @@ class ModelMetadata:
     vision: bool | None = None
     tool_calling: bool | None = None
     reasoning: bool | None = None
+    input_modalities: tuple[str, ...] | None = None
+    output_modalities: tuple[str, ...] | None = None
+    temperature: bool | None = None
+    reasoning_controls: ReasoningControls | None = None
+
+
+def effective_metadata(provider: ModelMetadata, public: PublicModelMetadata | None) -> ModelMetadata:
+    """Compose immutable effective metadata; known provider values always win.
+
+    Each unknown field takes the corresponding public value only (no limit
+    arithmetic). Unknown vision derives from image membership of the
+    effective input modalities (a known provider list wins over the public one). Provider ``reasoning=False`` suppresses public controls.
+    Returns ``provider`` itself when there is no public entry.
+    """
+    if public is None:
+        return provider
+
+    filled = {
+        name: getattr(public, name)
+        for name in _SHARED_METADATA_FIELDS
+        if getattr(provider, name) is None
+    }
+    # Resolve modality precedence first so derived vision never contradicts
+    # the effective input list.
+    input_modalities = filled.get("input_modalities", provider.input_modalities)
+    if provider.vision is None and input_modalities is not None:
+        filled["vision"] = "image" in input_modalities
+    if provider.reasoning is False and filled.get("reasoning_controls") is not None:
+        filled["reasoning_controls"] = ReasoningControls()
+    return replace(provider, **filled)
+
+
+DEFAULT_EFFORT_CHOICE = "default"
+_ESCAPED_NAME_PREFIXES = ("toggle:", "level:")
+
+
+def effort_choice_key(name: str) -> str:
+    """Render a named effort; reserved-looking names are escaped as ``level:<name>``."""
+    return f"level:{name}" if name.startswith(_ESCAPED_NAME_PREFIXES) else name
+
+
+def effort_choices(adapter: str, metadata: ModelMetadata) -> Mapping[str, EffortIntent | None]:
+    """Return the rendered choice map of currently encodable effort options.
+
+    ``default`` (no key, ``None``) is always present. OpenAI offers the
+    advertised named strings; Ollama the named strings plus ``toggle:on`` /
+    ``toggle:off`` when a boolean toggle is advertised; other adapters, unknown
+    or budget-only controls and ``reasoning=False`` offer default only. Lookups
+    must be exact (never prefix stripping).
+    """
+    choices: dict[str, EffortIntent | None] = {DEFAULT_EFFORT_CHOICE: None}
+    controls = metadata.reasoning_controls
+    if controls is None or metadata.reasoning is False or adapter not in {"openai", "ollama"}:
+        return MappingProxyType(choices)
+    for name in controls.effort_values:
+        choices[effort_choice_key(name)] = NamedEffort(name)
+    if adapter == "ollama" and controls.toggle:
+        choices["toggle:on"] = ToggleEffort(True)
+        choices["toggle:off"] = ToggleEffort(False)
+    return MappingProxyType(choices)
+
+
+def _match(saved: EffortIntent | None, choices: Mapping[str, EffortIntent | None]) -> EffortIntent | None:
+    """Return ``saved`` when it is exactly one current choice, else default (``None``)."""
+    return saved if saved is not None and saved in choices.values() else None
 
 
 @dataclass(frozen=True)
@@ -142,6 +232,19 @@ class RunModel:
     model: ModelRecord
     connection: ResolvedProviderConnection = field(repr=False)
     catalog_revision: int
+    selection_revision: int
+    effort: EffortIntent | None = None  # admitted effective effort; None = default
+
+
+@dataclass(frozen=True)
+class EffortState:
+    """Saved versus effective effort for one target, with its current choice map."""
+
+    selector: str
+    saved: EffortIntent | None
+    effective: EffortIntent | None
+    choices: Mapping[str, EffortIntent | None]
+    #: Selection revision read under the same lock as ``choices``.
     selection_revision: int
 
 
@@ -191,8 +294,14 @@ class ModelRegistry:
         *,
         preference: ModelPreference,
         selector_redactor: Callable[[str], str] | None = None,
+        public_catalog: ModelsDevCatalog | None = None,
+        effort_store: ModelEffortStore | None = None,
     ) -> None:
         """Load the cache and preference and bind injected connection/discovery services.
+
+        ``public_catalog`` optionally owns the independent public models.dev
+        snapshot (already loaded from its own cache, no network); each
+        ``refresh`` invocation fetches it once outside the registry lock.
 
         ``selector_redactor`` optionally redacts saved scheduled selector strings
         before they are bounded into a scheduled-selector warning.
@@ -200,9 +309,17 @@ class ModelRegistry:
         selection source and sink; the cache never holds a selection. A
         corrupt preference leaves no remembered selection and its bytes are
         never rewritten except by a deliberate ``select``.
+
+        ``effort_store`` optionally holds per-model effort intent; it is loaded
+        once here (never written at load). Without it every pin uses default
+        effort and ``set_effort`` fails ``persistence_failed``.
         """
         self._lock = threading.RLock()
+        self._effort_store = effort_store
+        if effort_store is not None:
+            effort_store.load()
         self._selector_redactor = selector_redactor
+        self._public_catalog = public_catalog
         self._cache = cache
         self._discovery = discovery
         self._credential_resolver = credential_resolver
@@ -274,6 +391,12 @@ class ModelRegistry:
             return False
         return self._remembered_model_id is None and self._initial_automatic_choice is None
 
+    def public_snapshot(self) -> CachedSnapshot | None:
+        """Return the current immutable public models.dev snapshot, if any (no I/O)."""
+        if self._public_catalog is None:
+            return None
+        return self._public_catalog.snapshot()
+
     def view(self, pinned: RunModel | None = None) -> CatalogView:
         """Return immutable catalog data without connections or credentials."""
         with self._lock:
@@ -296,13 +419,18 @@ class ModelRegistry:
                 for provider_id, config in sorted(self._connections.items())
             )
             pinned_model = pinned.model if pinned is not None else None
+            snapshot = self.public_snapshot()
+            associations: dict[str, PublicProvider | None] = {}  # this view only
             return CatalogView(
                 self._document.revision,
                 remembered,
                 active_id,
                 selection_status,
                 providers,
-                tuple(self._models[key] for key in sorted(self._models)),
+                tuple(
+                    self._effective(self._models[key], snapshot, associations)
+                    for key in sorted(self._models)
+                ),
                 pinned_model,
                 self._selection_revision,
             )
@@ -384,7 +512,60 @@ class ModelRegistry:
             model, config = self._route(selector)
             catalog_revision = self._document.revision
             selection_revision = self._selection_revision
-        return self._pin(model, config, catalog_revision, selection_revision)
+            effort = self._effective_effort(model, config)
+        return self._pin(model, config, catalog_revision, selection_revision, effort)
+
+    def effort_state(self, selector: str) -> EffortState:
+        """Return saved and effective effort plus the current rendered choices."""
+        with self._lock:
+            model, config = self._route(selector)
+            choices = effort_choices(_adapter(config), model.metadata)
+            saved = self._saved_effort(model.id)
+            return EffortState(model.id, saved, _match(saved, choices), choices, self._selection_revision)
+
+    def set_effort(
+        self, selector: str, choice: str, *, expected_selection_revision: int | None = None
+    ) -> EffortSaveResult:
+        """Validate and durably save one rendered choice atomically under the lock.
+
+        The target and its current choices are rechecked and the choice is
+        looked up exactly; ``default`` clears the saved key. A changed
+        ``expected_selection_revision`` fails ``selection_changed``; an
+        unadvertised choice ``unsupported_effort``; a failed write
+        ``persistence_failed``. Effort saves never bump the selection revision.
+        """
+        with self._lock:
+            # Bound (callback) saves must still target the current active Main.
+            if expected_selection_revision is not None and (
+                expected_selection_revision != self._selection_revision
+                or self._active_model_id is None
+                or selector != self._active_model_id
+            ):
+                raise ModelRegistryError("selection_changed")
+            model, config = self._route(selector)
+            choices = effort_choices(_adapter(config), model.metadata)
+            if choice not in choices:
+                raise ModelRegistryError("unsupported_effort")
+            if self._effort_store is None:
+                raise ModelRegistryError("persistence_failed")
+            intent = choices[choice]
+            try:
+                if intent is None:
+                    return self._effort_store.clear(model.id)
+                return self._effort_store.set(model.id, intent)
+            except (OSError, ValueError):
+                raise ModelRegistryError("persistence_failed") from None
+
+    def _saved_effort(self, canonical_id: str) -> EffortIntent | None:
+        """Return saved intent for ``canonical_id`` (lock held; no I/O)."""
+        if self._effort_store is None:
+            return None
+        return self._effort_store.preferences.get(canonical_id)
+
+    def _effective_effort(self, model: ModelRecord, config: ProviderConfig) -> EffortIntent | None:
+        """Saved intent if currently encodable for this target, else default (lock held)."""
+        choices = effort_choices(_adapter(config), model.metadata)
+        return _match(self._saved_effort(model.id), choices)
 
     def admit_scheduled(self, raw_selector: object = None) -> RunModel:
         """Pin a scheduled run to its saved selector exactly, or inherit Main.
@@ -410,24 +591,64 @@ class ModelRegistry:
             model, config = self._route(target)
             catalog_revision = self._document.revision
             selection_revision = self._selection_revision
-        return self._pin(model, config, catalog_revision, selection_revision)
+            effort = self._effective_effort(model, config)
+        return self._pin(model, config, catalog_revision, selection_revision, effort)
 
     def _route(self, selector: object) -> tuple[ModelRecord, ProviderConfig]:
         """Resolve ``selector`` to its record and configured connection (lock held).
 
         A cached candidate supplies its provider-reported record; any other
-        well-formed selector gets a minimal identity with unknown metadata. The
-        cache is never consulted for permission and never written.
+        well-formed selector gets a minimal identity with unknown metadata.
+        Either is then enriched from the current public snapshot by exact
+        provider/model match. The cache is never consulted for permission
+        and never written.
         """
         connection_id, upstream_id = parse_selector(selector, self._connections)
         canonical_id = f"{connection_id}/{upstream_id}"
         record = self._models.get(canonical_id)
         if record is None:
             record = ModelRecord(canonical_id, connection_id, upstream_id, upstream_id)
-        return record, self._connections[connection_id]
+        return self._effective(record, self.public_snapshot()), self._connections[connection_id]
+
+    def _effective(
+        self,
+        record: ModelRecord,
+        snapshot: CachedSnapshot | None,
+        associations: dict[str, PublicProvider | None] | None = None,
+    ) -> ModelRecord:
+        """Return ``record`` with effective metadata, never mutating the source record.
+
+        The public entry is found only by exact association of the record's
+        configured connection and its exact upstream id; without a match the
+        source record itself is returned. ``associations`` memoizes each
+        connection's resolved catalog provider for one operation over one
+        ``snapshot`` only (never kept across operations).
+        """
+        config = self._connections.get(record.provider_id)
+        if snapshot is None or config is None:
+            return record
+        if associations is None:
+            associations = {}
+        if record.provider_id not in associations:
+            associations[record.provider_id] = resolve_catalog_provider(
+                snapshot.catalog,
+                _adapter(config),
+                getattr(config, "base_url", None),
+                getattr(config, "models_dev_provider", None),
+            )
+        provider = associations[record.provider_id]
+        public = provider.models.get(record.upstream_id) if provider is not None else None
+        if public is None:
+            return record
+        return replace(record, metadata=effective_metadata(record.metadata, public))
 
     def _pin(
-        self, model: ModelRecord, config: ProviderConfig, catalog_revision: int, selection_revision: int
+        self,
+        model: ModelRecord,
+        config: ProviderConfig,
+        catalog_revision: int,
+        selection_revision: int,
+        effort: EffortIntent | None = None,
     ) -> RunModel:
         """Resolve the connection credential once and return the immutable pin."""
         try:
@@ -436,10 +657,22 @@ class ModelRegistry:
             raise ModelRegistryError("credential_resolution_failed") from None
         if not _resolved_connection_matches(model.provider_id, config, connection):
             raise ModelRegistryError("credential_resolution_failed")
-        return RunModel(model, connection, catalog_revision, selection_revision)
+        return RunModel(model, connection, catalog_revision, selection_revision, effort)
 
     def refresh(self) -> RefreshReport:
-        """Fetch providers outside the lock and merge only validated current results."""
+        """Fetch providers outside the lock and merge only validated current results.
+
+        The public models.dev service, when injected, is fetched exactly once per
+        invocation outside the registry lock, independently of provider
+        outcomes; its failures (including any unexpected ordinary exception,
+        logged with fixed text) are warning-only, keep the last good public
+        snapshot and never enter the report.
+        """
+        if self._public_catalog is not None:
+            try:
+                self._public_catalog.refresh()
+            except Exception:  # advisory only: never abort provider refresh; BaseException propagates
+                logger.warning("models.dev catalog refresh failed unexpectedly")
         with self._lock:
             captures: list[tuple[str, ProviderConfig, int]] = []
             for provider_id, config in self._connections.items():

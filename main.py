@@ -73,8 +73,11 @@ from graph_memory import (  # noqa: E402
 from llm_client import LLMClient  # noqa: E402
 from mcp_client import MCPManager  # noqa: E402
 from model_discovery import ModelDiscovery  # noqa: E402
+from model_effort import ModelEffortStore  # noqa: E402
 from model_registry import CatalogView, ModelRegistry  # noqa: E402
 from model_settings import ModelCache, ModelPreference  # noqa: E402
+from models_dev_cache import ModelsDevCache  # noqa: E402
+from models_dev_catalog import ModelsDevCatalog  # noqa: E402
 from memory_store import MemoryStore, ShortTermMemory, WorkingMemory, ResultsMemory  # noqa: E402
 from path_policy import PathPolicy  # noqa: E402
 from prompt_registry import PromptRegistry  # noqa: E402
@@ -712,6 +715,10 @@ def _run(
             functools.partial(resolve_provider_connection, vault_file=vault_file),
             selector_redactor=selector_redactor,
             preference=ModelPreference(paths.model_selection_file),
+            # Separate per-model effort intent; loaded at construction, never auto-written.
+            effort_store=ModelEffortStore(paths.model_effort_file),
+            # Independent public snapshot: cache loaded now, fetched only by refresh.
+            public_catalog=ModelsDevCatalog(ModelsDevCache(paths.models_dev_cache_file)),
         )
         if model_registry.cache_notice is not None:
             logger.warning("%s Cache file: %s", model_registry.cache_notice, paths.models_cache_file)

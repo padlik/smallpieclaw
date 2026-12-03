@@ -443,6 +443,17 @@ def _select_token(markup: Any, label: str) -> str:
 class TestRootStartupComposition:
     """Drive the real ``main._run``; only external lifecycle boundaries are replaced."""
 
+    def test_root_registry_saves_effort_to_xdg_effort_file_only(self, root_harness: RootHarness) -> None:
+        """The root registry's effort store is the XDG effort file, separate from selection."""
+        root_harness.start(saved_default=None, write_cache=False)
+        root = root_harness
+        assert not root.paths.model_effort_file.exists()  # startup never writes effort
+        before = root.registry.view().selection_revision
+        root.registry.set_effort(MAIN_ID, "default")
+        assert root.paths.model_effort_file.exists()
+        assert not root.paths.model_selection_file.exists()
+        assert root.registry.view().selection_revision == before
+
     def test_startup_refreshes_every_provider_through_all_pages_then_restores_main(
         self, root_harness: RootHarness,
     ) -> None:
@@ -633,7 +644,12 @@ class TestRootStartupComposition:
             root = root_harness
 
             # Exactly one logical pass per configured provider: one (failed) page each, no retry.
-            discovery = [(r.url.host, r.url.path) for r in root.requests if r.method == "GET"]
+            # Provider discovery only; the deliberate refresh's single public fetch is separate.
+            discovery = [
+                (r.url.host, r.url.path) for r in root.requests
+                if r.method == "GET" and r.url.host != "models.dev"
+            ]
+            assert len(root.requests_to("models.dev")) == 1
             assert sorted(discovery) == [(ACME_HOST, "/v1/models"), (GEM_HOST, "/v1beta/models")]
             (report,) = root.refresh_reports
             assert report.refreshed_provider_ids == () and sorted(report.stale_provider_ids) == ["acme", "gem"]
@@ -664,8 +680,10 @@ class TestRootStartupComposition:
         """Real root: first-start discovery contacts only providers, and an image request
         for a model whose discovered vision flag is false goes out on its pinned route.
 
-        The harness router is the only network boundary; a ``models.dev`` request is an
-        unexpected destination. Main's discovered row reports ``vision`` unsupported, which
+        The harness router is the only network boundary. The first-start pass is a
+        deliberate refresh, so it fetches the public models.dev catalog exactly once
+        (the harness answers 503: a warning-only failure); provider discovery itself never
+        contacts models.dev. Main's discovered row reports ``vision`` unsupported, which
         is display metadata: the image reaches the one provider call unchanged.
         """
         root_harness.serve_provider_chat()
@@ -714,7 +732,8 @@ class TestRootStartupComposition:
 
         root_harness.start(saved_default=None, write_cache=False, hold=hold)
 
-        assert root_harness.requests_to("models.dev") == []
+        public = root_harness.requests_to("models.dev")
+        assert [str(r.url) for r in public] == ["https://models.dev/api.json"]
         assert root_harness.unexpected == []
         assert outcome["view"].active_model_id == MAIN_ID
         cached = {m.id: m for m in ModelCache(root_harness.paths.models_cache_file).load().document.models}
@@ -1083,6 +1102,8 @@ class TestRootStartupComposition:
         """Root-owned discovery and embedding clients are closed when ``_run`` returns."""
         root_harness.start(saved_default=MAIN_ID)
         root = root_harness
+        # Saved-selection startup runs no refresh, so no public fetch either.
+        assert root.requests_to("models.dev") == []
         assert root.discoveries, "root never constructed ModelDiscovery"
         for discovery in root.discoveries:
             assert discovery._client.is_closed
@@ -1131,9 +1152,13 @@ class TestRootStartupComposition:
         allocated = list(root.http_clients)
         (embedding,) = root.embedding_clients
         assert embedding._http in allocated
-        assert len(allocated) == 2  # root embedding + the one discovery client
+        # Root embedding + the one discovery client, plus the public fetch's own
+        # per-fetch client (closed by the fetch itself before providers ran).
+        assert len(allocated) == 3
         (discovery,) = root.discoveries
         assert discovery._client in allocated
+        (public_client,) = [c for c in allocated if c not in (embedding._http, discovery._client)]
+        assert public_client.is_closed
         assert len(root.registries) == 1
         assert "refresh:start" in root.events and "refresh:end" not in root.events
         assert root.open_clients_at_exit == []

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import os
+from pathlib import Path
 
 import pytest
 
@@ -146,6 +147,70 @@ def test_model_selection_and_cache_leaves_resolve_in_config_and_cache_homes(
     # No new rule for the cache leaf: it is not opened up by the policy.
     cache_verdict, _ = policy.classify(os.path.realpath(paths.models_cache_file), "write")
     assert cache_verdict is not PathVerdict.ALLOWED
+
+
+def test_effort_and_public_catalog_leaves_default_roots(tmp_xdg: Path) -> None:
+    """Effort and public catalog leaves resolve under the default config/cache homes."""
+    paths = xdg_paths("agent")
+    assert paths.models_dev_cache_file == paths.cache_home / "models-dev-cache.json"
+    assert paths.model_effort_file == paths.config_home / "model-effort.toml"
+
+
+def test_effort_and_public_catalog_leaves_custom_roots(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Custom XDG roots move the new leaves; existing model leaves are unchanged."""
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cch"))
+    paths = xdg_paths("piclaw")
+    assert paths.models_dev_cache_file == tmp_path / "cch" / "piclaw" / "models-dev-cache.json"
+    assert paths.model_effort_file == tmp_path / "cfg" / "piclaw" / "model-effort.toml"
+    # Existing model leaves unchanged; retired combined settings stay absent.
+    assert paths.model_selection_file == tmp_path / "cfg" / "piclaw" / "model-selection.toml"
+    assert paths.models_cache_file == tmp_path / "cch" / "piclaw" / "models-cache.json"
+    assert not hasattr(paths, "models_config_file")
+
+
+def test_effort_and_public_catalog_resolution_is_pure(tmp_xdg: Path) -> None:
+    """Resolving the new leaves creates nothing and they cannot be reassigned."""
+    paths = xdg_paths("agent")
+    assert not paths.models_dev_cache_file.exists()
+    assert not paths.model_effort_file.exists()
+    assert sorted(p.name for p in tmp_xdg.iterdir()) == ["runtime"]
+    with pytest.raises(AttributeError):
+        paths.model_effort_file = tmp_xdg / "x.toml"  # type: ignore[misc]
+    with pytest.raises(AttributeError):
+        paths.models_dev_cache_file = tmp_xdg / "x.json"  # type: ignore[misc]
+
+
+def test_effort_file_is_protected_and_catalog_cache_not_opened(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The effort file is prohibited; the public catalog cache is not opened up."""
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cch"))
+    paths = xdg_paths("piclaw")
+    for d in (paths.config_home, paths.data_home, paths.state_home, tmp_path / "ws", tmp_path / "dl"):
+        d.mkdir(parents=True, exist_ok=True)
+    policy = PathPolicy.create(
+        agent_name="piclaw",
+        workspace_dir=str(tmp_path / "ws"),
+        downloads_dir=str(tmp_path / "dl"),
+        tmp_dir=str(tmp_path / "tmp"),
+        skills_dir=str(tmp_path / "skills"),
+        results_dir=str(tmp_path / "results"),
+        data_home=str(paths.data_home),
+        state_home=str(paths.state_home),
+        config_home=str(paths.config_home),
+    )
+    effort = os.path.realpath(paths.model_effort_file)
+    for operation in ("read", "write"):
+        verdict, _ = policy.classify(effort, operation)
+        assert verdict is PathVerdict.PROHIBITED
+    verdict, _ = policy.classify(os.path.realpath(paths.models_dev_cache_file), "write")
+    assert verdict is not PathVerdict.ALLOWED
 
 
 class TestMigrationSentinel:

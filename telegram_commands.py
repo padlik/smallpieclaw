@@ -21,7 +21,7 @@ from telegram.ext import ContextTypes
 from sub_agent_registry import get_registry as _get_agent_registry
 
 if TYPE_CHECKING:
-    from model_registry import ModelRegistry
+    from model_registry import EffortState, ModelRegistry
     from telegram_formatter import CatalogRenderResult
     from telegram_interface import TelegramInterface
 
@@ -127,6 +127,7 @@ async def cmd_help(iface: "TelegramInterface", update: Update, ctx: ContextTypes
         "  /context  — show estimated input tokens and compaction threshold\n"
         "  /tools    — list available tools\n"
         "  /models  — list and switch LLM models\n"
+        "  /effort  — show or set the active model's reasoning effort (/effort &lt;choice&gt;)\n"
         "  /mode    — set creativity mode (default / planner / explorer / resilient)\n"
         "  /mcp     — manage MCP servers (list / on / off / info)\n"
         "  /jobs    — list scheduled jobs; read-only views: <code>/jobs history &lt;tag&gt;</code>, <code>/jobs result &lt;execution-id&gt;</code>. "
@@ -1495,4 +1496,116 @@ async def cmd_models(iface: "TelegramInterface", update: Update, ctx: ContextTyp
         chat_id=getattr(getattr(update, "effective_chat", None), "id", None),
     )
     await update.effective_message.reply_text(result.text, parse_mode=ParseMode.HTML, reply_markup=keyboard)
+
+
+def _effort_remainder(message: Any) -> str:
+    """Return the verbatim text after ``/effort[@bot]`` and exactly one separator.
+
+    The command token's length comes from its leading ``bot_command`` entity
+    (falling back to the first whitespace), so a ``@bot`` suffix is honoured.
+    Exactly one separator character is removed; the rest — including leading,
+    trailing or internal whitespace of an advertised name — is kept as-is.
+    """
+    text = getattr(message, "text", None) or ""
+    length = next(
+        (
+            entity.length
+            for entity in (getattr(message, "entities", None) or ())
+            if entity.type == "bot_command" and entity.offset == 0
+        ),
+        None,
+    )
+    if length is None:
+        match = _re.match(r"\S*", text)
+        length = match.end() if match else 0
+    return text[length + 1:]
+
+
+_EFFORT_SELECTION_CHANGED = "❌ The active model changed. Send /effort again to see current choices."
+_EFFORT_SAVE_FAILED = "❌ Could not save your effort choice. Nothing changed — try again."
+_EFFORT_NO_MODEL = "❌ No model is selected. Use /models to select a model, then send /effort again."
+
+
+#: Most choice buttons one `/effort` keyboard renders; the rest stay typed-only.
+_EFFORT_MAX_BUTTONS = 8
+
+
+def _effort_keyboard(
+    iface: "TelegramInterface", state: "EffortState", *, user_id: object, chat_id: object
+) -> InlineKeyboardMarkup | None:
+    """Build one opaque, owner/revision-bound button per choice, default first.
+
+    Fails closed (``None``) without a token cache or a real user and chat id.
+    Never mints more tokens than the cache retains, so a keyboard cannot
+    evict its own earlier buttons (``default`` is always first and kept).
+    """
+    from telegram_formatter import effort_button_label
+
+    tokens = getattr(iface, "effort_tokens", None)
+    user = _principal_id(user_id)
+    chat = _principal_id(chat_id)
+    if tokens is None or user is None or chat is None:
+        return None
+    keys = list(state.choices)[: min(_EFFORT_MAX_BUTTONS, tokens.capacity)]
+    rows = [
+        [InlineKeyboardButton(
+            effort_button_label(key),
+            callback_data=tokens.issue(state.selector, state.selection_revision, key, user_id=user, chat_id=chat),
+        )]
+        for key in keys
+    ]
+    return InlineKeyboardMarkup(rows) if rows else None
+
+
+@_require_auth
+async def cmd_effort(iface: "TelegramInterface", update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    """Show the active model's effort state, or save one typed rendered choice.
+
+    The durable save runs in a worker thread (never on the event loop). Known
+    registry outcomes get their fixed copy; any other ordinary failure has an
+    unknown outcome and gets the fixed "could not confirm" reply without
+    exception detail. Cancellation propagates.
+    """
+    registry = iface.model_registry
+    view = registry.view()
+    message = update.effective_message
+    if view.active_model_id is None:
+        await message.reply_text(_EFFORT_NO_MODEL)
+        return
+    from model_registry import ModelRegistryError
+    from telegram_callbacks import _EFFORT_UNKNOWN_TEXT
+    from telegram_formatter import render_effort_rejected, render_effort_saved, render_effort_state
+
+    choice = _effort_remainder(message)
+    if choice:
+        try:
+            result = await asyncio.to_thread(
+                registry.set_effort,
+                view.active_model_id, choice, expected_selection_revision=view.selection_revision,
+            )
+        except ModelRegistryError as exc:
+            if exc.code == "unsupported_effort":
+                text = render_effort_rejected(choice, registry.effort_state(view.active_model_id))
+            elif exc.code == "selection_changed":
+                text = _EFFORT_SELECTION_CHANGED
+            elif exc.code == "persistence_failed":
+                text = _EFFORT_SAVE_FAILED
+            else:
+                logger.warning("effort selection failed unexpectedly")
+                text = _EFFORT_UNKNOWN_TEXT
+        except Exception:  # contain any ordinary failure; the outcome is unknown
+            logger.warning("effort selection failed unexpectedly")
+            text = _EFFORT_UNKNOWN_TEXT
+        else:
+            text = render_effort_saved(view.active_model_id, choice, recovered=result.status == "recovered")
+        await message.reply_text(text, parse_mode=ParseMode.HTML)
+        return
+    state = registry.effort_state(view.active_model_id)
+    text = render_effort_state(state, snapshot_available=registry.public_snapshot() is not None)
+    keyboard = _effort_keyboard(
+        iface, state,
+        user_id=getattr(getattr(update, "effective_user", None), "id", None),
+        chat_id=getattr(getattr(update, "effective_chat", None), "id", None),
+    )
+    await message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=keyboard)
 

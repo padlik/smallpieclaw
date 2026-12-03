@@ -1,0 +1,42 @@
+{
+  "edge-provider": {
+    "id": "edge-provider",
+    "api": "https://edge.example.invalid/v1",
+    "models": {
+      "mixed-controls": {
+        "id": "mixed-controls",
+        "reasoning": true,
+        "reasoning_options": [
+          {"type": "toggle"},
+          {"type": "effort", "values": ["off", "max", null, "null", "default", "", "   ", 7, "none", " High "]},
+          {"type": "budget_tokens"}
+        ]
+      },
+      "malformed-siblings": {
+        "id": "malformed-siblings",
+        "limit": {"context": 4096, "output": true},
+        "tool_call": "yes",
+        "reasoning_options": [
+          {"type": "effort", "values": ["low", "high"]},
+          {"type": "mystery", "values": ["ultra"]},
+          {"type": "toggle", "default": true},
+          {"type": "budget_tokens", "min": 4096, "max": 1024},
+          {"type": "effort", "values": "high"},
+          "toggle",
+          {"type": "effort", "values": ["high", "xhigh"]},
+          {"type": "toggle"},
+          {"type": "toggle"}
+        ]
+      },
+      "known-empty-controls": {
+        "id": "known-empty-controls",
+        "reasoning_options": []
+      },
+      "reasoning-off-with-controls": {
+        "id": "reasoning-off-with-controls",
+        "reasoning": false,
+        "reasoning_options": [{"type": "effort", "values": ["low", "high"]}]
+      }
+    }
+  }
+}

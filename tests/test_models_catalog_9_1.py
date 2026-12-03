@@ -35,7 +35,7 @@ from tests.test_telegram_models import (  # noqa: E402
 )
 
 GUIDANCE = "No models are cached yet. Tap 🔄 Refresh, then choose one with its button."
-ADVISORY = "(advisory, provider-reported)"
+ADVISORY = "(effective metadata, advisory only)"
 SECRET = "sk-file-content-secret-9-1"
 
 

@@ -17,8 +17,12 @@ from typing import TYPE_CHECKING
 # `from prompt_builder import estimate_tokens` callers keep working.
 from token_estimator import estimate_messages_tokens, estimate_tokens
 
+from catalog_presentation import budget_bound_text, capped, quote_name
+from models_dev_schema import ReasoningControls
+
 if TYPE_CHECKING:
-    from model_registry import CatalogView, ModelRecord
+    from model_registry import CatalogView, ModelMetadata, ModelRecord
+    from models_dev_schema import TokenBudget
 
 # Re-exported for backward compatibility; listed so linters treat them as used.
 __all__ = ["estimate_tokens", "estimate_messages_tokens"]
@@ -51,6 +55,65 @@ def _one_line(text: str) -> str:
     return " ".join(str(text).split())
 
 
+_PLAIN_NAMED_CAP = 6
+#: Per-value bound for dynamic provider strings (modalities, effort names).
+_PLAIN_VALUE_BOUND = 60
+_PLAIN_BUDGET_CAP = 3
+
+
+def _plain_value(value: str) -> str:
+    """One-line, bounded rendering of one dynamic provider string."""
+    text = _one_line(value)
+    if len(text) > _PLAIN_VALUE_BOUND:
+        return text[: _PLAIN_VALUE_BOUND - 1] + "…"
+    return text
+
+
+def _plain_modalities(values: tuple[str, ...] | None) -> str:
+    """Plain modality value: unknown, none advertised, or the exact one-line list."""
+    if values is None:
+        return "unknown"
+    if not values:
+        return "none advertised"
+    return ", ".join(_plain_value(value) for value in values)
+
+
+def _plain_budget(budget: TokenBudget) -> str:
+    """Advisory ``min-max`` budget; an absent bound is ``unbounded``."""
+    low = budget_bound_text(budget.min_tokens, grouped=True, unknown="unbounded")
+    high = budget_bound_text(budget.max_tokens, grouped=True, unknown="unbounded")
+    return f"{low}-{high}"
+
+
+def _plain_controls(controls: ReasoningControls | None) -> str:
+    """Plain reasoning-controls value with the same caps as the verbose catalog."""
+    if controls is None:
+        return "unknown"
+    if controls == ReasoningControls():
+        return "none advertised"
+    clauses = [f"toggle {'yes' if controls.toggle else 'no'}"]
+    names, more = capped(controls.effort_values, _PLAIN_NAMED_CAP)
+    named = [quote_name(_plain_value(value)) for value in names] + ([f"+{more} more"] if more else [])
+    clauses.append("named " + (", ".join(named) if named else "none"))
+    if controls.budgets:
+        shown, more = capped(controls.budgets, _PLAIN_BUDGET_CAP)
+        budgets = [_plain_budget(budget) for budget in shown] + ([f"+{more} more"] if more else [])
+        clauses.append(f"token budget {', '.join(budgets)} advisory only")
+    return "; ".join(clauses)
+
+
+def _enriched_parts(metadata: ModelMetadata) -> list[str]:
+    """The four effective-only fields, in ``ModelMetadata`` declaration order."""
+    temperature = metadata.temperature
+    temperature_state = "unknown" if temperature is None else ("supported" if temperature else "unsupported")
+    return [
+        f"input_modalities: {_plain_modalities(metadata.input_modalities)}",
+        f"output_modalities: {_plain_modalities(metadata.output_modalities)}",
+        f"temperature param {temperature_state}",
+        f"reasoning controls: {_plain_controls(metadata.reasoning_controls)}",
+    ]
+
+
 def _format_model_entry(model: ModelRecord) -> str:
     """Render one model as a single line: id, display name, limits, capabilities."""
     metadata = model.metadata
@@ -68,6 +131,7 @@ def _format_model_entry(model: ModelRecord) -> str:
         else:
             state = "supported" if value else "unsupported"
             parts.append(f"{label} {state}")
+    parts.extend(_enriched_parts(metadata))
     display = _one_line(model.display_name)
     name = f"{model.id} ({display})" if display and display != model.upstream_id else model.id
     return f"{name}: {'; '.join(parts)}"

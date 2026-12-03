@@ -112,6 +112,32 @@ main.py (composition root)
 
 5. **Resilience over correctness** — Broad `except Exception` blocks prevent daemon crashes at the cost of sometimes hiding bugs. The exception hierarchy in `exceptions.py` enables gradual narrowing.
 
+## Model Metadata and Effort
+
+[ADR-0052](adr/0052-enrich-advisory-models-with-explicit-pinned-effort.md) records the narrow exception for advisory public supplementation and deliberately selected run-pinned effort. It does not restore capability gates, ordinary per-call generation overrides, model fallback or model-dependent compaction.
+
+### Independent sources and refresh
+
+`main.py` wires the provider `ModelDiscovery`/`ModelCache`, independent `ModelsDevCatalog`, `ModelPreference`, `ModelEffortStore` and `ModelRegistry`. The provider cache (`models-cache.json`) alone owns discovered candidates; the public cache (`models-dev-cache.json`) stores normalized metadata, fetch time and optional ETag. Both live in the agent's XDG cache home. Deliberate model selection (`model-selection.toml`) and versioned typed effort intent (`model-effort.toml`) live separately in its protected XDG config home.
+
+Registry refresh obtains one public snapshot per invocation independently of provider outcomes. Network work is outside the selection/admission lock; public refresh publication is serialized. Existing startup bootstrap rules still decide whether refresh runs; loading public cache alone never starts a fetch. No background polling is introduced.
+
+`models_dev_fetch.py` uses a dedicated credential-free fixed-URL HTTPS client with no redirects, a 15-second cooperative deadline and 16-MiB decoded limit. Configured identities, private URLs and user data are not sent to models.dev. `models_dev_schema.py` decodes only normalized supported fields; `models_dev_cache.py` persists atomically, best-effort. Public read/fetch/decode/write failures produce sanitized log warnings, retain usable last-good metadata indefinitely and do not alter provider freshness, selection, saved effort or user-visible warning state. A successful replacement may remove entries; failed persistence does not discard the valid in-memory snapshot.
+
+`models_dev_association.py` resolves an explicit literal `models_dev_provider`, then recognized official endpoint identity, then a unique exact normalized public endpoint. The exact upstream ID must match within that provider. Unknown overrides do not fall through; ambiguous/missing matches remain unenriched. Catalog endpoints are association data only, never inference destinations. OpenRouter remains an `openai` connection with its own configured endpoint, not a separate adapter.
+
+The immutable effective metadata view fills only unknown provider fields; known false values win, and explicit `reasoning=false` suppresses conflicting controls. It includes separate context/input/output limits, modalities, tool/reasoning/temperature support and typed reasoning controls. Provider records and inventory storage are not rewritten. Telegram, prompts and model-selecting tool descriptions share this view without per-field provenance/pricing UI. Ordinary requests do not read live caches or derive gates, caps or compaction thresholds from metadata.
+
+### Admission, persistence and transport
+
+Effort intent is keyed by configured connection and exact upstream ID, not public catalog identity. Authorized changes validate and atomically save before publishing success under the registry's synchronization; default deletes that pair's override. Failed writes preserve old bytes and in-memory intent. Missing/invalid state defaults without repairing model selection; a deliberate valid save can recover corrupt effort storage. Refresh never rewrites intent.
+
+Admission snapshots target, effective metadata and effective effort together under the registry lock, then resolves the owning credential once outside it. `RunModel` is immutable; `ProviderContext` carries the pin to the actual adapter. Unsupported/unmatched/removed choices resolve to effective default while saved intent remains intact. Every root, on-demand, plan, diagnostic and scheduled execution, including explicit targets, follows this rule. Automatic compaction uses the same pinned client with an independent zero-retry attempt state. Idle manual compression and resume own freshly admitted current-settings clients and close them on all exits; resume preserves checkpoint retirement at the main-send gate and completed-tool/attempt state rather than restoring an old effort.
+
+Only actual `openai` adapters encode named `reasoning_effort`; official-cloud `ollama` encodes named/boolean `think`. Default omits the field. Anthropic/Google remain default-only, even where Google reuses an OpenAI payload helper. Budgets remain advisory, and exact dynamic named values need no model-family table. Ollama injects `think` into the serialized request after origin/auth/model/stream validation and before body/length rebuilding and attempt counting, avoiding restrictive SDK kwargs; conflicting serialized values fail before send. Provider rejection never authorizes altered-effort retries, probes or model fallback. Existing native/JSON compatibility retains the pin.
+
+Graph extraction and embeddings retain their independently configured routes, credentials and wire policy, even for the same upstream name; neither reads conversational effort. See [operator commands and recovery](README.md#choosing-reasoning-effort-effort) for saved/effective/default behavior, exact choice spelling and offline operation.
+
 ## Graph-Based Memory (Optional Feature)
 
 Graph memory is an **opt-in** feature that stores entities, relationships, and episodic memory in a LadybugDB graph database (embedded, community fork of KuzuDB). It is **disabled by default** — no overhead is incurred unless explicitly enabled.
@@ -204,4 +230,3 @@ The main agent **must not** be running against the same `db_path` at the same ti
 **Idempotency:** The state file (`data/graph_memory_backfill_state.json`) tracks imported entry IDs and content checksums. Rerunning is safe — unchanged entries are skipped. Use `--force` to reprocess all entries. The state file is written atomically (tmp file + `os.replace`) after each entry, so a partial run leaves no corrupt state.
 
 **Fidelity note:** The graph stores *distilled* knowledge (extracted entities and facts), not verbatim transcripts. `Episode.content` is stored up to 2000 characters per entry; original LongTermMemory timestamps are preserved in the state file and episode text, but not in the graph schema's timestamp fields.
-

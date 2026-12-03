@@ -22,6 +22,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Optional, Protocol, runtime_checkable
 
 import httpx
+from model_effort import EffortIntent
 from model_registry import ModelRecord
 
 
@@ -42,6 +43,7 @@ class ProviderContext:
     cancel_event: Optional[threading.Event] = None
     ollama_client: Any = field(default=None, repr=False)
     graph_extraction: bool = False
+    effort: EffortIntent | None = None  # admitted effective effort; None = default
 
 
 # ---------------------------------------------------------------------------

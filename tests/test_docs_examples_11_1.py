@@ -28,7 +28,7 @@ _README = (_ROOT / "README.md").read_text(encoding="utf-8")
 _CONFIG_EXAMPLE = (_ROOT / "config.toml.example").read_text(encoding="utf-8")
 _SCHEDULER_EXAMPLE = _ROOT / "scheduler.toml.example"
 
-_CONNECTION_FIELDS = {"type", "api_key", "base_url", "request_timeout"}
+_CONNECTION_FIELDS = {"type", "api_key", "base_url", "request_timeout", "models_dev_provider"}
 _JOB_FIELDS = {
     "enabled", "schedule", "cron", "run_at", "task", "notify", "model",
     "preserve_context", "context_max_messages", "overlap_policy",

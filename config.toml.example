@@ -47,10 +47,13 @@ pairing_timeout = 300
 # discover and select a model. Credentials resolve when the matching client is
 # constructed, not while this file is parsed.
 # Connections are read once at startup; edits take effect after a restart.
-# Discovery contacts only configured provider endpoints, not public model
-# metadata services. Provider-reported vision, tool-calling and token-limit
-# data are display-only: they never block or reject a request locally, and a
-# genuine provider context-length rejection is reported as a normal failure.
+# Provider discovery contacts configured endpoints. Each registry refresh also
+# fetches one credential-free https://models.dev/api.json snapshot independently,
+# including an existing empty-startup bootstrap refresh; no extra fetch on other
+# startups or background polling. Known provider facts win; public metadata fills
+# unknown fields for all four adapters. Effective capabilities/limits remain
+# advisory: no image/tool gates, fit checks or changed compaction/output caps.
+# Public failures log sanitized warnings only and retain last-good data indefinitely.
 #
 # Choosing a model: selection is by buttons only. Open /models, press Refresh
 # first if the cache is empty, then press a candidate's button; there is no
@@ -61,6 +64,21 @@ pairing_timeout = 300
 # the first cached model is active in memory only (automatic, unsaved).
 # A corrupt preference file is left untouched until a button replaces it;
 # if providers return no candidates, repair or delete it by hand and restart.
+#
+# Storage remains separate (all paths derived from XDG, not settings below):
+# $XDG_CACHE_HOME/<agent_name>/models-cache.json: provider-only candidates.
+# $XDG_CACHE_HOME/<agent_name>/models-dev-cache.json: disposable public metadata.
+# $XDG_CONFIG_HOME/<agent_name>/model-effort.toml: durable per-connection/model effort.
+# /effort shows saved/effective/default and accepts buttons or /effort <exact-choice>.
+# Default clears the override; removed/unmatched choices use effective default
+# without erasing saved intent. Saves are atomic; a failed save changes nothing.
+# New runs only, including explicit scheduled targets. Automatic summaries reuse
+# their run pin; idle /compress and /resume admit current effort. Graph extraction
+# and embeddings never inherit effort. No inference probes or changed-effort retries.
+# OpenAI-compatible: advertised named reasoning_effort strings. Cloud Ollama:
+# advertised named think strings or toggle:on/toggle:off booleans. Anthropic/Google:
+# default only. Budgets stay advisory. Advertised options may be rejected by providers.
+# Refresh choices via /models. See README and ADR-0052 for matching/failure details.
 #
 # Retired files are inert: models-config.toml (in the same config directory) is
 # ignored completely and left untouched (select a model with /models); the
@@ -76,6 +94,11 @@ type = "openai"
 api_key = "sec:OPENAI_API_KEY"
 base_url = "https://api.openai.com/v1"
 request_timeout = 120
+# Optional literal models.dev provider ID, never env:/sec: expansion.
+# Recognized official endpoints normally need no override. For custom proxies,
+# set the catalog that actually describes that service; exact upstream IDs must
+# match. Unknown IDs give no enrichment; this never changes routing/credentials.
+# models_dev_provider = "openai"
 
 # OpenAI-compatible services (OpenRouter, other gateways) use type = "openai"
 # with an explicit base_url; without one the request goes to api.openai.com.

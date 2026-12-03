@@ -726,7 +726,13 @@ class RootHarness:
     # ------------------------------------------------------------------
 
     def _route(self, request: httpx.Request) -> httpx.Response:
-        """Serve discovery pages and embeddings; any other destination (models.dev included) is unexpected."""
+        """Serve discovery pages and embeddings; any other destination is unexpected.
+
+        The public models.dev catalog (fetched once per deliberate refresh) is
+        answered with a deterministic 503 so the run never contacts the live
+        service and the public failure stays warning-only; it is recorded in
+        ``requests`` but is not unexpected. Provider discovery never targets it.
+        """
         request.read()
         self.requests.append(request)
         host, path, method = request.url.host, request.url.path, request.method
@@ -743,6 +749,8 @@ class RootHarness:
                 return httpx.Response(200, json={"models": [_gem_row("gem-1")], "nextPageToken": "tok-2"})
             if params == {"pageToken": "tok-2"}:
                 return httpx.Response(200, json={"models": [_gem_row("gem-2")]})
+        elif method == "GET" and host == "models.dev" and path == "/api.json":
+            return httpx.Response(503, json={"error": "public catalog not served by the root harness"})
         elif method == "POST" and host == EMBED_HOST and path == "/v1/embeddings":
             body = json.loads(request.content)
             inputs = body["input"] if isinstance(body["input"], list) else [body["input"]]

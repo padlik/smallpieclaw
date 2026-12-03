@@ -6,7 +6,8 @@ import json
 from typing import Any
 
 from interfaces import ChatResponse, ProviderContext, ToolCall
-from providers._errors import LLMEmptyResponseError, LLMError
+from model_effort import NamedEffort
+from providers._errors import LLMEmptyResponseError, LLMError, LLMPermanentError
 from providers._utils import (
     _encode_images,
     _is_reasoning_model,
@@ -53,6 +54,11 @@ def build_payload(
         payload["tool_choice"] = "auto"
     elif json_mode and not reasoning:
         payload["response_format"] = {"type": "json_object"}
+    if ctx.adapter == "openai" and ctx.effort is not None:
+        # Only an exact named option is encodable; never drop or translate a pin.
+        if not isinstance(ctx.effort, NamedEffort):
+            raise LLMPermanentError("OpenAI-compatible effort must be a named option")
+        payload["reasoning_effort"] = ctx.effort.value
     return payload
 
 

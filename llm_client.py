@@ -17,10 +17,12 @@ import httpx
 import ollama as _ollama_lib
 
 import agent_logging
+from adapter_endpoints import DEFAULT_ENDPOINTS
 from call_attempt_state import CallAttemptState, CallAttemptStateError
 from config_schema import AgentConfig
 from embedding_client import EmbeddingClient, EmbeddingUnavailableError
 from interfaces import ChatResponse, ProviderContext
+from model_effort import NamedEffort, ToggleEffort
 from model_registry import ModelMetadata, RunModel
 from providers import anthropic_provider, google_provider, ollama_provider, openai_provider
 from providers._errors import (
@@ -58,12 +60,7 @@ _LLM_CHAT_ERRORS = (
     ValueError,
     LLMCancelledError,
 )
-_DEFAULT_ENDPOINTS = {
-    "openai": "https://api.openai.com/v1",
-    "anthropic": "https://api.anthropic.com",
-    "google": "https://generativelanguage.googleapis.com",
-    "ollama": "https://ollama.com",
-}
+_DEFAULT_ENDPOINTS = DEFAULT_ENDPOINTS
 
 
 def is_official_ollama_origin(base_url: str) -> bool:
@@ -523,6 +520,8 @@ class LLMClient:
             cancel_event=self._cancel_event,
             ollama_client=self._ollama_client,
             graph_extraction=self._graph_policy is not None,
+            # Auxiliary graph extraction never inherits user effort.
+            effort=None if self._graph_policy is not None else self._run_model.effort,
         )
 
     def _send_json(self, payload: dict[str, Any], mode: str) -> httpx.Response:
@@ -698,6 +697,17 @@ class LLMClient:
             options["num_predict"] = policy.output_cap
             options["temperature"] = policy.temperature
 
+    def _ollama_think(self) -> str | bool | None:
+        """Return the pinned effort as Ollama ``think``; graph extraction uses default."""
+        effort = None if self._graph_policy is not None else self._run_model.effort
+        if isinstance(effort, NamedEffort):
+            return effort.value
+        if isinstance(effort, ToggleEffort):
+            return effort.enabled
+        if effort is not None:
+            raise LLMPermanentError("Cloud Ollama pinned effort is invalid")
+        return None
+
     def _handle_ollama_transport_request(
         self,
         request: httpx.Request,
@@ -740,6 +750,18 @@ class LLMClient:
                 raise LLMPermanentError("Cloud Ollama tool definitions are invalid") from None
         elif sdk_tools and sdk_tools != []:
             raise LLMPermanentError("Cloud Ollama JSON request unexpectedly contains tools")
+
+        # Admitted effort is injected here, never as an SDK kwarg: the SDK's
+        # ``think`` literal would reject dynamic advertised names such as "max".
+        think = self._ollama_think()
+        if "think" in payload and (
+            think is None
+            or type(payload["think"]) is not type(think)
+            or payload["think"] != think
+        ):
+            raise LLMPermanentError("Cloud Ollama SDK request carries a conflicting think value")
+        if think is not None:
+            payload["think"] = think
 
         if self._graph_policy is not None:
             self._apply_graph_policy(payload, "ollama", invocation.mode)
