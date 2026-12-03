@@ -31,3 +31,27 @@
 - Confirmed that the optional diagnostic copy exists in `builtin_tools/shell.py` (`_dump_nsjail_config`); retained the task to preserve it.
 
 ### 🔴 Outstanding
+
+## design Round 2 — 2026-12-04
+
+### 🟡 Addressed
+
+- Independent review passed the anonymous-input design against the frozen proposal, ADRs and Linux spike. Reconcile the spec, ADR manifest and tasks with the no-named-file handoff before Apply.
+
+### 🔴 Outstanding
+
+## specs Round 2 — 2026-12-04
+
+### 🟡 Addressed
+
+- Independent review passed the revised delta against the frozen design and base spec. The old tempfile-cleanup scenario is replaced by descriptor closure, with independent stdin and fail-closed handoff requirements.
+
+### 🔴 Outstanding
+
+## tasks Round 2 — 2026-12-04
+
+### 🟡 Addressed
+
+- Independent review passed the revised tasks and ADR manifest. Only the reusable in-memory policy task carries over as complete; the anonymous handoff, runtime evidence, and documentation must be validated anew.
+
+### 🔴 Outstanding

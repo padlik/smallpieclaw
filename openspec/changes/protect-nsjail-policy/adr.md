@@ -1,11 +1,11 @@
 # ADR Review Manifest
 
 - Status: completed
-- Review date: 2026-12-03
+- Review date: 2026-12-04
 
 ## Review Summary
 
-ADR review completed for this change. The design enforces the existing host-only nsjail policy boundary. In-memory caching and per-call file cleanup implement that boundary without changing the mount contract or storage layout.
+ADR review completed for the anonymous-input design. Reusable policy stays in host memory, and each launch uses an anonymous descriptor that the jailed command does not inherit. No launch file is stored in the XDG state tree or elsewhere. ADR-0015's storage rule continues to govern persistent nsjail state; anonymous launch input satisfies its isolation requirement without adding another stored file. The mount contract and existing private state layout are unchanged.
 
 ## In-Force ADRs Reviewed
 

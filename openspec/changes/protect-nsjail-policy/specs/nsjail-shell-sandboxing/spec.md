@@ -17,7 +17,7 @@ The host MUST reuse the session-static nsjail policy without storing it in or re
 
 The static parts of the nsjail config (namespaces, system mounts, base envars, tier-derived mounts, limits) MUST be generated once per session and cached. The command as exec target, `time_limit`, and `-E` env flags MUST be supplied per call, with `cwd` set to `/tmp`.
 
-Any per-call config file MUST be created in private host storage outside all resolved jail mount sources, including operator-approved and read-only mounts. If safe placement cannot be assured, the shell call MUST return an error identifying policy storage as the cause, without executing the command in nsjail or on the host. Any complete or partial per-call config file MUST be deleted when the invocation or config build ends.
+Each invocation MUST provide nsjail with independent anonymous config input and MUST NOT create a named launch file. nsjail MUST consume the same generated policy on direct and scope-wrapped launches. The config descriptor MUST NOT reach the jailed command and MUST NOT replace its stdin. The host MUST close its descriptor on all completion and failure paths. A failed config handoff MUST NOT run the command in nsjail or on the host and MUST return an actionable error. An optional setup-failure diagnostic copy MAY be written to private host storage but MUST NOT be reused as launch input; skip the dump if the destination cannot be kept host-only.
 
 #### Scenario: Per-call parts include timeout and command
 - **GIVEN** the nsjail backend is active
@@ -32,17 +32,20 @@ Any per-call config file MUST be created in private host storage outside all res
 - **AND** the invocation uses `cwd: "/tmp"`
 
 #### Scenario: Per-call tempfile is cleaned up after execution
-- **GIVEN** the nsjail backend generates a per-call config tempfile
+- **GIVEN** the nsjail backend prepares anonymous config input
 - **WHEN** the shell command completes (success, failure, or timeout)
-- **THEN** the tempfile is deleted from the filesystem
+- **THEN** the host closes the per-call descriptor
+- **AND** no named launch file was created
 
-#### Scenario: Partial launch file is cleaned up after a build failure
-- **GIVEN** a per-call config file has been created
-- **WHEN** config generation fails before execution
-- **THEN** the partial file is deleted and the command does not run
+#### Scenario: Anonymous config does not replace command input
+- **GIVEN** nsjail is launched directly or in a delegated systemd scope with anonymous config input and independent stdin
+- **WHEN** the jailed command starts
+- **THEN** the command can read its own stdin
+- **AND** the config descriptor is closed in the jailed command
 
-#### Scenario: Unsafe launch-file placement prevents execution
-- **GIVEN** the nsjail backend is active but no safe launch-file placement can be assured
+#### Scenario: Failed config handoff prevents execution
+- **GIVEN** the nsjail backend is active but anonymous config input cannot be created, fully prepared or consumed
 - **WHEN** a shell call is attempted
-- **THEN** it returns a policy-storage error
+- **THEN** it returns an actionable config-handoff error
+- **AND** the host closes any descriptor it opened without creating a named launch file
 - **AND** the command does not run, either inside nsjail or on the host
