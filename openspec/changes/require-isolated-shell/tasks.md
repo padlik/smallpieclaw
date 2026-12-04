@@ -1,0 +1,18 @@
+## 1. Configuration and startup
+
+- [ ] 1.1 Make `AgentConfig` and its parser default to `nsjail`; reject other explicit values with migration guidance. Test omission, exact acceptance, legacy values, and invalid types in config/startup tests.
+- [ ] 1.2 In `main.py` and `builtin_executor.py`, establish process-lifetime shell readiness from platform, launcher, temp paths, and builder prerequisites, without starting a test jail. Test startup degradation, unrelated tool availability, and the restart boundary; assert the warning identifies the missing prerequisite and calls for restart.
+- [ ] 1.3 Filter `shell` from model-native offers and textual discovery when startup readiness is false. Test both surfaces and verify the registered built-in returns a structured refusal with restart guidance.
+
+## 2. Execution boundary
+
+- [ ] 2.1 Enforce isolation at the shared `shell` execution point, including confirmed dispatch. Remove host subprocess and PTY command interpretation; retain subprocess I/O only for the nsjail launch and preserve the SEC-01 handoff. Test that regular, approved, on-demand sub-agent, scheduled, and plan paths cannot invoke a host backend.
+- [ ] 2.2 Return a per-call failure for runtime missing launcher, failed launch, config preparation or jail setup; refuse known-unavailable calls without prompting. Test missing-then-restored nsjail, launch failure after discovery, config and setup failure, and success on a later call without restart or automatic replay.
+- [ ] 2.3 Preserve normal jailed exit statuses, stderr and timeout handling. Test ordinary nonzero results, ambiguous launcher outcomes that do not justify a non-execution claim, and the unchanged consent modes.
+
+## 3. Migration and verification
+
+- [ ] 3.1 Update README, configuration examples and nsjail setup docs for strict backend selection, removed host PTY behavior, and when to restart versus retry.
+- [ ] 3.2 Run `ruff check .` and `vulture . vulture_whitelist.py --min-confidence 80`. Run an explicit non-VM pytest file allowlist covering configuration, startup, built-in dispatch, confirmation, discovery, scheduled jobs and plans. Record commands and results.
+- [ ] 3.3 With explicit approval for that run and its Lima fixture side effects, run the focused nsjail VM regression covering successful isolated launch and failure without host execution. If approval is not given, report the VM verification as outstanding.
+- [ ] 3.4 Run `openspec validate require-isolated-shell --type change --strict` before archive.
