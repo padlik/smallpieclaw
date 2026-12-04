@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import shlex
 import sys
 from unittest.mock import MagicMock
 
@@ -1386,108 +1387,163 @@ class TestSubprocessTimeoutBoundedKill:
 
 
 class TestNsjailDumpConfigOnError:
-    """Test ShellTools._dump_nsjail_config() and the dump-on-error flag."""
-
-    def test_dump_config_copies_file_to_session_logs(self, make_builtin_executor, tmp_path):
-        cfg = tmp_path / "src.cfg"
-        cfg.write_text("name: \"agent-shell\"\nmode: ONCE\n")
-        session_logs = tmp_path / "session_logs"
-
-        ex = make_builtin_executor(max_output=4000, data_dir=str(tmp_path))
-        ex._shell._dump_nsjail_config(str(cfg), str(session_logs))
-
-        dumped = list(session_logs.glob("nsjail-config-*.cfg"))
-        assert len(dumped) == 1
-        assert dumped[0].read_text() == cfg.read_text()
-
-    def test_dump_config_swallows_unwritable_session_logs_dir(self, make_builtin_executor, tmp_path):
-        cfg = tmp_path / "src.cfg"
-        cfg.write_text("name: x\n")
-        # Make "blocker" a file so makedirs for a nested path under it fails.
-        (tmp_path / "blocker").write_text("")
-        bad_session_logs = str(tmp_path / "blocker" / "nested")
-
-        ex = make_builtin_executor(max_output=4000, data_dir=str(tmp_path))
-        # Must not raise.
-        ex._shell._dump_nsjail_config(str(cfg), bad_session_logs)
+    """The optional dump has no provable host-only destination; it is skipped."""
 
     def test_flag_defaults_to_false(self, make_builtin_executor):
         ex = make_builtin_executor()
         assert ex._shell_nsjail_dump_config_on_error is False
 
-    def test_dump_not_triggered_when_flag_off(self, tmp_path, monkeypatch):
-        """Gating: nsjail_error result + flag off → no dump, cfg still unlinked."""
-        cfg = tmp_path / "live.cfg"
-        cfg.write_text("name: x\n")
-        session_logs = tmp_path / "session_logs"
-        session_logs.mkdir()
 
-        shell = ShellTools(MagicMock())
-        shell._owner._shell_nsjail_dump_config_on_error = False
-        shell._owner._state_home = str(tmp_path)
-        shell._owner.conversation_id = "conv1"
-        shell._owner._nsjail_builder = MagicMock()
-        shell._owner._nsjail_builder.build.return_value = (str(cfg), ["nsjail", "--config", str(cfg)])
-        # Stub the subprocess call to return an nsjail_error result.
-        monkeypatch.setattr(
-            shell, "_run_shell_subprocess",
-            lambda args, caller_tag="", nsjail_cmd=None, conv_id="": {"error_type": "nsjail_error"},
-        )
-        monkeypatch.setattr(shell, "_dump_nsjail_config", lambda *_a, **_k: pytest.fail("must not dump"))
-        monkeypatch.setattr("shutil.which", lambda _b: "/usr/bin/nsjail")
+def _nsjail_shell(tmp_path, monkeypatch, outcome, *, dump=False):
+    """ShellTools wired for nsjail with a rendered launch and a stand-in fd.
 
+    The anonymous descriptor is replaced by an ordinary temp-file descriptor
+    (memfd is Linux-only); the launch subprocess is stubbed and records its
+    arguments.
+    """
+    from nsjail_config import NsjailLaunch
+
+    shell = ShellTools(MagicMock())
+    shell._owner._shell_nsjail_dump_config_on_error = dump
+    shell._owner._state_home = str(tmp_path)
+    shell._owner.conversation_id = "conv1"
+    shell._owner._shell_env = {}
+    shell._owner._shell_env_lock = __import__("threading").Lock()
+    launch = NsjailLaunch(config_text="name: rendered\n", env_flags=(), use_scope=False)
+    shell._owner._nsjail_builder = MagicMock()
+    shell._owner._nsjail_builder.render.return_value = launch
+    fds: list[int] = []
+
+    def _open_fd(text: str) -> int:
+        fd = os.open(tmp_path / f"fd-{len(fds)}", os.O_RDWR | os.O_CREAT, 0o600)
+        fds.append(fd)
+        return fd
+
+    calls: list[dict] = []
+
+    def _run(args, caller_tag="", nsjail_cmd=None, conv_id="", pass_fds=(), **_kw):
+        calls.append({"nsjail_cmd": nsjail_cmd, "pass_fds": pass_fds,
+                      "fd_open": _fd_open(pass_fds[0]) if pass_fds else None})
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return dict(outcome)
+
+    monkeypatch.setattr("shutil.which", lambda _b: "/usr/bin/nsjail")
+    monkeypatch.setattr("builtin_tools.shell.open_config_fd", _open_fd)
+    monkeypatch.setattr(shell, "_run_shell_subprocess", _run)
+    return shell, fds, calls
+
+
+def _fd_open(fd: int) -> bool:
+    try:
+        os.fstat(fd)
+    except OSError:
+        return False
+    return True
+
+
+class TestNsjailAnonymousHandoff:
+    """The shell path owns a per-call anonymous config descriptor."""
+
+    def test_launch_reads_config_from_passed_descriptor(self, tmp_path, monkeypatch):
+        shell, fds, calls = _nsjail_shell(tmp_path, monkeypatch, {"success": True})
         shell._run_shell_nsjail({"command": "echo", "timeout": 1})
-        assert not list(session_logs.glob("nsjail-config-*.cfg"))
-        assert not cfg.exists()  # cfg unlinked even without dump
+        (fd,) = fds
+        assert calls[0]["nsjail_cmd"] == ["nsjail", "--config", f"/proc/self/fd/{fd}"]
+        assert calls[0]["pass_fds"] == (fd,)
+        assert calls[0]["fd_open"] is True
 
-    def test_dump_triggered_then_unlink_when_flag_on(self, tmp_path, monkeypatch):
-        """Gating: nsjail_error result + flag on → dump, then cfg unlinked."""
-        cfg = tmp_path / "live.cfg"
-        cfg.write_text("name: x\n")
-        session_logs = tmp_path / "session_logs"
-        session_logs.mkdir()
-
-        shell = ShellTools(MagicMock())
-        shell._owner._shell_nsjail_dump_config_on_error = True
-        shell._owner._state_home = str(tmp_path)
-        shell._owner.conversation_id = "conv1"
-        shell._owner._nsjail_builder = MagicMock()
-        shell._owner._nsjail_builder.build.return_value = (str(cfg), ["nsjail", "--config", str(cfg)])
-        monkeypatch.setattr(
-            shell, "_run_shell_subprocess",
-            lambda args, caller_tag="", nsjail_cmd=None, conv_id="": {"error_type": "nsjail_error"},
-        )
-        monkeypatch.setattr("shutil.which", lambda _b: "/usr/bin/nsjail")
-
+    def test_descriptor_closed_after_launch(self, tmp_path, monkeypatch):
+        shell, fds, _ = _nsjail_shell(tmp_path, monkeypatch, {"success": True})
         shell._run_shell_nsjail({"command": "echo", "timeout": 1})
-        # _run_shell_nsjail computes session_logs_dir as <state_home>/session_logs/<conv_id>
-        dumped = list((tmp_path / "session_logs" / "conv1").glob("nsjail-config-*.cfg"))
-        assert len(dumped) == 1
-        assert not cfg.exists()  # cfg unlinked after dump
+        assert not _fd_open(fds[0])
 
-    def test_cfg_unlinked_when_subprocess_raises(self, tmp_path, monkeypatch):
-        """Leak guard: if _run_shell_subprocess raises, cfg is still unlinked."""
-        cfg = tmp_path / "live.cfg"
-        cfg.write_text("name: x\n")
-        session_logs = tmp_path / "session_logs"
-        session_logs.mkdir()
-
-        shell = ShellTools(MagicMock())
-        shell._owner._shell_nsjail_dump_config_on_error = True
-        shell._owner._state_home = str(tmp_path)
-        shell._owner.conversation_id = "conv1"
-        shell._owner._nsjail_builder = MagicMock()
-        shell._owner._nsjail_builder.build.return_value = (str(cfg), ["nsjail", "--config", str(cfg)])
-
-        def _boom(*a, **k):
-            raise RuntimeError("subprocess exploded")
-        monkeypatch.setattr(shell, "_run_shell_subprocess", _boom)
-        monkeypatch.setattr("shutil.which", lambda _b: "/usr/bin/nsjail")
-
+    def test_descriptor_closed_when_launch_raises(self, tmp_path, monkeypatch):
+        shell, fds, _ = _nsjail_shell(tmp_path, monkeypatch, RuntimeError("boom"))
         with pytest.raises(RuntimeError):
             shell._run_shell_nsjail({"command": "echo", "timeout": 1})
-        assert not cfg.exists()  # finally cleaned up despite the raise
+        assert not _fd_open(fds[0])
 
+    def test_rendered_text_written_to_descriptor_source(self, tmp_path, monkeypatch):
+        shell, _, _ = _nsjail_shell(tmp_path, monkeypatch, {"success": True})
+        seen: list[str] = []
+        monkeypatch.setattr(
+            "builtin_tools.shell.open_config_fd",
+            lambda text: (seen.append(text), os.open(tmp_path / "x", os.O_RDWR | os.O_CREAT))[1],
+        )
+        shell._run_shell_nsjail({"command": "echo", "timeout": 1})
+        assert seen == ["name: rendered\n"]
+
+    def test_handoff_failure_refuses_without_launch(self, tmp_path, monkeypatch):
+        from nsjail_handoff import NsjailConfigHandoffError
+        from outcome_utils import read_execution
+
+        shell, _, calls = _nsjail_shell(tmp_path, monkeypatch, {"success": True})
+        shell._owner._shell_backend = "nsjail"
+        shell._owner._shell_nsjail_active = True
+
+        def _fail(_text):
+            raise NsjailConfigHandoffError("nsjail config handoff unavailable")
+
+        monkeypatch.setattr("builtin_tools.shell.open_config_fd", _fail)
+        monkeypatch.setattr(shell, "_run_shell_pty", lambda *a, **k: pytest.fail("pty"))
+        result = shell._run_shell({"command": "echo hi", "timeout": 1})
+        assert calls == []
+        assert result["success"] is False
+        assert result["error_type"] == "nsjail_config_handoff"
+        assert result["suggestion"]
+        assert read_execution(result) == "refused"
+
+    @pytest.mark.parametrize("error_type", ["nsjail_error", "nsjail_config_handoff"])
+    def test_dump_skipped_with_warning_when_enabled(
+        self, tmp_path, monkeypatch, caplog, error_type,
+    ):
+        shell, _, _ = _nsjail_shell(tmp_path, monkeypatch, {"error_type": error_type}, dump=True)
+        with caplog.at_level("WARNING"):
+            shell._run_shell_nsjail({"command": "echo", "timeout": 1})
+        assert not [p for p in tmp_path.rglob("nsjail-config-*") if p.is_file()]
+        assert any("dump skipped" in r.getMessage() for r in caplog.records)
+
+    def test_no_dump_warning_when_flag_off(self, tmp_path, monkeypatch, caplog):
+        shell, _, _ = _nsjail_shell(tmp_path, monkeypatch, {"error_type": "nsjail_error"})
+        with caplog.at_level("WARNING"):
+            shell._run_shell_nsjail({"command": "echo", "timeout": 1})
+        assert not any("dump skipped" in r.getMessage() for r in caplog.records)
+
+    def test_handoff_error_registered_non_retryable(self):
+        from error_registry import ErrorTypeRegistry
+
+        info = ErrorTypeRegistry().get("nsjail_config_handoff")
+        assert info is not None
+        assert info.max_retries == 0
+
+
+class TestSpawnDescriptorPassing:
+    """_spawn forwards only the config descriptor and leaves stdin alone."""
+
+    def test_pass_fds_forwarded_and_stdin_inherited(self, monkeypatch):
+        import builtin_tools.shell as shell_mod
+
+        seen: dict = {}
+        monkeypatch.setattr(
+            shell_mod.subprocess, "Popen",
+            lambda argv, **kw: seen.update(kw) or MagicMock(),
+        )
+        shell_mod._spawn("", nsjail_cmd=["nsjail"], pass_fds=(7,))
+        assert seen["pass_fds"] == (7,)
+        assert "stdin" not in seen
+        assert seen.get("close_fds", True) is True
+
+    def test_plain_spawn_passes_no_descriptors(self, monkeypatch):
+        import builtin_tools.shell as shell_mod
+
+        seen: dict = {}
+        monkeypatch.setattr(
+            shell_mod.subprocess, "Popen",
+            lambda argv, **kw: seen.update(kw) or MagicMock(),
+        )
+        shell_mod._spawn("echo hi")
+        assert not seen.get("pass_fds")
 
 class TestShellErrorClassificationParity:
     """Subprocess and PTY backends must classify standard shell errors identically."""
@@ -1543,3 +1599,334 @@ class TestShellErrorClassificationParity:
         assert result["error_type"] == "tool_timeout"
         assert "timed out" in result["error"].lower()
         assert result["exit_code"] == -1
+
+
+class TestNsjailDescriptorLifecycle:
+    """The per-call descriptor is closed on every outcome; no named fallback."""
+
+    @pytest.mark.parametrize("outcome", [
+        {"success": True, "exit_code": 0},
+        {"success": False, "exit_code": 2, "error_type": ""},
+        {"success": False, "exit_code": -1, "error_type": "tool_timeout"},
+        {"success": False, "exit_code": -1, "error_type": "command_not_found"},
+        {"success": False, "exit_code": 255, "error_type": "nsjail_error"},
+        {"success": False, "exit_code": 255, "error_type": "nsjail_config_handoff"},
+    ], ids=["success", "nonzero", "timeout", "launch_oserror", "setup", "config_load"])
+    def test_descriptor_closed(self, tmp_path, monkeypatch, outcome):
+        shell, fds, _ = _nsjail_shell(tmp_path, monkeypatch, outcome)
+        shell._run_shell_nsjail({"command": "echo", "timeout": 1})
+        assert len(fds) == 1
+        assert not _fd_open(fds[0])
+
+    def test_descriptor_closed_when_argv_fails(self, tmp_path, monkeypatch):
+        """A failure after creating the descriptor but before launch closes it."""
+        shell, fds, calls = _nsjail_shell(tmp_path, monkeypatch, {"success": True})
+        launch = MagicMock()
+        launch.config_text = "name: x\n"
+        launch.argv.side_effect = ValueError("bad descriptor")
+        shell._owner._nsjail_builder.render.return_value = launch
+        with pytest.raises(ValueError):
+            shell._run_shell_nsjail({"command": "echo", "timeout": 1})
+        assert calls == []
+        assert not _fd_open(fds[0])
+
+    def test_render_failure_opens_no_descriptor(self, tmp_path, monkeypatch):
+        shell, fds, calls = _nsjail_shell(tmp_path, monkeypatch, {"success": True})
+        shell._owner._nsjail_builder.render.side_effect = RuntimeError("render")
+        with pytest.raises(RuntimeError):
+            shell._run_shell_nsjail({"command": "echo", "timeout": 1})
+        assert fds == [] and calls == []
+
+    def test_close_error_is_logged_not_raised(self, tmp_path, monkeypatch, caplog):
+        shell, fds, _ = _nsjail_shell(tmp_path, monkeypatch, {"success": True})
+        real_close = os.close
+
+        def _close(fd):
+            real_close(fd)
+            raise OSError(9, "Bad file descriptor")
+
+        monkeypatch.setattr("builtin_tools.shell.os.close", _close)
+        with caplog.at_level("WARNING"):
+            result = shell._run_shell_nsjail({"command": "echo", "timeout": 1})
+        assert result["success"] is True
+        assert any("config descriptor" in r.getMessage() for r in caplog.records)
+
+    def test_scope_launch_passes_same_descriptor(self, tmp_path, monkeypatch):
+        from nsjail_config import NsjailLaunch
+
+        shell, fds, calls = _nsjail_shell(tmp_path, monkeypatch, {"success": True})
+        shell._owner._nsjail_builder.render.return_value = NsjailLaunch(
+            config_text="name: x\n", env_flags=(), use_scope=True,
+        )
+        shell._run_shell_nsjail({"command": "echo", "timeout": 1})
+        (fd,) = fds
+        assert calls[0]["nsjail_cmd"][:4] == [
+            "systemd-run", "--user", "--scope", "--property=Delegate=yes",
+        ]
+        assert calls[0]["nsjail_cmd"][4:] == ["nsjail", "--config", f"/proc/self/fd/{fd}"]
+        assert calls[0]["pass_fds"] == (fd,)
+
+    def test_handoff_error_creates_no_named_file(self, tmp_path, monkeypatch):
+        from nsjail_handoff import NsjailConfigHandoffError
+
+        shell, _, _ = _nsjail_shell(tmp_path, monkeypatch, {"success": True})
+        monkeypatch.setattr(
+            "builtin_tools.shell.open_config_fd",
+            lambda _t: (_ for _ in ()).throw(NsjailConfigHandoffError("unavailable")),
+        )
+        def _files() -> list[str]:
+            return sorted(str(p) for p in tmp_path.rglob("*") if p.is_file())
+
+        before = _files()
+        shell._run_shell_nsjail({"command": "echo", "timeout": 1})
+        assert _files() == before
+
+
+def _fake_nsjail(stderr_lines: list[str], stdout: str = "", rc: int = 255) -> list[str]:
+    """argv of a benign stand-in that prints fixed lines and exits with *rc*."""
+    script = "".join(f"printf '%s\\n' {shlex.quote(line)} >&2; " for line in stderr_lines)
+    if stdout:
+        script += f"printf '%s' {shlex.quote(stdout)}; "
+    return ["sh", "-c", script + f"exit {rc}"]
+
+
+_T = "[2026-12-04T10:00:00+0000]"
+_CFG = "/proc/self/fd/7"
+_FATAL = (
+    f"[F]{_T}[42] std::unique_ptr<nsj_t> cmdline::parseArgs(int, char**)():500 "
+    f"Couldn't parse configuration from '{_CFG}' file"
+)
+_WARN = f"[W]{_T}[42] bool config::parseFile(...)():312 Couldn't parse file '{_CFG}' from Text into ProtoBuf"
+
+
+class TestNsjailConfigLoadClassification:
+    """nsjail's own config-load failure is reported as a handoff error."""
+
+    def _run(self, make_builtin_executor, tmp_path, argv, max_output=4000):
+        ex = make_builtin_executor(max_output=max_output, data_dir=str(tmp_path))
+        return ex._shell._run_shell_subprocess(
+            {"command": "echo hi", "timeout": 10},
+            nsjail_cmd=argv, config_path=_CFG,
+        )
+
+    def test_warnings_then_fatal_classified(self, make_builtin_executor, tmp_path):
+        result = self._run(make_builtin_executor, tmp_path, _fake_nsjail([_WARN, _WARN, _FATAL]))
+        assert result["error_type"] == "nsjail_config_handoff"
+        assert "configuration" in result["suggestion"]
+
+    def test_classified_despite_output_truncation(self, make_builtin_executor, tmp_path):
+        lines = [_WARN] * 60 + [_FATAL]
+        result = self._run(make_builtin_executor, tmp_path, _fake_nsjail(lines), max_output=300)
+        assert result["error_type"] == "nsjail_config_handoff"
+
+    def test_after_startup_not_classified(self, make_builtin_executor, tmp_path):
+        lines = [f"[I]{_T} Mode: STANDALONE_ONCE", _FATAL]
+        result = self._run(make_builtin_executor, tmp_path, _fake_nsjail(lines))
+        assert result.get("error_type") != "nsjail_config_handoff"
+
+    def test_stdout_output_not_classified(self, make_builtin_executor, tmp_path):
+        result = self._run(make_builtin_executor, tmp_path, _fake_nsjail([_FATAL], stdout="hi"))
+        assert result.get("error_type") != "nsjail_config_handoff"
+
+    def test_non_fatal_exit_not_classified(self, make_builtin_executor, tmp_path):
+        result = self._run(make_builtin_executor, tmp_path, _fake_nsjail([_FATAL], rc=1))
+        assert result.get("error_type") != "nsjail_config_handoff"
+
+    def test_ambiguous_fatal_not_classified(self, make_builtin_executor, tmp_path):
+        line = f"[F]{_T}[42] int main(int, char**)():359 Couldn't prepare sandboxing policy"
+        result = self._run(make_builtin_executor, tmp_path, _fake_nsjail([line]))
+        assert result.get("error_type") != "nsjail_config_handoff"
+
+    def test_nsjail_path_passes_its_descriptor_path(self, tmp_path, monkeypatch):
+        shell, fds, _ = _nsjail_shell(tmp_path, monkeypatch, {"success": True})
+        seen = {}
+        monkeypatch.setattr(
+            shell, "_run_shell_subprocess",
+            lambda args, **kw: seen.update(kw) or {"success": True},
+        )
+        shell._run_shell_nsjail({"command": "echo", "timeout": 1})
+        assert seen["config_path"] == f"/proc/self/fd/{fds[0]}"
+
+
+class TestNsjailLauncherStartFailure:
+    """An OSError starting nsjail (or its scope wrapper) is a launcher error."""
+
+    SECRET_CMD = "echo do-not-leak"
+    DIRECT = ["nsjail", "--config", "/proc/self/fd/7", "-E", "TOKEN=hidden-value"]
+    SCOPE = ["systemd-run", "--user", "--scope", "--property=Delegate=yes", *DIRECT]
+
+    def _run(self, make_builtin_executor, tmp_path, monkeypatch, argv, exc):
+        def _boom(*_a, **_k):
+            raise exc
+
+        monkeypatch.setattr("builtin_tools.shell._spawn", _boom)
+        ex = make_builtin_executor(max_output=4000, data_dir=str(tmp_path))
+        return ex._shell._run_shell_subprocess(
+            {"command": self.SECRET_CMD, "timeout": 5},
+            nsjail_cmd=argv, pass_fds=(7,), config_path="/proc/self/fd/7",
+        )
+
+    def _assert_no_leak(self, result):
+        text = f"{result['error']} {result['suggestion']} {result['output']}"
+        for secret in ("do-not-leak", "hidden-value", "TOKEN", "/proc/self/fd", "--config"):
+            assert secret not in text
+
+    def test_missing_nsjail_is_launch_error(self, make_builtin_executor, tmp_path, monkeypatch):
+        exc = FileNotFoundError(2, "No such file or directory", "nsjail")
+        result = self._run(make_builtin_executor, tmp_path, monkeypatch, self.DIRECT, exc)
+        assert result["error_type"] == "nsjail_launch_failed"
+        assert result["recoverable"] is False
+        assert result["success"] is False
+        assert "nsjail" in result["error"] and "systemd-run" not in result["error"]
+        assert "ENOENT" in result["error"] and "No such file or directory" in result["error"]
+        assert "nsjail" in result["suggestion"]
+        self._assert_no_leak(result)
+
+    def test_scope_permission_error_names_systemd_run(
+        self, make_builtin_executor, tmp_path, monkeypatch,
+    ):
+        exc = PermissionError(13, "Permission denied", "systemd-run")
+        result = self._run(make_builtin_executor, tmp_path, monkeypatch, self.SCOPE, exc)
+        assert result["error_type"] == "nsjail_launch_failed"
+        assert result["recoverable"] is False
+        assert "systemd-run" in result["error"]
+        assert "EACCES" in result["error"] and "Permission denied" in result["error"]
+        assert "systemd-run" in result["suggestion"]
+        self._assert_no_leak(result)
+
+    def test_errno_less_oserror_still_launch_error(
+        self, make_builtin_executor, tmp_path, monkeypatch,
+    ):
+        result = self._run(
+            make_builtin_executor, tmp_path, monkeypatch, self.DIRECT, OSError("spawn failed"),
+        )
+        assert result["error_type"] == "nsjail_launch_failed"
+        self._assert_no_leak(result)
+
+    def test_launch_error_marked_refused(self, tmp_path, monkeypatch):
+        from outcome_utils import read_execution
+
+        shell, fds, _ = _nsjail_shell(tmp_path, monkeypatch, {"success": True})
+        shell._owner._shell_backend = "nsjail"
+        shell._owner._shell_nsjail_active = True
+        monkeypatch.setattr(
+            shell, "_run_shell_subprocess",
+            lambda *_a, **_k: {
+                "success": False, "error_type": "nsjail_launch_failed",
+                "error": "x", "output": "", "exit_code": -1,
+            },
+        )
+        result = shell._run_shell({"command": "echo hi", "timeout": 1})
+        assert read_execution(result) == "refused"
+        assert not _fd_open(fds[0])
+
+    def test_launch_error_registered_non_retryable(self):
+        from error_registry import ErrorTypeRegistry
+
+        info = ErrorTypeRegistry().get("nsjail_launch_failed")
+        assert info is not None
+        assert info.recoverable is False
+        assert info.max_retries == 0
+
+    @pytest.mark.parametrize("exc, expected", [
+        (FileNotFoundError(2, "No such file or directory", "x"), "command_not_found"),
+        (PermissionError(13, "Permission denied", "x"), "tool_timeout"),
+    ])
+    def test_ordinary_subprocess_classification_unchanged(
+        self, make_builtin_executor, tmp_path, monkeypatch, exc, expected,
+    ):
+        def _boom(*_a, **_k):
+            raise exc
+
+        monkeypatch.setattr("builtin_tools.shell._spawn", _boom)
+        ex = make_builtin_executor(max_output=4000, data_dir=str(tmp_path))
+        result = ex._shell._run_shell_subprocess({"command": "x", "timeout": 5})
+        assert result["error_type"] == expected
+
+
+class TestNsjailSetupFailureDiagnostics:
+    """Recognized setup failures carry launch mode and a pointer, no content."""
+
+    STDERR = "[E][2026-12-04T10:00:00+0000][42] x():1 mount failed SECRETISH"
+
+    def _run(self, tmp_path, monkeypatch, outcome, *, scope=False):
+        from nsjail_config import NsjailLaunch
+
+        shell, _, _ = _nsjail_shell(tmp_path, monkeypatch, outcome)
+        shell._owner._nsjail_builder.render.return_value = NsjailLaunch(
+            config_text="name: x\n", env_flags=("TOKEN=hidden",), use_scope=scope,
+        )
+        return shell._run_shell_nsjail({"command": "echo do-not-leak", "timeout": 1})
+
+    def _setup(self, error_type="nsjail_error", error=STDERR, full_log_path=None):
+        return {
+            "success": False, "output": "", "error": error, "exit_code": 255,
+            "error_type": error_type, "recoverable": False,
+            "suggestion": "base guidance.", "full_log_path": full_log_path,
+        }
+
+    def test_direct_mode_labeled(self, tmp_path, monkeypatch):
+        result = self._run(tmp_path, monkeypatch, self._setup())
+        assert result["nsjail_launch_mode"] == "direct"
+
+    def test_scope_mode_labeled(self, tmp_path, monkeypatch):
+        result = self._run(tmp_path, monkeypatch, self._setup(), scope=True)
+        assert result["nsjail_launch_mode"] == "scope"
+
+    def test_config_load_failure_labeled(self, tmp_path, monkeypatch):
+        result = self._run(tmp_path, monkeypatch, self._setup("nsjail_config_handoff"))
+        assert result["nsjail_launch_mode"] == "direct"
+
+    def test_pointer_to_stderr_in_error(self, tmp_path, monkeypatch):
+        result = self._run(tmp_path, monkeypatch, self._setup())
+        assert result["suggestion"].startswith("base guidance.")
+        assert "error field" in result["suggestion"]
+        assert result["error"] == self.STDERR
+
+    def test_pointer_to_existing_artifact(self, tmp_path, monkeypatch):
+        art = str(tmp_path / "artifact.log")
+        result = self._run(tmp_path, monkeypatch, self._setup(full_log_path=art))
+        assert "full output" in result["suggestion"]
+        assert art not in result["suggestion"]
+
+    def test_log_guidance_when_stderr_empty(self, tmp_path, monkeypatch):
+        result = self._run(tmp_path, monkeypatch, self._setup(error="  \n"))
+        assert "log_query" in result["suggestion"]
+
+    def test_warning_has_status_without_content(self, tmp_path, monkeypatch, caplog):
+        with caplog.at_level("WARNING"):
+            self._run(tmp_path, monkeypatch, self._setup(), scope=True)
+        msgs = [r.getMessage() for r in caplog.records if "setup failure" in r.getMessage()]
+        assert len(msgs) == 1
+        msg = msgs[0]
+        assert "mode=scope" in msg and "exit=255" in msg and "stderr=present" in msg
+        for leak in ("SECRETISH", "do-not-leak", "hidden", "/proc/self/fd", "name: x"):
+            assert leak not in msg
+
+    def test_added_output_has_no_content(self, tmp_path, monkeypatch):
+        result = self._run(tmp_path, monkeypatch, self._setup(), scope=True)
+        added = f"{result['suggestion']} {result['nsjail_launch_mode']}"
+        for leak in ("SECRETISH", "do-not-leak", "hidden", "/proc/self/fd", "name: x"):
+            assert leak not in added
+
+    @pytest.mark.parametrize("outcome", [
+        {"success": True, "exit_code": 0, "output": "ok"},
+        {"success": False, "exit_code": 2, "error_type": "", "suggestion": "s"},
+        {"success": False, "exit_code": -1, "error_type": "tool_timeout", "suggestion": "s"},
+        {"success": False, "exit_code": 1, "error_type": "command_not_found", "suggestion": "s"},
+    ], ids=["success", "child_nonzero", "timeout", "child_not_found"])
+    def test_ordinary_results_unchanged(self, tmp_path, monkeypatch, caplog, outcome):
+        with caplog.at_level("WARNING"):
+            result = self._run(tmp_path, monkeypatch, outcome)
+        assert result == outcome
+        assert not any("setup failure" in r.getMessage() for r in caplog.records)
+
+    def test_config_load_result_keeps_artifact_path(self, make_builtin_executor, tmp_path):
+        lines = [_WARN] * 60 + [_FATAL]
+        ex = make_builtin_executor(max_output=300, data_dir=str(tmp_path))
+        result = ex._shell._run_shell_subprocess(
+            {"command": "echo hi", "timeout": 10},
+            nsjail_cmd=_fake_nsjail(lines), config_path=_CFG,
+        )
+        assert result["error_type"] == "nsjail_config_handoff"
+        assert result["full_log_path"]

@@ -162,6 +162,11 @@ Operators who override `XDG_STATE_HOME` (e.g. container deployments) get the new
 ## Troubleshooting
 
 - **nsjail binary not found**: The agent logs a warning and falls back to the subprocess backend. Install nsjail or set `shell_backend = "subprocess"`.
+- **Sandbox launcher could not start** (`nsjail_launch_failed`): The command did not run. The error names the launcher (`nsjail` or `systemd-run`) and reports the OS error. Check that the named launcher is installed and executable by the agent user; for `systemd-run`, also check that the agent has an active systemd user session. Increasing the shell timeout will not fix a launcher start failure.
+- **Recognized sandbox setup failure**: Check `nsjail_launch_mode` (`direct` or `scope`), `exit_code`, and the nsjail messages in `error` or the full-output artifact if one was saved. The agent also logs a summary for the trace without copying the config, command arguments, or environment into that summary.
+- **nsjail config handoff failed** (`nsjail_config_handoff`): The agent could not prepare or pass the anonymous in-memory launch config. Check that the Linux host and runtime allow `memfd_create` and that nsjail can open inherited descriptors through `/proc/self/fd`. Fix the reported problem before retrying. The agent does not create a named launch file or retry a failed config handoff on the host.
+  nsjail builds with an unrecognized startup diagnostic may report a generic error instead of `nsjail_config_handoff`. A failed config load still prevents the jailed command from starting and does not trigger a host retry.
+- **Config dump skipped**: The legacy `shell_nsjail_dump_config_on_error` setting is still accepted, but this launcher does not write a dump because it cannot verify that the destination is inaccessible from the jail. Use the nsjail error output to diagnose setup failures. Remove the setting or set it to `false` to silence the warning.
 - **Permission denied on cgroup writes**: cgroup v2 delegation is not set up. The agent falls back to rlimits. For full limits, ensure systemd user delegation is available.
 - **AppArmor blocks user namespaces (Ubuntu 24.04+)**: Apply the sysctl fix shown in Prerequisites.
 - **`clone_newcgroup` fails on old kernels**: Kernel >= 4.6 is required. Upgrade the kernel or use the subprocess backend.

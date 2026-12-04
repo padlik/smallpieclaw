@@ -55,3 +55,10 @@
 - Independent review passed the revised tasks and ADR manifest. Only the reusable in-memory policy task carries over as complete; the anonymous handoff, runtime evidence, and documentation must be validated anew.
 
 ### 🔴 Outstanding
+
+## Verify follow-up
+
+- Task 1.3 and the design make diagnostic copies conditional on a verified host-only destination. The current launcher cannot verify such a destination, so it deliberately skips the copy and warns when the legacy option is enabled. No launch or diagnostic file is written by that path.
+- The dedicated config-load error depends on recognizing the upstream nsjail startup diagnostic. An unrecognized diagnostic can produce a generic error; it does not cause a host retry.
+- The 19 Linux cases exercise the production renderer, argument builder and anonymous-descriptor helper through a guest test launcher. Unit tests cover the production shell wrapper's subprocess wiring separately. Compatibility with upstream nsjail 2.9 was checked in a separate disposable build, not in the 19-case suite.
+- Launcher spawn-error reporting is implemented: an OS error starting nsjail or its systemd-run scope wrapper returns a non-retryable launcher-start error, marked as not executed, naming the launcher and the OS error without argv, command or environment content.

@@ -1,7 +1,7 @@
 """End-to-end tests: NsjailConfigBuilder output → real nsjail binary.
 
 Unlike the other nsjail VM tests, which use hand-written config templates, these
-tests call ``NsjailConfigBuilder.build()`` — the exact code path the agent uses at
+tests call ``NsjailConfigBuilder.render()`` — the exact code path the agent uses at
 runtime — and feed the generated config to a real nsjail binary inside the Lima
 VM.  This closes the gap where a config-generation bug (e.g. unquoted paths) is
 invisible to both the unit tests (which only do substring assertions) and the VM
@@ -14,23 +14,69 @@ the VM.  Because the builder calls ``os.path.realpath`` on the session tmpdir
 (which on macOS resolves ``/tmp`` → ``/private/tmp``), we patch ``realpath`` to
 preserve VM paths verbatim.
 
+The per-call config is delivered the way production does it: rendered in memory
+(``NsjailConfigBuilder.render`` → ``NsjailLaunch``), written to an anonymous
+``memfd`` by ``nsjail_handoff.open_config_fd`` and passed to nsjail as an
+inherited descriptor (``NsjailLaunch.argv`` → ``--config /proc/self/fd/N``).  The
+real, stdlib-only ``nsjail_handoff.py`` and ``exceptions.py`` are staged into the
+guest and driven by a tiny guest-side launcher; no named config file is given
+to nsjail.  Only benign scenarios are exercised here.
+
+Provenance note: nsjail 2.9 compatibility of reading ``--config`` from an
+inherited ``/proc/self/fd/N`` was observed separately in a disposable upstream
+build (commit 3612c2a…); these tests do not claim to have re-verified it.
+
 Tests run inside a Lima VM and are skipped when Lima is not installed.
 """
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
+import re
 import tempfile
 import uuid
+from pathlib import Path
 from typing import Generator
 from unittest.mock import patch
 
 import pytest
 
-from nsjail_config import NsjailConfigBuilder
+from nsjail_config import NsjailConfigBuilder, NsjailLaunch
 from path_policy import PathPolicy
 from tests.nsjail.conftest import NsjailVM
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+
+# Placeholder descriptor number baked into ``NsjailLaunch.argv``; the guest
+# launcher substitutes the real memfd number.
+_FD_SENTINEL = 999999
+
+_LAUNCHER = '''\
+"""Guest launcher: JSON payload on stdin -> anonymous config fd -> argv."""
+import json
+import os
+import subprocess
+import sys
+
+sys.path.insert(0, sys.argv[1])
+from nsjail_handoff import open_config_fd  # noqa: E402
+
+payload = json.load(sys.stdin)
+fd = open_config_fd(payload["config_text"])
+sys.stderr.write("CONFIG_FD=%d\\n" % fd)
+sys.stderr.flush()
+try:
+    argv = [a.replace("/proc/self/fd/%d" % payload["sentinel"],
+                      "/proc/self/fd/%d" % fd) for a in payload["argv"]]
+    rc = subprocess.run(
+        argv, pass_fds=(fd,), input=payload["stdin"].encode("utf-8")
+    ).returncode
+finally:
+    os.close(fd)
+sys.exit(rc)
+'''
 
 
 def _make_builder(
@@ -133,21 +179,33 @@ def _build_config_and_cmd(
     existing_paths: set[str] | None = None,
     shell_env: dict[str, str] | None = None,
 ) -> tuple[str, list[str]]:
-    """Generate config content and the nsjail command list.
+    """Render the launch in memory; return ``(config_text, argv)``.
 
-    Patches ``os.path.realpath``, ``os.path.exists`` and ``os.path.isdir`` so
-    VM paths are treated as present on the host during config generation.
+    Thin wrapper over :func:`_render_launch` using the placeholder descriptor.
+    """
+    launch = _render_launch(builder, command, timeout, existing_paths, shell_env)
+    return launch.config_text, launch.argv(_FD_SENTINEL)
+
+
+def _render_launch(
+    builder: NsjailConfigBuilder,
+    command: str = "true",
+    timeout: int = 10,
+    existing_paths: set[str] | None = None,
+    shell_env: dict[str, str] | None = None,
+) -> NsjailLaunch:
+    """Call ``builder.render()`` with VM paths treated as present on the host.
+
+    Patches ``os.path.realpath``, ``os.path.exists`` and ``os.path.isdir``.
 
     Args:
         command: Shell command to execute inside the sandbox.
         timeout: Maximum wall-clock execution time in seconds.
         existing_paths: VM-only paths to treat as present during generation.
-        shell_env: Optional environment variables passed as ``-E KEY=VALUE``
-            flags to nsjail.
+        shell_env: Optional environment variables passed as ``-E KEY=VALUE``.
 
     Returns:
-        ``(config_content, nsjail_cmd)``.  The temporary config file is deleted
-        before returning.
+        The rendered :class:`NsjailLaunch` (nothing is written to disk).
     """
     existing: set[str] = {"/lib"}
     if existing_paths:
@@ -173,43 +231,86 @@ def _build_config_and_cmd(
     with patch("os.path.realpath", side_effect=lambda p: p), \
          patch("os.path.exists", side_effect=_vm_exists), \
          patch("os.path.isdir", side_effect=_vm_isdir):
-        cfg_path, cmd = builder.build(command, timeout, shell_env=shell_env)
-    try:
-        with open(cfg_path, encoding="utf-8") as f:
-            config_content = f.read()
-    finally:
-        os.unlink(cfg_path)
-    return config_content, cmd
+        return builder.render(command, timeout, shell_env=shell_env)
+
+
+@pytest.fixture(scope="module")
+def vm_handoff_stage(nsjail_vm: NsjailVM) -> Generator[str, None, None]:
+    """Stage the real stdlib-only handoff modules and the launcher in the guest.
+
+    Copies ``nsjail_handoff.py`` and ``exceptions.py`` verbatim plus the tiny
+    launcher; removed after the module.
+    """
+    stage = f"/tmp/nsjail-e2e-stage-{uuid.uuid4().hex[:8]}"
+    assert nsjail_vm.run(f"mkdir -p {stage}").returncode == 0
+    files = {
+        "nsjail_handoff.py": (_REPO_ROOT / "nsjail_handoff.py").read_text("utf-8"),
+        "exceptions.py": (_REPO_ROOT / "exceptions.py").read_text("utf-8"),
+        "launcher.py": _LAUNCHER,
+    }
+    for name, text in files.items():
+        res = nsjail_vm.run(f"cat > {stage}/{name} <<'PYEOF'\n{text}\nPYEOF")
+        assert res.returncode == 0, res.stderr
+    yield stage
+    nsjail_vm.run(f"rm -rf {stage}")
+
+
+def _launch_in_vm(
+    vm: NsjailVM,
+    stage: str,
+    launch: NsjailLaunch,
+    *,
+    stdin: str = "",
+    timeout: int = 10,
+) -> tuple[int, str, str]:
+    """Run *launch* in the guest through the real anonymous-fd handoff.
+
+    The guest launcher reads a JSON payload from its own stdin (no transport
+    file is written anywhere), calls ``open_config_fd`` (memfd) and starts
+    ``launch.argv(fd)`` with ``pass_fds=(fd,)``.  *stdin* is supplied to the
+    jailed command separately through the payload.  The launcher reports the
+    descriptor number it passed as ``CONFIG_FD=N`` on stderr.
+    """
+    payload = json.dumps(
+        {
+            "config_text": launch.config_text,
+            "argv": launch.argv(_FD_SENTINEL),
+            "sentinel": _FD_SENTINEL,
+            "stdin": stdin,
+        }
+    )
+    result = vm.run(
+        f"python3 -I {stage}/launcher.py {stage} <<'PYEOF'\n{payload}\nPYEOF",
+        timeout=timeout + 20,
+    )
+    return result.returncode, result.stdout, result.stderr
 
 
 def _run_builder_config_in_vm(
     vm: NsjailVM,
+    stage: str,
     builder: NsjailConfigBuilder,
     command: str,
     timeout: int = 10,
     existing_paths: set[str] | None = None,
+    *,
+    stdin: str = "",
+    use_scope: bool | None = None,
 ) -> tuple[int, str, str]:
-    """Build a config, transfer it to the VM, and run nsjail.
+    """Render, hand off anonymously and run in the real nsjail.
 
-    Uses ``_build_config_and_cmd`` so VM-only paths are treated as present
-    during generation.  The config content is shipped to the VM and executed
-    with the real nsjail binary.
+    ``use_scope`` overrides the builder's cgroup decision (``False`` = direct
+    launch, ``True`` = ``systemd-run --user --scope`` wrapper).  The default
+    keeps the direct launch so legacy tests do not depend on cgroup support.
 
     Returns:
-        ``(returncode, stdout, stderr)`` from the nsjail invocation.
+        ``(returncode, stdout, stderr)`` from the launch.
     """
-    config_content, _ = _build_config_and_cmd(
-        builder, command, timeout, existing_paths=existing_paths
+    launch = _render_launch(builder, command, timeout, existing_paths)
+    launch = dataclasses.replace(
+        launch, use_scope=bool(use_scope) if use_scope is not None else False
     )
-
-    # Static config is written to session_tmpdir on the host during generation,
-    # but session_tmpdir is inside the VM.  The per-call config only references
-    # VM paths, so copy it to the VM before running nsjail.
-    remote_cfg = f"/tmp/e2e_{abs(hash(command))}.cfg"
-    vm.run(f"cat > {remote_cfg} <<'EOF'\n{config_content}\nEOF")
-    result = vm.run_nsjail(remote_cfg, timeout=timeout + 10)
-    vm.run(f"rm -f {remote_cfg}")
-    return result.returncode, result.stdout, result.stderr
+    return _launch_in_vm(vm, stage, launch, stdin=stdin, timeout=timeout)
 
 
 def _vm_session_tmpdir(vm: NsjailVM) -> str:
@@ -273,7 +374,7 @@ def vm_allowed_dir(nsjail_vm: NsjailVM) -> Generator[str, None, None]:
 
 
 @pytest.mark.nsjail
-def test_builder_config_echo(nsjail_vm: NsjailVM, vm_session_tmpdir: str, vm_tmp_dir: str) -> None:
+def test_builder_config_echo(nsjail_vm: NsjailVM, vm_handoff_stage: str, vm_session_tmpdir: str, vm_tmp_dir: str) -> None:
     """A config generated by NsjailConfigBuilder runs ``echo`` successfully.
 
     This is the minimal smoke test: if the builder produces an invalid config
@@ -281,14 +382,14 @@ def test_builder_config_echo(nsjail_vm: NsjailVM, vm_session_tmpdir: str, vm_tmp
     sandboxed command even starts.
     """
     builder = _make_builder(vm_session_tmpdir, vm_tmp_dir)
-    rc, stdout, stderr = _run_builder_config_in_vm(nsjail_vm, builder, "echo hello")
+    rc, stdout, stderr = _run_builder_config_in_vm(nsjail_vm, vm_handoff_stage, builder, "echo hello")
     assert rc == 0, f"nsjail failed (rc={rc}):\nstdout={stdout}\nstderr={stderr}"
     assert stdout.strip() == "hello"
 
 
 @pytest.mark.nsjail
 def test_builder_config_dev_null_redirection(
-    nsjail_vm: NsjailVM, vm_session_tmpdir: str, vm_tmp_dir: str
+    nsjail_vm: NsjailVM, vm_handoff_stage: str, vm_session_tmpdir: str, vm_tmp_dir: str
 ) -> None:
     """A builder-generated config supports ``2>/dev/null`` redirection.
 
@@ -298,7 +399,7 @@ def test_builder_config_dev_null_redirection(
     """
     builder = _make_builder(vm_session_tmpdir, vm_tmp_dir)
     rc, stdout, stderr = _run_builder_config_in_vm(
-        nsjail_vm, builder, "echo ok 2>/dev/null"
+        nsjail_vm, vm_handoff_stage, builder, "echo ok 2>/dev/null"
     )
     assert rc == 0, f"nsjail failed (rc={rc}):\nstdout={stdout}\nstderr={stderr}"
     assert stdout.strip() == "ok"
@@ -306,24 +407,24 @@ def test_builder_config_dev_null_redirection(
 
 @pytest.mark.nsjail
 def test_builder_config_exit_code(
-    nsjail_vm: NsjailVM, vm_session_tmpdir: str, vm_tmp_dir: str
+    nsjail_vm: NsjailVM, vm_handoff_stage: str, vm_session_tmpdir: str, vm_tmp_dir: str
 ) -> None:
     """Exit codes from the sandboxed command pass through a builder-generated config."""
     builder = _make_builder(vm_session_tmpdir, vm_tmp_dir)
     rc, stdout, stderr = _run_builder_config_in_vm(
-        nsjail_vm, builder, "exit 42"
+        nsjail_vm, vm_handoff_stage, builder, "exit 42"
     )
     assert rc == 42, f"expected exit 42, got {rc}\nstderr={stderr}"
 
 
 @pytest.mark.nsjail
 def test_builder_config_stderr_capture(
-    nsjail_vm: NsjailVM, vm_session_tmpdir: str, vm_tmp_dir: str
+    nsjail_vm: NsjailVM, vm_handoff_stage: str, vm_session_tmpdir: str, vm_tmp_dir: str
 ) -> None:
     """stderr from the sandboxed command is captured with a builder-generated config."""
     builder = _make_builder(vm_session_tmpdir, vm_tmp_dir)
     rc, stdout, stderr = _run_builder_config_in_vm(
-        nsjail_vm, builder, "echo errmsg >&2"
+        nsjail_vm, vm_handoff_stage, builder, "echo errmsg >&2"
     )
     assert rc == 0, f"nsjail failed (rc={rc}):\nstderr={stderr}"
     assert stdout.strip() == ""
@@ -332,12 +433,12 @@ def test_builder_config_stderr_capture(
 
 @pytest.mark.nsjail
 def test_file_written_inside_jail_visible_on_host(
-    nsjail_vm: NsjailVM, vm_session_tmpdir: str, vm_tmp_dir: str
+    nsjail_vm: NsjailVM, vm_handoff_stage: str, vm_session_tmpdir: str, vm_tmp_dir: str
 ) -> None:
     """A file written inside the jail under tmp_dir is visible on the host afterward."""
     builder = _make_builder(vm_session_tmpdir, vm_tmp_dir)
     rc, stdout, stderr = _run_builder_config_in_vm(
-        nsjail_vm, builder, f"echo data > {vm_tmp_dir}/result.txt"
+        nsjail_vm, vm_handoff_stage, builder, f"echo data > {vm_tmp_dir}/result.txt"
     )
     assert rc == 0, f"nsjail failed (rc={rc}):\nstdout={stdout}\nstderr={stderr}"
     result = nsjail_vm.run(f"cat {vm_tmp_dir}/result.txt")
@@ -346,13 +447,13 @@ def test_file_written_inside_jail_visible_on_host(
 
 @pytest.mark.nsjail
 def test_file_present_on_host_visible_inside_jail(
-    nsjail_vm: NsjailVM, vm_session_tmpdir: str, vm_tmp_dir: str
+    nsjail_vm: NsjailVM, vm_handoff_stage: str, vm_session_tmpdir: str, vm_tmp_dir: str
 ) -> None:
     """A file placed on the host beforehand under tmp_dir is readable inside the jail."""
     nsjail_vm.run(f"echo input_data > {vm_tmp_dir}/input.txt")
     builder = _make_builder(vm_session_tmpdir, vm_tmp_dir)
     rc, stdout, stderr = _run_builder_config_in_vm(
-        nsjail_vm, builder, f"cat {vm_tmp_dir}/input.txt"
+        nsjail_vm, vm_handoff_stage, builder, f"cat {vm_tmp_dir}/input.txt"
     )
     assert rc == 0, f"nsjail failed (rc={rc}):\nstdout={stdout}\nstderr={stderr}"
     assert stdout.strip() == "input_data"
@@ -360,25 +461,27 @@ def test_file_present_on_host_visible_inside_jail(
 
 @pytest.mark.nsjail
 def test_missing_tmp_dir_fails_shell_call_not_degraded_jail(
-    nsjail_vm: NsjailVM, vm_session_tmpdir: str
+    nsjail_vm: NsjailVM, vm_handoff_stage: str, vm_session_tmpdir: str
 ) -> None:
     """If tmp_dir has been removed from the host, the shell call fails loudly
     (mandatory: true) instead of launching a jail missing this mount."""
     missing_tmp_dir = f"/tmp/nsjail-e2e-missing-{uuid.uuid4().hex[:8]}"
     builder = _make_builder(vm_session_tmpdir, missing_tmp_dir)
-    rc, stdout, stderr = _run_builder_config_in_vm(nsjail_vm, builder, "echo unreachable")
+    rc, stdout, stderr = _run_builder_config_in_vm(
+        nsjail_vm, vm_handoff_stage, builder, "echo unreachable"
+    )
     assert rc != 0, f"expected nsjail to fail with a missing mandatory mount, got rc={rc}"
     assert stdout.strip() != "unreachable"
 
 
 @pytest.mark.nsjail
 def test_tmpdir_tmp_temp_envars_point_at_scratch_tmp(
-    nsjail_vm: NsjailVM, vm_session_tmpdir: str, vm_tmp_dir: str
+    nsjail_vm: NsjailVM, vm_handoff_stage: str, vm_session_tmpdir: str, vm_tmp_dir: str
 ) -> None:
     """TMPDIR/TMP/TEMP inside the jail are the ephemeral /tmp scratch mount, not tmp_dir."""
     builder = _make_builder(vm_session_tmpdir, vm_tmp_dir)
     rc, stdout, stderr = _run_builder_config_in_vm(
-        nsjail_vm, builder, "echo $TMPDIR $TMP $TEMP"
+        nsjail_vm, vm_handoff_stage, builder, "echo $TMPDIR $TMP $TEMP"
     )
     assert rc == 0, f"nsjail failed (rc={rc}):\nstdout={stdout}\nstderr={stderr}"
     assert stdout.strip() == "/tmp /tmp /tmp"
@@ -386,28 +489,29 @@ def test_tmpdir_tmp_temp_envars_point_at_scratch_tmp(
 
 @pytest.mark.nsjail
 def test_session_env_var_overrides_tmpdir(
-    nsjail_vm: NsjailVM, vm_session_tmpdir: str, vm_tmp_dir: str
+    nsjail_vm: NsjailVM, vm_handoff_stage: str, vm_session_tmpdir: str, vm_tmp_dir: str
 ) -> None:
     """A shell_env_set-style -E override wins over the config envar for TMPDIR."""
     builder = _make_builder(vm_session_tmpdir, vm_tmp_dir)
-    config_content, cmd = _build_config_and_cmd(
+    launch = _render_launch(
         builder, "echo $TMPDIR", timeout=10, shell_env={"TMPDIR": "/custom/tmp"}
     )
-
+    cmd = launch.argv(_FD_SENTINEL)
     assert "-E" in cmd and "TMPDIR=/custom/tmp" in cmd
 
-    remote_cfg = "/tmp/e2e_override_tmpdir.cfg"
-    nsjail_vm.run(f"cat > {remote_cfg} <<'EOF'\n{config_content}\nEOF")
-    remote_cmd = " ".join(["nsjail", "--config", remote_cfg, "-E", "TMPDIR=/custom/tmp"])
-    result = nsjail_vm.run(remote_cmd, timeout=20)
-    nsjail_vm.run(f"rm -f {remote_cfg}")
-    assert result.returncode == 0, f"nsjail failed: {result.stderr}"
-    assert result.stdout.strip() == "/custom/tmp"
+    rc, stdout, stderr = _launch_in_vm(
+        nsjail_vm,
+        vm_handoff_stage,
+        dataclasses.replace(launch, use_scope=False),
+    )
+    assert rc == 0, f"nsjail failed: {stderr}"
+    assert stdout.strip() == "/custom/tmp"
 
 
 @pytest.mark.nsjail
 def test_builder_mounts_skills_readonly_and_results_rw(
     nsjail_vm: NsjailVM,
+    vm_handoff_stage: str,
     vm_session_tmpdir: str,
     vm_tmp_dir: str,
     vm_skills_dir: str,
@@ -444,6 +548,7 @@ def test_builder_mounts_skills_readonly_and_results_rw(
 
     rc, stdout, stderr = _run_builder_config_in_vm(
         nsjail_vm,
+        vm_handoff_stage,
         builder,
         f"cat {vm_skills_dir}/file.txt",
         existing_paths=existing_paths,
@@ -453,6 +558,7 @@ def test_builder_mounts_skills_readonly_and_results_rw(
 
     rc, stdout, stderr = _run_builder_config_in_vm(
         nsjail_vm,
+        vm_handoff_stage,
         builder,
         f"echo x > {vm_skills_dir}/file.txt",
         existing_paths=existing_paths,
@@ -465,6 +571,7 @@ def test_builder_mounts_skills_readonly_and_results_rw(
 
     rc, stdout, stderr = _run_builder_config_in_vm(
         nsjail_vm,
+        vm_handoff_stage,
         builder,
         f"echo data > {vm_results_dir}/out.txt",
         existing_paths=existing_paths,
@@ -536,6 +643,7 @@ def test_builder_prohibited_overlap_dir_not_mounted(
 @pytest.mark.nsjail
 def test_builder_results_artifact_round_trip(
     nsjail_vm: NsjailVM,
+    vm_handoff_stage: str,
     vm_session_tmpdir: str,
     vm_tmp_dir: str,
     vm_results_dir: str,
@@ -550,6 +658,7 @@ def test_builder_results_artifact_round_trip(
     )
     rc, stdout, stderr = _run_builder_config_in_vm(
         nsjail_vm,
+        vm_handoff_stage,
         builder,
         f"echo artifact > {vm_results_dir}/artifact.txt",
         existing_paths=existing_paths,
@@ -562,6 +671,7 @@ def test_builder_results_artifact_round_trip(
 @pytest.mark.nsjail
 def test_session_mounts_before_tier_mounts_order_required(
     nsjail_vm: NsjailVM,
+    vm_handoff_stage: str,
     vm_session_tmpdir: str,
     vm_tmp_dir: str,
     vm_allowed_dir: str,
@@ -586,6 +696,7 @@ def test_session_mounts_before_tier_mounts_order_required(
     )
     rc, stdout, stderr = _run_builder_config_in_vm(
         nsjail_vm,
+        vm_handoff_stage,
         builder,
         f"echo ordercheck > {vm_allowed_dir}/proof.txt",
         existing_paths=existing_paths,
@@ -596,3 +707,116 @@ def test_session_mounts_before_tier_mounts_order_required(
     )
     result = nsjail_vm.run(f"cat {vm_allowed_dir}/proof.txt")
     assert result.stdout.strip() == "ordercheck"
+
+
+# --- anonymous-descriptor handoff (production launch path) -------------------
+
+
+@pytest.mark.nsjail
+def test_handoff_direct_stdin_is_independent_of_config(
+    nsjail_vm: NsjailVM, vm_handoff_stage: str, vm_session_tmpdir: str, vm_tmp_dir: str
+) -> None:
+    """Direct launch via memfd: the jailed command's stdin is the caller's stdin,
+    not the config, and the config text never reaches the command."""
+    builder = _make_builder(vm_session_tmpdir, vm_tmp_dir)
+    rc, stdout, stderr = _run_builder_config_in_vm(
+        nsjail_vm, vm_handoff_stage, builder, "cat", stdin="independent-input",
+        use_scope=False,
+    )
+    assert rc == 0, f"nsjail failed (rc={rc}):\nstdout={stdout}\nstderr={stderr}"
+    assert stdout == "independent-input"
+    assert "mount" not in stdout
+
+
+_FD_PROBE = (
+    "command -v python3 >/dev/null || exit 97\n"
+    "python3 -c 'import os, errno\n"
+    "def o(f):\n"
+    "    try:\n"
+    "        os.fstat(f)\n"
+    "    except OSError as e:\n"
+    "        return e.errno != errno.EBADF\n"
+    "    return True\n"
+    "print(\"open\", [f for f in range(3, 256) if o(f)])'"
+)
+
+
+@pytest.mark.nsjail
+@pytest.mark.parametrize("use_scope", [False, True], ids=["direct", "scope"])
+def test_handoff_config_descriptor_absent_in_jail(
+    nsjail_vm: NsjailVM,
+    vm_handoff_stage: str,
+    vm_session_tmpdir: str,
+    vm_tmp_dir: str,
+    use_scope: bool,
+) -> None:
+    """No inherited descriptor above stdio exists in the jailed command, in
+    direct and scope launches, including the exact config descriptor.
+
+    Only ``fstat`` is used (EBADF means closed); no descriptor is opened, read
+    or followed.  The launcher reports the passed descriptor number, which must
+    fall inside the probed range 3..255.
+    """
+    if use_scope:
+        probe = nsjail_vm.run("systemd-run --user --scope true", timeout=30)
+        if probe.returncode != 0:
+            pytest.skip(f"systemd-run --user --scope unavailable: {probe.stderr.strip()}")
+    builder = _make_builder(vm_session_tmpdir, vm_tmp_dir)
+    rc, stdout, stderr = _run_builder_config_in_vm(
+        nsjail_vm, vm_handoff_stage, builder, _FD_PROBE, use_scope=use_scope
+    )
+    if rc == 97:
+        pytest.skip("python3 not available inside the jail")
+    assert rc == 0, f"nsjail failed (rc={rc}):\nstdout={stdout}\nstderr={stderr}"
+    match = re.search(r"CONFIG_FD=(\d+)", stderr)
+    assert match, f"launcher did not report the config descriptor:\n{stderr}"
+    assert 3 <= int(match.group(1)) < 256
+    assert stdout.strip() == "open []"
+
+
+@pytest.mark.nsjail
+def test_handoff_via_systemd_scope(
+    nsjail_vm: NsjailVM, vm_handoff_stage: str, vm_session_tmpdir: str, vm_tmp_dir: str
+) -> None:
+    """The same ``/proc/self/fd/N`` argv works inside an existing
+    ``systemd-run --user --scope`` wrapper, with independent stdin."""
+    probe = nsjail_vm.run("systemd-run --user --scope true", timeout=30)
+    if probe.returncode != 0:
+        pytest.skip(f"systemd-run --user --scope unavailable: {probe.stderr.strip()}")
+    builder = _make_builder(vm_session_tmpdir, vm_tmp_dir)
+    launch = dataclasses.replace(
+        _render_launch(builder, "cat"), use_scope=True
+    )
+    assert launch.argv(_FD_SENTINEL)[:3] == ["systemd-run", "--user", "--scope"]
+    rc, stdout, stderr = _launch_in_vm(
+        nsjail_vm, vm_handoff_stage, launch, stdin="scoped-input", timeout=30
+    )
+    assert rc == 0, f"scoped launch failed (rc={rc}):\nstdout={stdout}\nstderr={stderr}"
+    assert stdout == "scoped-input"
+
+
+@pytest.mark.nsjail
+def test_handoff_session_scratch_and_tmp_dir_persist_across_calls(
+    nsjail_vm: NsjailVM, vm_handoff_stage: str, vm_session_tmpdir: str, vm_tmp_dir: str
+) -> None:
+    """Ordinary behaviour is unchanged by the handoff: session scratch ``/tmp``
+    and ``tmp_dir`` both persist across calls of the same builder/session, and
+    ``tmp_dir`` content is host-readable."""
+    builder = _make_builder(vm_session_tmpdir, vm_tmp_dir)
+    rc, stdout, stderr = _run_builder_config_in_vm(
+        nsjail_vm,
+        vm_handoff_stage,
+        builder,
+        f"echo scratch > /tmp/scratch.txt && echo kept > {vm_tmp_dir}/kept.txt",
+    )
+    assert rc == 0, f"nsjail failed (rc={rc}):\nstdout={stdout}\nstderr={stderr}"
+    assert nsjail_vm.run(f"cat {vm_tmp_dir}/kept.txt").stdout.strip() == "kept"
+
+    rc, stdout, stderr = _run_builder_config_in_vm(
+        nsjail_vm,
+        vm_handoff_stage,
+        builder,
+        f"cat {vm_tmp_dir}/kept.txt /tmp/scratch.txt",
+    )
+    assert rc == 0, f"nsjail failed (rc={rc}):\nstdout={stdout}\nstderr={stderr}"
+    assert stdout.split() == ["kept", "scratch"]

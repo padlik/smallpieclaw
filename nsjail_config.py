@@ -14,7 +14,7 @@ import logging
 import os
 import re
 import shutil
-import tempfile
+from dataclasses import dataclass, field
 import threading
 from typing import TYPE_CHECKING, Any, Optional
 
@@ -100,7 +100,8 @@ class NsjailConfigBuilder:
         self._cgroup_info = self._detect_cgroup_capability()
         # Cache for the session-static config text (without the per-call exec
         # block).  Populated lazily by the first build() call.
-        self._static_config_path: Optional[str] = None
+        # Held only in host process memory: never written to disk.
+        self._static_config_text: Optional[str] = None
         self._static_lock = threading.Lock()
 
     def _detect_system_mounts(self) -> list[str]:
@@ -195,26 +196,25 @@ class NsjailConfigBuilder:
             return False
 
     def _load_static_config(self) -> str:
-        """Generate and cache the session-static nsjail config.
+        """Generate and cache the session-static nsjail config text.
 
         The static config contains everything except the per-call exec block:
         namespaces, environment, DNS/TLS, mounts, and resource limits.  It is
-        written to a stable tempfile inside ``session_tmpdir`` so it can be
-        reused for every shell call in the session.
+        rendered once and kept in host process memory (never on disk) so no
+        reusable policy file exists for any jail mount to expose.
+        Initialisation is guarded by a lock so concurrent first calls render
+        it exactly once.
 
         Returns:
-            Absolute path to the cached static config file.
+            The cached static config text, newline-terminated.
         """
-        if self._static_config_path is not None and os.path.exists(
-            self._static_config_path
-        ):
-            return self._static_config_path
+        cached = self._static_config_text
+        if cached is not None:
+            return cached
 
         with self._static_lock:
-            if self._static_config_path is not None and os.path.exists(
-                self._static_config_path
-            ):
-                return self._static_config_path
+            if self._static_config_text is not None:
+                return self._static_config_text
 
             system_mounts = self._detect_system_mounts()
             cgroup = self._cgroup_info
@@ -242,16 +242,9 @@ class NsjailConfigBuilder:
             lines.extend(mount_lines)
             lines.extend(limits_lines)
 
-            os.makedirs(self.session_tmpdir, mode=0o700, exist_ok=True)
-            cfg_fd, cfg_path = tempfile.mkstemp(
-                suffix="-static.cfg", dir=self.session_tmpdir, text=True
-            )
-            with os.fdopen(cfg_fd, "w") as cfg_fh:
-                cfg_fh.write("\n".join(lines))
-                cfg_fh.write("\n")
-
-            self._static_config_path = cfg_path
-            return cfg_path
+            text = "\n".join(lines) + "\n"
+            self._static_config_text = text
+            return text
 
     def _build_tier_mounts(self) -> list[str]:
         """Return bind-mount lines derived from the PathPolicy tiers.
@@ -485,18 +478,18 @@ class NsjailConfigBuilder:
             '}',
         ]
 
-    def build(
+    def render(
         self,
         command: str,
         timeout: int,
         shell_env: Optional[dict] = None,
-    ) -> tuple[str, list[str]]:
-        """Generate the nsjail config file and command list for a shell call.
+    ) -> "NsjailLaunch":
+        """Render the per-call nsjail config in memory.
 
-        The session-static parts of the config are generated once and cached; a
-        per-call tempfile is created that includes the static config plus the
-        command-specific exec block.  The caller is responsible for deleting
-        the returned per-call config file.
+        The session-static part is generated once and cached; the per-call
+        exec block (command, ``time_limit``, ``cwd``) is appended.  Nothing is
+        written to the filesystem: the caller hands the text to nsjail through
+        an anonymous descriptor (see :mod:`nsjail_handoff`).
 
         Args:
             command: Shell command to execute inside the sandbox.
@@ -505,11 +498,9 @@ class NsjailConfigBuilder:
                 flags to nsjail.
 
         Returns:
-            A tuple of ``(config_path, nsjail_cmd)``.  The config file is a
-            temporary ``.cfg`` file created with ``delete=False`` so the caller
-            is responsible for cleaning it up.
+            The rendered :class:`NsjailLaunch`.
         """
-        static_path = self._load_static_config()
+        static_text = self._load_static_config()
 
         cgroup = dict(self._cgroup_info)
         # Re-verify the cached cgroup path still exists; degrade to rlimits if stale.
@@ -521,30 +512,50 @@ class NsjailConfigBuilder:
                 )
                 cgroup = {"available": False, "cgroupv2_mount": None}
 
-        # The per-call config is the static config plus the command block.
         command_block = self._build_command_block(command, timeout)
-        per_call_fh = tempfile.NamedTemporaryFile(
-            mode="w", suffix=".cfg", delete=False
+        config_text = static_text + "\n".join(command_block) + "\n"
+        env_flags = tuple(
+            f"{key}={value}" for key, value in (shell_env or {}).items()
         )
-        cfg_path = per_call_fh.name
-        with per_call_fh:
-            with open(static_path, encoding="utf-8") as static_fh:
-                shutil.copyfileobj(static_fh, per_call_fh)
-            per_call_fh.write("\n".join(command_block))
-            per_call_fh.write("\n")
+        return NsjailLaunch(
+            config_text=config_text,
+            env_flags=env_flags,
+            use_scope=bool(cgroup["available"]),
+        )
 
-        nsjail_cmd: list[str] = ["nsjail", "--config", cfg_path]
-        for key, value in (shell_env or {}).items():
-            nsjail_cmd.append("-E")
-            nsjail_cmd.append(f"{key}={value}")
 
-        if cgroup["available"]:
-            nsjail_cmd = [
+@dataclass(frozen=True)
+class NsjailLaunch:
+    """A rendered per-call nsjail invocation, independent of any file.
+
+    Attributes:
+        config_text: Complete nsjail config (static part + exec block).
+        env_flags: ``KEY=VALUE`` strings passed as ``-E`` flags.
+        use_scope: Wrap the launch in ``systemd-run --user --scope``.
+    """
+
+    # Excluded from repr so logs and tracebacks never show policy or env values.
+    config_text: str = field(repr=False)
+    env_flags: tuple[str, ...] = field(repr=False)
+    use_scope: bool
+
+    def argv(self, config_fd: int) -> list[str]:
+        """Return the launch argv reading the config from inherited *config_fd*.
+
+        The same ``/proc/self/fd/N`` path works for direct and scope-wrapped
+        launches because ``systemd-run --scope`` executes nsjail in place.
+        """
+        if config_fd < 0:
+            raise ValueError(f"invalid config descriptor: {config_fd}")
+        argv = ["nsjail", "--config", f"/proc/self/fd/{config_fd}"]
+        for flag in self.env_flags:
+            argv.extend(("-E", flag))
+        if self.use_scope:
+            argv = [
                 "systemd-run",
                 "--user",
                 "--scope",
                 "--property=Delegate=yes",
-                *nsjail_cmd,
+                *argv,
             ]
-
-        return cfg_path, nsjail_cmd
+        return argv

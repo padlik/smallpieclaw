@@ -11,10 +11,35 @@ import logging
 import os
 import pathlib
 import tempfile
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import MagicMock, mock_open, patch
 
-from nsjail_config import NsjailConfigBuilder
+import pytest
+
+from nsjail_config import NsjailConfigBuilder, NsjailLaunch
 from path_policy import PathPolicy
+
+
+_TEST_FD = 9
+
+
+def _build(
+    builder: NsjailConfigBuilder,
+    command: str,
+    timeout: int,
+    shell_env: dict | None = None,
+) -> tuple[str, list[str]]:
+    """Test-only adapter: render in memory, then persist text for inspection.
+
+    Production never writes the rendered config to a named file; this helper
+    writes it into a pytest-owned temp file so content assertions can read it.
+    """
+    launch = builder.render(command, timeout, shell_env=shell_env)
+    fd, path = tempfile.mkstemp(suffix=".cfg")
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(launch.config_text)
+    return path, launch.argv(_TEST_FD)
 
 
 def _make_policy(
@@ -138,7 +163,7 @@ class TestBuild:
             tmp_dir="/tmp/test-tmpdir",
             path_policy=policy,
         )
-        cfg_path, _ = builder.build("make test", timeout=60)
+        cfg_path, _ = _build(builder, "make test", timeout=60)
         try:
             with open(cfg_path) as f:
                 content = f.read()
@@ -154,7 +179,7 @@ class TestBuild:
             tmp_dir="/tmp/test-tmpdir",
             path_policy=policy,
         )
-        cfg_path, _ = builder.build("ls", timeout=30)
+        cfg_path, _ = _build(builder, "ls", timeout=30)
         try:
             with open(cfg_path) as f:
                 content = f.read()
@@ -170,7 +195,7 @@ class TestBuild:
             tmp_dir="/tmp/test-tmpdir",
             path_policy=policy,
         )
-        cfg_path, _ = builder.build("ls", timeout=30)
+        cfg_path, _ = _build(builder, "ls", timeout=30)
         try:
             with open(cfg_path) as f:
                 content = f.read()
@@ -186,7 +211,7 @@ class TestBuild:
             tmp_dir="/tmp/test-tmpdir",
             path_policy=policy,
         )
-        cfg_path, _ = builder.build("ls", timeout=30)
+        cfg_path, _ = _build(builder, "ls", timeout=30)
         try:
             with open(cfg_path) as f:
                 content = f.read()
@@ -203,7 +228,7 @@ class TestBuild:
             tmp_dir=f"/tmp/{policy.agent_name}",
             path_policy=policy,
         )
-        cfg_path, _ = builder.build("ls", timeout=30)
+        cfg_path, _ = _build(builder, "ls", timeout=30)
         try:
             with open(cfg_path) as f:
                 content = f.read()
@@ -226,7 +251,7 @@ class TestBuild:
             tmp_dir="/tmp/test-tmpdir",
             path_policy=policy,
         )
-        cfg_path, _ = builder.build("echo test", timeout=10)
+        cfg_path, _ = _build(builder, "echo test", timeout=10)
         try:
             with open(cfg_path) as f:
                 content = f.read()
@@ -248,7 +273,7 @@ class TestBuild:
             tmp_dir="/tmp/test-tmpdir",
             path_policy=policy,
         )
-        cfg_path, _ = builder.build("ls", timeout=30)
+        cfg_path, _ = _build(builder, "ls", timeout=30)
         try:
             with open(cfg_path) as f:
                 content = f.read()
@@ -267,7 +292,7 @@ class TestBuild:
             tmp_dir="/tmp/test-tmpdir",
             path_policy=policy,
         )
-        cfg_path, _ = builder.build("ls", timeout=30)
+        cfg_path, _ = _build(builder, "ls", timeout=30)
         try:
             with open(cfg_path) as f:
                 content = f.read()
@@ -285,7 +310,7 @@ class TestBuild:
             tmp_dir="/tmp/test-tmpdir",
             path_policy=policy,
         )
-        cfg_path, _ = builder.build("ls", timeout=30)
+        cfg_path, _ = _build(builder, "ls", timeout=30)
         try:
             with open(cfg_path) as f:
                 content = f.read()
@@ -301,7 +326,7 @@ class TestBuild:
             tmp_dir="/tmp/test-tmpdir",
             path_policy=policy,
         )
-        cfg_path, _ = builder.build("ls", timeout=30)
+        cfg_path, _ = _build(builder, "ls", timeout=30)
         try:
             with open(cfg_path) as f:
                 content = f.read()
@@ -322,7 +347,7 @@ class TestBuild:
             tmp_dir="/tmp/test-tmpdir",
             path_policy=policy,
         )
-        cfg_path, _ = builder.build("make test", timeout=30)
+        cfg_path, _ = _build(builder, "make test", timeout=30)
         try:
             with open(cfg_path) as f:
                 content = f.read()
@@ -340,7 +365,7 @@ class TestBuild:
             path_policy=policy,
             allow_net=False,
         )
-        cfg_path, _ = builder.build("ls", timeout=30)
+        cfg_path, _ = _build(builder, "ls", timeout=30)
         try:
             with open(cfg_path) as f:
                 content = f.read()
@@ -357,7 +382,7 @@ class TestBuild:
             path_policy=policy,
             allow_net=True,
         )
-        cfg_path, _ = builder.build("ls", timeout=30)
+        cfg_path, _ = _build(builder, "ls", timeout=30)
         try:
             with open(cfg_path) as f:
                 content = f.read()
@@ -373,7 +398,7 @@ class TestBuild:
             tmp_dir=policy.tmp_dir,
             path_policy=policy,
         )
-        cfg_path, _ = builder.build("ls", timeout=30)
+        cfg_path, _ = _build(builder, "ls", timeout=30)
         try:
             with open(cfg_path) as f:
                 content = f.read()
@@ -395,7 +420,7 @@ class TestBuild:
             tmp_dir=policy.tmp_dir,
             path_policy=policy,
         )
-        cfg_path, _ = builder.build("ls", timeout=30)
+        cfg_path, _ = _build(builder, "ls", timeout=30)
         try:
             with open(cfg_path) as f:
                 content = f.read()
@@ -427,7 +452,7 @@ class TestBuild:
             tmp_dir="/tmp/test-tmpdir",
             path_policy=policy,
         )
-        cfg_path, _ = builder.build("ls", timeout=30)
+        cfg_path, _ = _build(builder, "ls", timeout=30)
         try:
             with open(cfg_path) as f:
                 content = f.read()
@@ -444,7 +469,7 @@ class TestBuild:
             tmp_dir="/tmp/test-tmpdir",
             path_policy=policy,
         )
-        cfg_path, _ = builder.build("ls", timeout=30)
+        cfg_path, _ = _build(builder, "ls", timeout=30)
         try:
             with open(cfg_path) as f:
                 content = f.read()
@@ -480,7 +505,7 @@ class TestBuild:
             tmp_dir=shared_real,
             path_policy=policy,
         )
-        cfg_path, _ = builder.build("ls", timeout=30)
+        cfg_path, _ = _build(builder, "ls", timeout=30)
         try:
             with open(cfg_path) as f:
                 content = f.read()
@@ -516,7 +541,7 @@ class TestBuild:
             tmp_dir="/tmp/test-tmpdir",
             path_policy=policy,
         )
-        cfg_path, _ = builder.build("ls", timeout=30)
+        cfg_path, _ = _build(builder, "ls", timeout=30)
         try:
             with open(cfg_path) as f:
                 content = f.read()
@@ -534,7 +559,7 @@ class TestBuild:
             tmp_dir="/tmp/test-tmpdir",
             path_policy=policy,
         )
-        cfg_path, _ = builder.build("ls", timeout=30)
+        cfg_path, _ = _build(builder, "ls", timeout=30)
         try:
             with open(cfg_path) as f:
                 content = f.read()
@@ -555,7 +580,7 @@ class TestBuild:
             tmp_dir="/tmp/test-tmpdir",
             path_policy=policy,
         )
-        cfg_path, _ = builder.build("ls", timeout=30)
+        cfg_path, _ = _build(builder, "ls", timeout=30)
         try:
             with open(cfg_path) as f:
                 content = f.read()
@@ -576,11 +601,11 @@ class TestBuild:
             tmp_dir="/tmp/test-tmpdir",
             path_policy=policy,
         )
-        cfg_path, nsjail_cmd = builder.build("ls", timeout=30)
+        cfg_path, nsjail_cmd = _build(builder, "ls", timeout=30)
         try:
             assert nsjail_cmd[0] == "nsjail"
             assert nsjail_cmd[1] == "--config"
-            assert nsjail_cmd[2] == cfg_path
+            assert nsjail_cmd[2] == f"/proc/self/fd/{_TEST_FD}"
         finally:
             os.unlink(cfg_path)
 
@@ -592,7 +617,7 @@ class TestBuild:
             tmp_dir="/tmp/test-tmpdir",
             path_policy=policy,
         )
-        cfg_path, nsjail_cmd = builder.build(
+        cfg_path, nsjail_cmd = _build(builder,
             "ls", timeout=30, shell_env={"FOO": "bar", "BAZ": "qux"},
         )
         try:
@@ -611,7 +636,7 @@ class TestBuild:
             tmp_dir="/tmp/test-tmpdir",
             path_policy=policy,
         )
-        cfg_path, _ = builder.build("ls", timeout=30)
+        cfg_path, _ = _build(builder, "ls", timeout=30)
         try:
             with open(cfg_path) as f:
                 content = f.read()
@@ -631,7 +656,7 @@ class TestBuild:
         )
         # Force cgroup unavailable
         builder._cgroup_info = {"available": False, "cgroupv2_mount": None}
-        cfg_path, _ = builder.build("ls", timeout=30)
+        cfg_path, _ = _build(builder, "ls", timeout=30)
         try:
             with open(cfg_path) as f:
                 content = f.read()
@@ -660,7 +685,7 @@ class TestBuild:
             "cgroupv2_mount": "/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service",
         }
         with patch("nsjail_config.os.path.isdir", return_value=True):
-            cfg_path, _ = builder.build("ls", timeout=30)
+            cfg_path, _ = _build(builder, "ls", timeout=30)
         try:
             with open(cfg_path) as f:
                 content = f.read()
@@ -685,7 +710,7 @@ class TestBuild:
             "cgroupv2_mount": "/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service",
         }
         with patch("nsjail_config.os.path.isdir", return_value=True):
-            cfg_path, nsjail_cmd = builder.build("ls", timeout=30)
+            cfg_path, nsjail_cmd = _build(builder, "ls", timeout=30)
         try:
             assert nsjail_cmd[0] == "systemd-run"
             assert "--user" in nsjail_cmd
@@ -703,7 +728,7 @@ class TestBuild:
             path_policy=policy,
         )
         builder._cgroup_info = {"available": False, "cgroupv2_mount": None}
-        cfg_path, nsjail_cmd = builder.build("ls", timeout=30)
+        cfg_path, nsjail_cmd = _build(builder, "ls", timeout=30)
         try:
             assert nsjail_cmd[0] == "nsjail"
         finally:
@@ -711,67 +736,97 @@ class TestBuild:
 
 
 class TestStaticConfigCaching:
-    """Tests for once-per-session config generation."""
+    """Tests for once-per-session config generation held in host memory."""
 
-    def test_static_config_cached_between_builds(self, tmp_path: str) -> None:
-        """Two build() calls reuse the same static config file."""
-        policy = _make_policy(str(tmp_path))
+    def _builder(self, tmp_path) -> NsjailConfigBuilder:
+        return NsjailConfigBuilder(
+            session_tmpdir=str(tmp_path / "session"),
+            tmp_dir="/tmp/test-tmpdir",
+            path_policy=_make_policy(str(tmp_path)),
+        )
+
+    def test_static_config_cached_between_renders(self, tmp_path) -> None:
+        """Two renders share an identical static section."""
+        builder = self._builder(tmp_path)
+        a = builder.render("echo a", 10).config_text
+        b = builder.render("echo b", 10).config_text
+        assert a != b
+        assert a.partition("exec_bin {")[0] == b.partition("exec_bin {")[0]
+
+    def test_static_config_rendered_once_across_renders(self, tmp_path) -> None:
+        """Static policy rendering runs once; later renders reuse the cache."""
+        builder = self._builder(tmp_path)
+        with patch.object(
+            builder, "_build_mount_lines", wraps=builder._build_mount_lines
+        ) as spy:
+            for i in range(3):
+                builder.render(f"echo {i}", 10)
+        assert spy.call_count == 1
+
+    def test_concurrent_renders_render_static_once(self, tmp_path) -> None:
+        """Concurrent first renders render the static policy exactly once."""
+        builder = self._builder(tmp_path)
+        barrier = threading.Barrier(8)
+
+        def _render(i: int) -> str:
+            barrier.wait()
+            return builder.render(f"echo job{i}", 10).config_text
+
+        with patch.object(
+            builder, "_build_mount_lines", wraps=builder._build_mount_lines
+        ) as spy:
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                texts = list(pool.map(_render, range(8)))
+        assert spy.call_count == 1
+        assert all(f"echo job{i}" in t for i, t in enumerate(texts))
+
+    def test_render_creates_no_file(self, tmp_path) -> None:
+        """Rendering never opens or creates a file (no named launch artifact)."""
+        builder = self._builder(tmp_path)
+        builder.render("echo warm", 10)
+        with patch("builtins.open", side_effect=AssertionError("open")), \
+             patch("os.open", side_effect=AssertionError("os.open")):
+            builder.render("echo hi", 10)
+        assert not (tmp_path / "session").exists()
+
+
+class TestNsjailLaunchArgv:
+    """The launch argv references the config only via an inherited descriptor."""
+
+    def _builder(self, tmp_path, cgroup: bool) -> NsjailConfigBuilder:
         builder = NsjailConfigBuilder(
             session_tmpdir=str(tmp_path / "session"),
             tmp_dir="/tmp/test-tmpdir",
-            path_policy=policy,
+            path_policy=_make_policy(str(tmp_path)),
         )
-        cfg_a, _ = builder.build("echo a", timeout=10)
-        cfg_b, _ = builder.build("echo b", timeout=10)
-        try:
-            assert builder._static_config_path is not None
-            assert cfg_a != cfg_b
-            with open(cfg_a) as fa, open(cfg_b) as fb:
-                a_static, _, _ = fa.read().partition('exec_bin {')
-                b_static, _, _ = fb.read().partition('exec_bin {')
-            assert a_static == b_static
-        finally:
-            for p in (cfg_a, cfg_b):
-                try:
-                    os.unlink(p)
-                except OSError:
-                    pass
-
-    def test_static_config_regenerated_when_deleted(self, tmp_path: str) -> None:
-        """If the cached static config is deleted, build() regenerates it."""
-        policy = _make_policy(str(tmp_path))
-        builder = NsjailConfigBuilder(
-            session_tmpdir=str(tmp_path / "session"),
-            tmp_dir="/tmp/test-tmpdir",
-            path_policy=policy,
+        builder._cgroup_info = (
+            {"available": True, "cgroupv2_mount": "/sys/fs/cgroup/u"}
+            if cgroup else {"available": False, "cgroupv2_mount": None}
         )
-        cfg_a, _ = builder.build("echo a", timeout=10)
-        try:
-            static_a = builder._static_config_path
-            assert static_a is not None
-            os.unlink(static_a)
-            cfg_b, _ = builder.build("echo b", timeout=10)
-            assert builder._static_config_path is not None
-            assert builder._static_config_path != static_a
-        finally:
-            for p in (cfg_a, cfg_b):
-                try:
-                    os.unlink(p)
-                except OSError:
-                    pass
+        return builder
 
-    def test_per_call_tempfile_cleaned_up(self, tmp_path: str) -> None:
-        """The per-call config tempfile is deleted after build returns."""
-        policy = _make_policy(str(tmp_path))
-        builder = NsjailConfigBuilder(
-            session_tmpdir=str(tmp_path / "session"),
-            tmp_dir="/tmp/test-tmpdir",
-            path_policy=policy,
-        )
-        cfg_path, _ = builder.build("echo", timeout=10)
-        assert os.path.exists(cfg_path)
-        os.unlink(cfg_path)
+    def test_render_returns_launch(self, tmp_path) -> None:
+        launch = self._builder(tmp_path, False).render("echo hi", 7)
+        assert isinstance(launch, NsjailLaunch)
+        assert "time_limit: 7" in launch.config_text
+        assert 'cwd: "/tmp"' in launch.config_text
 
+    def test_direct_argv_uses_proc_fd_path(self, tmp_path) -> None:
+        launch = self._builder(tmp_path, False).render("echo", 5, shell_env={"A": "1"})
+        assert launch.argv(7) == ["nsjail", "--config", "/proc/self/fd/7", "-E", "A=1"]
+
+    def test_scope_argv_uses_same_proc_fd_path(self, tmp_path) -> None:
+        with patch("nsjail_config.os.path.isdir", return_value=True):
+            launch = self._builder(tmp_path, True).render("echo", 5)
+        assert launch.argv(7) == [
+            "systemd-run", "--user", "--scope", "--property=Delegate=yes",
+            "nsjail", "--config", "/proc/self/fd/7",
+        ]
+
+    def test_negative_descriptor_rejected(self, tmp_path) -> None:
+        launch = self._builder(tmp_path, False).render("echo", 5)
+        with pytest.raises(ValueError):
+            launch.argv(-1)
 
 class TestCgroup2Detection:
     """Tests for _is_cgroup2_mounted() — statfs and /proc/filesystems fallback."""
@@ -844,7 +899,7 @@ class TestCaCertDetection:
             with patch.object(
                 builder, "_detect_ca_certs", return_value=(cafile, capath),
             ):
-                cfg_path, _ = builder.build("ls", timeout=30)
+                cfg_path, _ = _build(builder, "ls", timeout=30)
             try:
                 with open(cfg_path) as f:
                     content = f.read()
@@ -867,7 +922,7 @@ class TestCaCertDetection:
             path_policy=policy,
             allow_net=False,
         )
-        cfg_path, _ = builder.build("ls", timeout=30)
+        cfg_path, _ = _build(builder, "ls", timeout=30)
         try:
             with open(cfg_path) as f:
                 content = f.read()
@@ -887,7 +942,7 @@ class TestCaCertDetection:
             allow_net=True,
         )
         with patch.object(builder, "_detect_ca_certs", return_value=(None, None)):
-            cfg_path, _ = builder.build("ls", timeout=30)
+            cfg_path, _ = _build(builder, "ls", timeout=30)
         try:
             with open(cfg_path) as f:
                 content = f.read()
@@ -986,7 +1041,7 @@ class TestDnsResolvConf:
             allow_net=True,
         )
         with patch.object(builder, "_detect_ca_certs", return_value=(None, None)):
-            cfg_path, _ = builder.build("ls", timeout=30)
+            cfg_path, _ = _build(builder, "ls", timeout=30)
         try:
             with open(cfg_path) as f:
                 content = f.read()
@@ -1006,7 +1061,7 @@ class TestDnsResolvConf:
             path_policy=policy,
             allow_net=False,
         )
-        cfg_path, _ = builder.build("ls", timeout=30)
+        cfg_path, _ = _build(builder, "ls", timeout=30)
         try:
             with open(cfg_path) as f:
                 content = f.read()
@@ -1026,7 +1081,7 @@ class TestDnsResolvConf:
             dns_nameserver="1.1.1.1",
         )
         with patch.object(builder, "_detect_ca_certs", return_value=(None, None)):
-            cfg_path, _ = builder.build("ls", timeout=30)
+            cfg_path, _ = _build(builder, "ls", timeout=30)
         try:
             with open(cfg_path) as f:
                 content = f.read()
@@ -1045,7 +1100,7 @@ class TestDnsResolvConf:
             allow_net=True,
         )
         with patch.object(builder, "_detect_ca_certs", return_value=(None, None)):
-            cfg_path, _ = builder.build("ls", timeout=30)
+            cfg_path, _ = _build(builder, "ls", timeout=30)
         try:
             with open(cfg_path) as f:
                 content = f.read()
@@ -1076,7 +1131,7 @@ class TestDnsResolvConf:
             with patch.object(
                 builder, "_detect_ca_certs", return_value=(cafile, capath),
             ):
-                cfg_path, _ = builder.build("ls", timeout=30)
+                cfg_path, _ = _build(builder, "ls", timeout=30)
             try:
                 with open(cfg_path) as f:
                     content = f.read()
@@ -1219,3 +1274,253 @@ class TestShellArtifactRelocation:
         assert kept is not None
         mode = stat.S_IMODE(os.stat(kept).st_mode)
         assert mode == 0o600
+
+
+class TestConfigHandoff:
+    """Anonymous config descriptor creation (memfd mocked off-Linux)."""
+
+    def _fake_memfd(self, tmp_path, calls):
+        def _memfd_create(name: str, flags: int = 0) -> int:
+            calls.append((name, flags))
+            # Test-only stand-in for an anonymous memory file.
+            return os.open(tmp_path / f"memfd-{len(calls)}", os.O_RDWR | os.O_CREAT, 0o600)
+        return _memfd_create
+
+    def test_descriptor_holds_complete_config(self, tmp_path) -> None:
+        import nsjail_handoff
+
+        calls: list = []
+        text = "name: x\n" * 5000
+        with patch.object(nsjail_handoff.os, "memfd_create",
+                          self._fake_memfd(tmp_path, calls), create=True):
+            fd = nsjail_handoff.open_config_fd(text)
+        try:
+            os.lseek(fd, 0, os.SEEK_SET)
+            data = b""
+            while chunk := os.read(fd, 65536):
+                data += chunk
+            assert data.decode("utf-8") == text
+        finally:
+            os.close(fd)
+
+    def test_descriptor_created_close_on_exec(self, tmp_path) -> None:
+        import nsjail_handoff
+
+        calls: list = []
+        with patch.object(nsjail_handoff.os, "memfd_create",
+                          self._fake_memfd(tmp_path, calls), create=True):
+            os.close(nsjail_handoff.open_config_fd("x"))
+        assert calls[0][1] & nsjail_handoff.MFD_CLOEXEC
+
+    def test_unavailable_memfd_is_handoff_error(self) -> None:
+        import nsjail_handoff
+
+        with patch.object(nsjail_handoff.os, "memfd_create", None, create=True):
+            with pytest.raises(nsjail_handoff.NsjailConfigHandoffError, match="anonymous"):
+                nsjail_handoff.open_config_fd("x")
+
+    def test_memfd_create_failure_is_handoff_error(self) -> None:
+        import nsjail_handoff
+
+        with patch.object(nsjail_handoff.os, "memfd_create",
+                          side_effect=OSError(24, "Too many open files"), create=True):
+            with pytest.raises(nsjail_handoff.NsjailConfigHandoffError):
+                nsjail_handoff.open_config_fd("x")
+
+    def test_partial_write_closes_descriptor(self, tmp_path) -> None:
+        import nsjail_handoff
+
+        calls: list = []
+        closed: list = []
+        real_close = os.close
+        with patch.object(nsjail_handoff.os, "memfd_create",
+                          self._fake_memfd(tmp_path, calls), create=True), \
+             patch.object(nsjail_handoff.os, "write", side_effect=OSError(28, "ENOSPC")), \
+             patch.object(nsjail_handoff.os, "close",
+                          side_effect=lambda fd: (closed.append(fd), real_close(fd))):
+            with pytest.raises(nsjail_handoff.NsjailConfigHandoffError):
+                nsjail_handoff.open_config_fd("x")
+        assert len(closed) == 1
+
+
+class TestConfigDescriptorPlacement:
+    """The config descriptor never occupies a stdio slot."""
+
+    def test_low_descriptor_moved_atomically_close_on_exec(self, tmp_path) -> None:
+        import nsjail_handoff
+
+        real = os.open(tmp_path / "stand-in", os.O_RDWR | os.O_CREAT, 0o600)
+        closed: list[int] = []
+        seen: list[tuple[int, int]] = []
+
+        def _dupfd(fd: int, cmd: int, arg: int = 0) -> int:
+            seen.append((cmd, arg))
+            return os.dup(real)
+
+        with patch.object(nsjail_handoff.os, "memfd_create", lambda *_a: 0, create=True), \
+             patch.object(nsjail_handoff.os, "write", side_effect=lambda fd, d: len(d)), \
+             patch.object(nsjail_handoff.os, "close", side_effect=closed.append), \
+             patch.object(nsjail_handoff.os, "set_inheritable",
+                          side_effect=AssertionError("non-atomic")), \
+             patch.object(nsjail_handoff.fcntl, "fcntl", side_effect=_dupfd):
+            fd = nsjail_handoff.open_config_fd("x")
+        try:
+            assert fd >= 3
+            assert seen == [(nsjail_handoff.F_DUPFD_CLOEXEC, 3)]
+            assert closed == [0]
+        finally:
+            os.close(fd)
+            os.close(real)
+
+    def test_relocation_failure_closes_original_once(self) -> None:
+        import nsjail_handoff
+
+        closed: list[int] = []
+        with patch.object(nsjail_handoff.os, "memfd_create", lambda *_a: 1, create=True), \
+             patch.object(nsjail_handoff.os, "close", side_effect=closed.append), \
+             patch.object(nsjail_handoff.fcntl, "fcntl", side_effect=OSError(24, "EMFILE")):
+            with pytest.raises(nsjail_handoff.NsjailConfigHandoffError):
+                nsjail_handoff.open_config_fd("x")
+        assert closed == [1]
+
+    def test_relocation_closes_duplicate_if_original_close_fails(self) -> None:
+        import nsjail_handoff
+
+        with patch.object(nsjail_handoff.os, "memfd_create", return_value=1, create=True), \
+             patch.object(nsjail_handoff.os, "close", side_effect=[OSError("close failed"), None]) as close, \
+             patch.object(nsjail_handoff.fcntl, "fcntl", return_value=9):
+            with pytest.raises(nsjail_handoff.NsjailConfigHandoffError):
+                nsjail_handoff.open_config_fd("x")
+        assert [entry.args for entry in close.call_args_list] == [(1,), (9,)]
+
+    def test_dupfd_cloexec_constant_is_linux_value(self) -> None:
+        import fcntl as _fcntl
+
+        import nsjail_handoff
+
+        assert nsjail_handoff.F_DUPFD_CLOEXEC == getattr(_fcntl, "F_DUPFD_CLOEXEC", 1030)
+
+    def test_descriptor_above_stdio_kept(self, tmp_path) -> None:
+        import nsjail_handoff
+
+        real = os.open(tmp_path / "stand-in", os.O_RDWR | os.O_CREAT, 0o600)
+        with patch.object(nsjail_handoff.os, "memfd_create", lambda *_a: real, create=True), \
+             patch.object(nsjail_handoff.fcntl, "fcntl",
+                          side_effect=AssertionError("no dup needed")):
+            assert nsjail_handoff.open_config_fd("x") == real
+        os.close(real)
+
+    def test_no_filesystem_fallback_without_memfd(self, tmp_path) -> None:
+        """Off-Linux the handoff refuses; it never creates any temp file."""
+        import nsjail_handoff
+
+        with patch.object(nsjail_handoff.os, "memfd_create", None, create=True), \
+             patch("tempfile.mkstemp", side_effect=AssertionError("mkstemp")), \
+             patch("tempfile.TemporaryFile", side_effect=AssertionError("TemporaryFile")), \
+             patch("os.open", side_effect=AssertionError("os.open")):
+            with pytest.raises(nsjail_handoff.NsjailConfigHandoffError):
+                nsjail_handoff.open_config_fd("x")
+
+
+# Upstream nsjail stderr shapes (logs.cc logMsg: "[L][time][pid] fn():line msg",
+# INFO without pid/fn).  2.9 uses __PRETTY_FUNCTION__ and '%s' quoting;
+# 3.6 uses QC() == std::quoted(path, '\'').
+_CFG = "/proc/self/fd/7"
+_T = "[2026-12-04T10:00:00+0000]"
+_FATAL_29 = (
+    f"[F]{_T}[42] std::unique_ptr<nsjconf_t> cmdline::parseArgs(int, char**)():489 "
+    f"Couldn't parse configuration from '{_CFG}' file"
+)
+_FATAL_36 = (
+    f"[F]{_T}[42] std::unique_ptr<nsj_t> cmdline::parseArgs(int, char**)():500 "
+    f"Couldn't parse configuration from '{_CFG}' file"
+)
+_SEQ_29 = [
+    f"[W]{_T}[42] void config::LogHandler(...)():291 config.cc: '1:1: Expected identifier'",
+    f"[W]{_T}[42] bool config::parseFile(nsjconf_t*, const char*)():312 "
+    f"Couldn't parse file '{_CFG}' from Text into ProtoBuf",
+    _FATAL_29,
+]
+_SEQ_36 = [
+    f"[W]{_T}[42] bool util::readFromFileToStr(...)():100 Couldn't open file '{_CFG}': "
+    "No such file or directory",
+    f"[E]{_T}[42] bool config::parseFile(nsj_t*, const char*)():170 "
+    f"Couldn't read config file '{_CFG}'",
+    _FATAL_36,
+]
+
+
+def _feed(lines: list[str], *, chunk: int = 0) -> "object":
+    import nsjail_handoff
+
+    tracker = nsjail_handoff.ConfigLoadTracker(_CFG)
+    text = "".join(line + "\n" for line in lines)
+    if chunk:
+        for i in range(0, len(text), chunk):
+            tracker.feed(text[i:i + chunk])
+    else:
+        tracker.feed(text)
+    return tracker
+
+
+class TestConfigLoadTracker:
+    """Streaming startup state for nsjail's own config-load diagnostics."""
+
+    def test_29_warnings_then_fatal_detected(self) -> None:
+        assert _feed(_SEQ_29).config_load_failed is True
+
+    def test_36_warning_error_then_fatal_detected(self) -> None:
+        assert _feed(_SEQ_36).config_load_failed is True
+
+    def test_split_across_chunks_detected(self) -> None:
+        assert _feed(_SEQ_36, chunk=7).config_load_failed is True
+
+    def test_scope_preamble_tolerated(self) -> None:
+        lines = ["Running scope as unit: run-r1234.scope", *_SEQ_36]
+        assert _feed(lines).config_load_failed is True
+
+    def test_startup_latch_ignores_later_lines(self) -> None:
+        lines = [f"[I]{_T} Mode: STANDALONE_ONCE", _FATAL_36]
+        tracker = _feed(lines)
+        assert tracker.started is True
+        assert tracker.config_load_failed is False
+
+    def test_other_descriptor_not_matched(self) -> None:
+        line = _FATAL_36.replace(f"'{_CFG}'", "'/proc/self/fd/70'")
+        assert _feed([line]).config_load_failed is False
+
+    def test_unrelated_fatal_not_matched(self) -> None:
+        line = f"[F]{_T}[42] int main(int, char**)():359 Couldn't prepare sandboxing policy"
+        assert _feed([line]).config_load_failed is False
+
+    def test_unterminated_fatal_not_matched(self) -> None:
+        import nsjail_handoff
+
+        tracker = nsjail_handoff.ConfigLoadTracker(_CFG)
+        tracker.feed(_FATAL_36)
+        assert tracker.config_load_failed is False
+
+    def test_oversized_line_does_not_hide_following_diagnostic(self) -> None:
+        import nsjail_handoff
+
+        tracker = nsjail_handoff.ConfigLoadTracker(_CFG)
+        tracker.feed("x" * (nsjail_handoff.ConfigLoadTracker.MAX_LINE + 1))
+        tracker.feed(_FATAL_36 + "\n" + _FATAL_36 + "\n")
+        assert tracker.config_load_failed is True
+
+    def test_tty_colour_codes_not_matched(self) -> None:
+        assert _feed(["\033[7;35m" + _FATAL_36 + "\033[0m"]).config_load_failed is False
+
+
+def test_nsjail_launch_repr_hides_config_and_env() -> None:
+    """repr() of a launch omits config text and env flags, keeps the mode."""
+    launch = NsjailLaunch(
+        config_text="name: confidential-policy\n",
+        env_flags=("API_TOKEN=env-secret",),
+        use_scope=True,
+    )
+    text = repr(launch)
+    assert "confidential-policy" not in text
+    assert "env-secret" not in text
+    assert "config_text" not in text and "env_flags" not in text
+    assert "use_scope=True" in text

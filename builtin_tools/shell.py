@@ -24,6 +24,12 @@ import sys
 import time
 from typing import TYPE_CHECKING, Callable, Optional, Protocol
 
+from nsjail_handoff import (
+    NSJAIL_CONFIG_LOAD_EXIT,
+    ConfigLoadTracker,
+    NsjailConfigHandoffError,
+    open_config_fd,
+)
 from outcome_utils import with_execution
 from builtin_tools.patterns import _is_dangerous_shell
 from builtin_tools.text_utils import _truncate_tail
@@ -48,8 +54,16 @@ class _SupportsWriteClose(Protocol):
     def close(self) -> None: ...
 
 
-def _spawn(command: str, nsjail_cmd: Optional[list[str]] = None) -> subprocess.Popen:
+def _spawn(
+    command: str,
+    nsjail_cmd: Optional[list[str]] = None,
+    pass_fds: tuple[int, ...] = (),
+) -> subprocess.Popen:
     """Start the shell command (or nsjail wrapper) in a new process group.
+
+    ``pass_fds`` (nsjail only) lists the anonymous config descriptor; it is the
+    only extra descriptor the child inherits (``close_fds`` stays on), and
+    stdin is left untouched for the command.
 
     Returns the ``Popen`` object with stdout/stderr piped.
     """
@@ -60,6 +74,8 @@ def _spawn(command: str, nsjail_cmd: Optional[list[str]] = None) -> subprocess.P
         popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
 
     if nsjail_cmd is not None:
+        if pass_fds:
+            popen_kwargs["pass_fds"] = tuple(pass_fds)
         return subprocess.Popen(
             nsjail_cmd, shell=False,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -409,6 +425,126 @@ def _classify_exit(
     }
 
 
+def _config_load_failure_result(
+    returncode: int, output: str, error: str, elapsed_ms: float,
+    full_log_path: Optional[str] = None,
+) -> dict:
+    """Result for an nsjail config-load failure (the command was not started)."""
+    return {
+        "success": False,
+        "output": output,
+        "error": error,
+        "exit_code": returncode,
+        "elapsed_ms": round(elapsed_ms),
+        "full_log_path": full_log_path,
+        "error_type": "nsjail_config_handoff",
+        "recoverable": False,
+        "suggestion": (
+            "nsjail could not load its configuration from the anonymous config "
+            "descriptor, so it did not start the command. Check that this nsjail "
+            "build accepts --config /proc/self/fd/N (nsjail 2.9 or later), that "
+            "/proc is mounted on the host, and the nsjail error above."
+        ),
+    }
+
+
+# Recognized nsjail setup failures after the launcher started (existing
+# classifications only; ambiguous command output is never relabelled).
+_NSJAIL_SETUP_FAILURE_TYPES = frozenset({"nsjail_error", "nsjail_config_handoff"})
+
+
+def _annotate_setup_failure(result: dict, use_scope: bool) -> dict:
+    """Add launch mode and a diagnostics pointer to a recognized setup failure.
+
+    Adds ``nsjail_launch_mode`` (``direct``/``scope``) and appends one
+    sentence to ``suggestion`` pointing at where nsjail's own output already
+    is: the existing (vault-redacted) full-output artifact, the ``error``
+    field, or — when stderr is empty — the agent log.  Logs one warning with
+    type, mode, exit status and presence flags only; no stderr, config,
+    argv, command, environment or descriptor content is copied.
+    """
+    mode = "scope" if use_scope else "direct"
+    has_stderr = bool(str(result.get("error") or "").strip())
+    has_artifact = bool(result.get("full_log_path"))
+    if has_artifact:
+        pointer = "nsjail's full output was saved; see the full output path in the result."
+    elif has_stderr:
+        pointer = "See nsjail's own messages in the error field."
+    else:
+        pointer = (
+            "nsjail printed no diagnostics; check the agent log for this trace "
+            "(log_query) and the nsjail installation."
+        )
+    logger.warning(
+        "nsjail setup failure: type=%s mode=%s exit=%s stderr=%s artifact=%s",
+        result.get("error_type"), mode, result.get("exit_code"),
+        "present" if has_stderr else "empty", "yes" if has_artifact else "no",
+    )
+    annotated = dict(result)
+    annotated["nsjail_launch_mode"] = mode
+    base = str(result.get("suggestion") or "").rstrip()
+    annotated["suggestion"] = f"{base} {pointer}" if base else pointer
+    return annotated
+
+
+def _launcher_start_failure(nsjail_cmd: list[str], exc: OSError) -> dict:
+    """Result for an OSError starting nsjail or its ``systemd-run`` scope wrapper.
+
+    The sandbox process never started, so the command did not run.  Only the
+    launcher name and the OS error (errno name, number, message) are reported;
+    the argv, command, config path and environment are never included.
+    """
+    import errno as _errno
+
+    launcher = "systemd-run" if nsjail_cmd and nsjail_cmd[0] == "systemd-run" else "nsjail"
+    if exc.errno is not None:
+        name = _errno.errorcode.get(exc.errno, "errno")
+        detail = f"{name} ({exc.errno}): {exc.strerror or os.strerror(exc.errno)}"
+    else:
+        detail = type(exc).__name__
+    logger.error("nsjail: could not start %s: %s", launcher, detail)
+    if launcher == "systemd-run":
+        suggestion = (
+            "The systemd-run scope wrapper could not be started, so the command did "
+            "not run. Check that systemd-run is installed and executable and that a "
+            "systemd user session is available, then restart the agent."
+        )
+    else:
+        suggestion = (
+            "The nsjail binary could not be started, so the command did not run. "
+            "Check that nsjail is installed, on PATH and executable by the agent "
+            "user, then restart the agent."
+        )
+    return {
+        "success": False,
+        "output": "",
+        "error": f"Could not start sandbox launcher {launcher}: {detail}",
+        "exit_code": -1,
+        "error_type": "nsjail_launch_failed",
+        "recoverable": False,
+        "suggestion": suggestion,
+    }
+
+
+def _config_handoff_refusal(exc: NsjailConfigHandoffError) -> dict:
+    """Return the fail-closed result for a failed anonymous config handoff."""
+    logger.error("nsjail: %s", exc)
+    return {
+        "success": False,
+        "output": "",
+        "error": str(exc),
+        "exit_code": -1,
+        "error_type": "nsjail_config_handoff",
+        "recoverable": False,
+        "suggestion": (
+            "The sandbox could not receive its configuration, so the command did "
+            "not run. The nsjail backend needs Linux anonymous memory files "
+            "(memfd_create) and a free file descriptor; check the host kernel, "
+            "seccomp/container restrictions and the open-file limit, then retry."
+        ),
+    }
+
+
 class ShellTools:
     """Shell tool handlers (subprocess + PTY) with run-scoped artifact logging."""
 
@@ -476,7 +612,12 @@ class ShellTools:
         else:
             result = self._run_shell_subprocess(args, caller_tag=caller_tag)
         # A sandbox setup failure means the command never ran.
-        disposition = "refused" if result.get("error_type") == "nsjail_error" else "executed"
+        disposition = (
+            "refused"
+            if result.get("error_type")
+            in ("nsjail_error", "nsjail_config_handoff", "nsjail_launch_failed")
+            else "executed"
+        )
         return with_execution(result, disposition)
 
     def _open_shell_log(self, caller_tag: str = "", conv_id: str = "") -> tuple[Optional[_SupportsWriteClose], Optional[str]]:
@@ -622,13 +763,17 @@ class ShellTools:
     def _run_shell_nsjail(self, args: dict, caller_tag: str = "") -> dict:
         """Run a shell command inside an nsjail sandbox.
 
-        Builds the nsjail config + command list via ``NsjailConfigBuilder``,
-        then delegates to ``_run_shell_subprocess`` with the nsjail command
+        Renders the per-call config in memory via ``NsjailConfigBuilder``,
+        places it in a fresh anonymous descriptor owned by this call, and
+        delegates to ``_run_shell_subprocess`` with ``--config
+        /proc/self/fd/N`` and that descriptor as the only extra inherited fd
         (reusing the same select() loop, output truncation, artifact logging,
-        and error classification). On an nsjail setup failure, when
-        ``shell_nsjail_dump_config_on_error`` is enabled, the generated config
-        is copied into the per-conversation session_logs directory before the
-        tempfile is cleaned up in a ``finally`` block.
+        and error classification).  The descriptor is closed in a ``finally``
+        block; no named launch file is created.  If the anonymous input cannot
+        be prepared the call is refused without running the command anywhere.
+        ``shell_nsjail_dump_config_on_error`` no longer writes a copy: no
+        destination can be positively proven host-only, so the dump is
+        skipped with a warning (fail closed).  The descriptor is never reopened.
 
         Falls back to ``_run_shell_subprocess`` if the nsjail binary is not
         found at runtime (e.g. binary removed after startup).
@@ -650,62 +795,48 @@ class ShellTools:
         timeout = int(args.get("timeout", self._owner.default_timeout))
         with self._owner._shell_env_lock:
             env_snapshot = dict(self._owner._shell_env)
-        session_logs_dir = os.path.join(
-            self._owner._state_home,
-            "session_logs",
-            conv_id,
-        )
+        launch = builder.render(command, timeout, shell_env=env_snapshot)
         try:
-            os.makedirs(session_logs_dir, mode=0o700, exist_ok=True)
-        except OSError:
-            pass
-        cfg_path, nsjail_cmd = builder.build(command, timeout, shell_env=env_snapshot)
+            config_fd = open_config_fd(launch.config_text)
+        except NsjailConfigHandoffError as exc:
+            # Fail closed: no anonymous config input, so the command runs
+            # neither in nsjail nor on the host.  No named-file fallback.
+            return _config_handoff_refusal(exc)
 
         try:
-            result = self._run_shell_subprocess(args, caller_tag=caller_tag, nsjail_cmd=nsjail_cmd, conv_id=conv_id)
-            # On nsjail setup failure, optionally snapshot the generated config
-            # into the per-conversation session_logs directory for post-mortem
-            # debugging. The dump runs inside the try block so it only fires on
-            # a real result; the finally below always cleans up the per-call
-            # tempfile.
+            nsjail_cmd = launch.argv(config_fd)
+            result = self._run_shell_subprocess(
+                args, caller_tag=caller_tag, nsjail_cmd=nsjail_cmd,
+                conv_id=conv_id, pass_fds=(config_fd,),
+                config_path=f"/proc/self/fd/{config_fd}",
+            )
+            if result.get("error_type") in _NSJAIL_SETUP_FAILURE_TYPES:
+                result = _annotate_setup_failure(result, launch.use_scope)
+            # Optional setup-failure dump: requested but not provably host-only.
             if (
-                result.get("error_type") == "nsjail_error"
+                result.get("error_type") in ("nsjail_error", "nsjail_config_handoff")
                 and self._owner._shell_nsjail_dump_config_on_error
             ):
-                self._dump_nsjail_config(cfg_path, session_logs_dir)
+                # No destination can be positively proven unreachable from
+                # the jail, so the dump is skipped (fail closed) rather than
+                # written on a path-only assumption.
+                logger.warning(
+                    "nsjail: config dump skipped — no host-only destination can be "
+                    "verified; set shell_nsjail_dump_config_on_error = false to "
+                    "silence this warning"
+                )
             return result
         finally:
             try:
-                os.unlink(cfg_path)
-            except OSError:
-                pass
-
-    def _dump_nsjail_config(self, cfg_path: str, session_logs_dir: str) -> None:
-        """Best-effort copy of a generated nsjail config into session_logs.
-
-        Used for post-mortem debugging when ``shell_nsjail_dump_config_on_error``
-        is enabled and an nsjail setup failure occurred. Copy errors are logged
-        at warning level and swallowed — the config dump must never mask the
-        original shell failure.
-        """
-        import shutil as _shutil
-        import threading as _threading
-        from datetime import datetime as _datetime
-        try:
-            os.makedirs(session_logs_dir, mode=0o700, exist_ok=True)
-            # Microseconds + thread id guard against same-second collisions when
-            # parallel shell calls (plan steps / sub-agents run as threads in
-            # this process) both hit nsjail_error within one wall-clock second.
-            stamp = _datetime.now().strftime("%Y%m%dT%H%M%S_%f")
-            dest = os.path.join(session_logs_dir, f"nsjail-config-{stamp}-{_threading.get_ident()}.cfg")
-            _shutil.copy2(cfg_path, dest)
-            logger.info("nsjail: dumped failed config to %s", dest)
-        except OSError as exc:
-            logger.warning("nsjail: failed to dump config to %s: %s", session_logs_dir, exc)
+                os.close(config_fd)
+            except OSError as exc:
+                logger.warning("nsjail: failed to close config descriptor %d: %s", config_fd, exc)
 
     def _run_shell_subprocess(self, args: dict, caller_tag: str = "",
                               nsjail_cmd: Optional[list[str]] = None,
-                              conv_id: str = "") -> dict:
+                              conv_id: str = "",
+                              pass_fds: tuple[int, ...] = (),
+                              config_path: str = "") -> dict:
         command = str(args.get("command", "")).strip()
         timeout = int(args.get("timeout", self._owner.default_timeout))
         logger.info("Built-in shell (subprocess) executing: %s", command[:120])
@@ -717,9 +848,11 @@ class ShellTools:
         accumulator = _StreamAccumulator(self._owner.max_output)
 
         try:
-            proc = _spawn(command, nsjail_cmd=nsjail_cmd)
+            proc = _spawn(command, nsjail_cmd=nsjail_cmd, pass_fds=pass_fds)
         except OSError as exc:
             artifact_log.disable()
+            if nsjail_cmd is not None:
+                return _launcher_start_failure(nsjail_cmd, exc)
             err_text = str(exc)
             error_type = "command_not_found" if "No such file or directory" in err_text else "tool_timeout"
             suggestion = (
@@ -741,7 +874,16 @@ class ShellTools:
             accumulator.append_stdout(text)
             artifact_log.write_stdout(text)
 
+        # Startup state is tracked on the raw stream, independently of the
+        # rolling output buffer and truncation.
+        tracker = (
+            ConfigLoadTracker(config_path)
+            if nsjail_cmd is not None and config_path else None
+        )
+
         def _append_stderr(text: str) -> None:
+            if tracker is not None:
+                tracker.feed(text)
             accumulator.append_stderr(text)
             artifact_log.write_stderr(text)
 
@@ -775,6 +917,13 @@ class ShellTools:
 
         returncode = proc.returncode if not timed_out else -1
 
+        is_config_load_error = (
+            tracker is not None
+            and tracker.config_load_failed
+            and not timed_out
+            and returncode == NSJAIL_CONFIG_LOAD_EXIT
+            and not output.strip()
+        )
         # Detect nsjail-own failures before any stderr→output promotion.
         is_nsjail_error = (
             nsjail_cmd is not None
@@ -784,7 +933,7 @@ class ShellTools:
         )
 
         if not timed_out and returncode != 0 and not output.strip() and error:
-            if not is_nsjail_error:
+            if not (is_nsjail_error or is_config_load_error):
                 output = error
                 error = ""
 
@@ -797,6 +946,10 @@ class ShellTools:
             returncode, accumulator._total_out, accumulator._total_err, elapsed_ms,
         )
 
+        if is_config_load_error:
+            return _config_load_failure_result(
+                returncode, output, error, elapsed_ms, full_log_path,
+            )
         return _classify_exit(
             returncode, output, error, elapsed_ms, full_log_path,
             timed_out=timed_out, timeout=timeout, is_nsjail_error=is_nsjail_error,

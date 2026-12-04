@@ -54,7 +54,7 @@ class TestErrorTypeRegistry:
         assert registry.get("not_a_real_error") is None
 
     def test_default_types_loaded(self):
-        """All 10 default error types are registered on construction."""
+        """All 12 default error types are registered on construction."""
         registry = ErrorTypeRegistry()
 
         expected = {
@@ -68,9 +68,11 @@ class TestErrorTypeRegistry:
             "fundamentally_wrong_approach",
             "impossible_with_current_tools",
             "nsjail_error",
+            "nsjail_config_handoff",
+            "nsjail_launch_failed",
         }
         assert set(registry._types.keys()) == expected
-        assert len(registry._types) == 10
+        assert len(registry._types) == 12
 
     def test_transient_types_are_recoverable(self):
         """Transient errors are marked recoverable."""

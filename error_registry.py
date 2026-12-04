@@ -12,7 +12,8 @@ Error classification:
   ``fundamentally_wrong_approach``, ``impossible_with_current_tools``,
   ``nsjail_error``.
 * Fatal (no retry, environment/fix required): ``permission_denied``,
-  ``file_not_found``, ``command_not_found``.
+  ``file_not_found``, ``command_not_found``, ``nsjail_config_handoff``,
+  ``nsjail_launch_failed``.
 """
 
 from __future__ import annotations
@@ -69,3 +70,5 @@ class ErrorTypeRegistry:
         self.register(ErrorTypeInfo("fundamentally_wrong_approach", False, 0, 0.0, True))
         self.register(ErrorTypeInfo("impossible_with_current_tools", False, 0, 0.0, True))
         self.register(ErrorTypeInfo("nsjail_error", False, 0, 0.0, True))
+        self.register(ErrorTypeInfo("nsjail_config_handoff", False, 0, 0.0))
+        self.register(ErrorTypeInfo("nsjail_launch_failed", False, 0, 0.0))
