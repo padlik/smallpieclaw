@@ -42,48 +42,18 @@ and are unchanged by this behaviour.
 - **AND** a caller cannot distinguish, from `execute`'s result or from
   `is_builtin`/`all_tools` enumeration, which module implements a given handler
 
-### Requirement: Dangerous and sensitive tools gate through two-phase confirmation
+### Requirement: Dangerous and sensitive tools gate without overriding isolation
 
-A confirmation-capable built-in MUST NOT perform its effect until confirmed. In
-interactive mode the first phase MUST stage a token and request confirmation; the second phase
-MUST execute only on approval. This framework behaviour is preserved across the module split; the
-specific condition that makes a given tool confirmation-capable is owned by that tool's
-capability.
-
-When the nsjail shell backend is active, the shell tool's confirmation gate becomes configurable
-via `shell_nsjail_confirm_mode`. The dangerous-pattern detection (`_is_dangerous_shell`) returns
-a 3-tuple `(dangerous, reason, category)` where category is one of: `host_escape`, `network`,
-`resource`, `project`, `policy`. The `_should_confirm` method uses the category and the confirm
-mode to decide whether to stage confirmation.
-
-- `"always"` (default): confirm all dangerous patterns regardless of category. Backward-compatible.
-- `"adaptive"`: skip confirmation for `network` category patterns when network isolation is
-  active (`shell_nsjail_network == "none"`). `resource` category always confirms because
-  `rlimit_nproc` is user-wide, not per-jail. All other categories still confirm.
-- `"never"`: skip confirmation for all dangerous patterns when nsjail is active.
-
-When nsjail is NOT active (fallback to subprocess), the confirm mode MUST behave as `"always"`
-regardless of the config setting — the sandbox is not present, so all dangerous patterns must
-confirm.
-
-The configurable gate applies only at depth 0 (main agent). Sub-agents (caller_depth >= 1) already
-fail closed for shell commands and are unchanged by this configuration.
-
-This amends ADR-0011's invariant that "shell is never auto-approved for the main agent" — the
-`"adaptive"` and `"never"` modes allow the operator to relax shell confirmation when nsjail
-sandboxing is active. The sub-agent fail-closed half of ADR-0011 is preserved.
-
-Feature: Builtin tool execution
-Rule: The confirmation gate for shell is configurable when nsjail is active. The operator chooses the trust level.
+A built-in call that requires confirmation MUST NOT perform its effect until approved. In interactive mode the first phase MUST stage a token and request confirmation; the second MUST execute only with approval and continued eligibility. Each tool's capability owns its confirmation criteria. Approval MUST NOT override shell isolation.
 
 #### Scenario: Interactive confirmation is staged before any effect
-- **GIVEN** a caller at interactive depth invokes a confirmation-capable built-in (for example a dangerous `file_write`)
+- **GIVEN** a caller at interactive depth invokes a confirmation-capable built-in that requires confirmation
 - **WHEN** `execute` is called
 - **THEN** the result indicates `requires_confirmation = True` with a confirmation token
 - **AND** the tool's effect has not yet been performed
 
 #### Scenario: Confirming a staged token performs the effect
-- **GIVEN** a staged confirmation token from a prior `execute`
+- **GIVEN** a staged confirmation token from a prior `execute` and the operation remains eligible
 - **WHEN** the caller calls `confirm` with that token
 - **THEN** the staged operation executes and returns its normal result
 
@@ -93,7 +63,7 @@ Rule: The confirmation gate for shell is configurable when nsjail is active. The
 - **THEN** the staged operation is discarded and its effect is never performed
 
 #### Scenario: Headless sub-agent sensitive operations bridge to the operator
-- **GIVEN** a sub-agent (headless caller) invokes a sensitive confirmation-capable built-in
+- **GIVEN** a sub-agent invokes a sensitive built-in that supports headless confirmation
 - **WHEN** the operation would require confirmation
 - **THEN** the operator is prompted out of band and the sub-agent blocks on the response
 - **AND** the operation executes only if the operator approves, and is blocked on denial or timeout
@@ -103,47 +73,72 @@ Rule: The confirmation gate for shell is configurable when nsjail is active. The
 - **WHEN** the built-ins that gate through confirmation are enumerated
 - **THEN** exactly eight built-ins gate: `shell`, `file_read`, `file_write`, `file_patch`, `file_diff`, `file_send`, `memory_graph_store`, and `secret_get`
 
+### Requirement: Eligible isolated shell calls retain confirmation modes
+
+For eligible depth-0 calls, `shell_nsjail_confirm_mode` MUST preserve `always` (default; confirm dangerous patterns), `adaptive` (skip only `network` with network isolation), and `never` (skip dangerous-pattern confirmation). Dangerous-pattern categories remain `host_escape`, `network`, `resource`, `project`, and `policy`. Sub-agent shell restrictions remain unchanged.
+
 #### Scenario: always mode confirms all dangerous shell patterns
 - **GIVEN** `shell_nsjail_confirm_mode` is `"always"` and nsjail is active
-- **WHEN** the agent calls `shell("rm -rf build/")` (category: `project`)
+- **WHEN** the caller submits a shell command classified as dangerous
 - **THEN** the result indicates `requires_confirmation = True` with a confirmation token
 
-#### Scenario: adaptive mode skips resource patterns
+#### Scenario: adaptive mode preserves its resource gate
 - **GIVEN** `shell_nsjail_confirm_mode` is `"adaptive"` and nsjail is active
-- **WHEN** the agent calls `shell(":(){ :|:& };:")` (category: `resource`)
-- **THEN** the command executes without confirmation (kernel-bounded by cgroup `pids_max`)
+- **WHEN** the caller submits a shell command classified in the `resource` category
+- **THEN** the result indicates `requires_confirmation = True`
+
+#### Scenario: adaptive mode skips network patterns only with network isolation
+- **GIVEN** `shell_nsjail_confirm_mode` is `"adaptive"` and nsjail is active
+- **WHEN** a caller submits a shell command classified in the `network` category
+- **THEN** the call requires confirmation if network isolation is off and skips it if network isolation is on
 
 #### Scenario: adaptive mode still confirms project patterns
 - **GIVEN** `shell_nsjail_confirm_mode` is `"adaptive"` and nsjail is active
-- **WHEN** the agent calls `shell("rm -rf src/")` (category: `project`)
+- **WHEN** the caller submits a shell command classified in the `project` category
 - **THEN** the result indicates `requires_confirmation = True`
 
 #### Scenario: never mode skips all dangerous patterns when nsjail is active
 - **GIVEN** `shell_nsjail_confirm_mode` is `"never"` and nsjail is active
-- **WHEN** the agent calls `shell("rm -rf /")` (category: `host_escape`)
-- **THEN** the command executes without confirmation
-- **AND** the command may destroy files under RW-mounted host directories (project dir, RW trusted dirs) because the jail does not protect RW-mounted host paths
-- **AND** read-only system mounts (/usr, /bin, /lib) are not affected
+- **WHEN** the caller submits a shell command classified in the `host_escape` category
+- **THEN** the command runs without confirmation inside the jail
+- **AND** read-only system mounts are not affected by attempted writes
 
-#### Scenario: never mode allows project-category destruction of host files
+#### Scenario: never mode allows project-category writes to host files through a writable mount
 - **GIVEN** `shell_nsjail_confirm_mode` is `"never"` and nsjail is active
-- **AND** the project directory is bind-mounted RW at its original host path
-- **WHEN** the agent calls `shell("rm -rf /home/user/projects/myproject/src/")` (category: `project`)
-- **THEN** the command executes without confirmation
-- **AND** the files under `/home/user/projects/myproject/src/` are deleted on the host filesystem
-- **AND** the jail does not prevent this because the project is a RW bind mount
+- **AND** the project directory is bind-mounted read-write at its original path
+- **WHEN** the caller submits a `project`-category command to update a file in that directory
+- **THEN** the command runs without confirmation inside the jail
+- **AND** the update is visible on the host through the read-write bind mount
 
-#### Scenario: confirm mode falls back to always when nsjail is not active
-- **GIVEN** `shell_nsjail_confirm_mode` is `"never"` but nsjail binary is not found (subprocess fallback)
-- **WHEN** the agent calls `shell("rm -rf /")` (category: `host_escape`)
-- **THEN** the result indicates `requires_confirmation = True` (always mode is used)
+### Requirement: Shell registration does not imply availability
+
+The built-in registry MUST retain `shell` when startup readiness is false. Native tool offers and textual discovery MUST omit it in that state, preserving unrelated tools. Direct and stale calls MUST return an actionable refusal. All shell callers MUST pass the same isolation check, including after approval. Known-unavailable calls MUST be refused without staging confirmation.
+
+#### Scenario: Unavailable shell is refused instead of prompting
+- **GIVEN** shell is known to be unavailable and `shell_nsjail_confirm_mode` is `"never"`
+- **WHEN** an interactive caller submits a dangerous shell command
+- **THEN** the call is refused without execution or a confirmation token
+
+#### Scenario: Approval cannot override loss of isolation
+- **GIVEN** a shell confirmation token was staged while shell was available
+- **WHEN** the token is approved after the launcher becomes unavailable
+- **THEN** the call is refused with no host execution
+
+#### Scenario: Startup-unavailable shell is not offered
+- **GIVEN** startup prerequisites for shell are missing
+- **WHEN** the agent builds native tool offers or textual tool discovery results
+- **THEN** shell is not offered, without removing unrelated tools
+- **AND** a direct or stale shell call returns an unavailable result with restart guidance
+
+#### Scenario: A headless caller cannot bypass isolation
+- **GIVEN** isolation is unavailable for an otherwise eligible shell call
+- **WHEN** a scheduled job, a sub-agent or a plan step calls shell
+- **THEN** the call is refused without unconfined execution
 
 #### Scenario: Sub-agents fail closed regardless of confirm mode
 - **GIVEN** `shell_nsjail_confirm_mode` is `"never"` and nsjail is active
-- **AND** a sub-agent (caller_depth >= 1) calls `shell("rm -rf build/")`
-- **WHEN** the shell tool processes the call
-- **THEN** the command is blocked (sub-agents fail closed for shell)
-- **AND** the confirm mode setting does not affect sub-agent behavior
+- **WHEN** a sub-agent submits a command blocked by the headless shell policy
+- **THEN** the command is blocked regardless of confirm mode
 
 ### Requirement: The built-in tool set includes shell env management tools
 
