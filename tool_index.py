@@ -21,6 +21,7 @@ import threading
 import httpx
 
 from embedding_client import EmbeddingClient, EmbeddingUnavailableError
+from builtin_tools.schemas import unavailable_builtin_names
 from llm_client import LLMClient, LLMError
 from tool_registry import Tool, ToolRegistry
 from vector_utils import cosine_similarity
@@ -208,12 +209,18 @@ class ToolIndex:
     # ------------------------------------------------------------------
 
     def _builtin_tools(self) -> list[Tool]:
-        """Return built-in tools as Tool objects if a builtin_executor is wired in."""
+        """Return offered built-in tools as Tool objects if a builtin_executor is wired in.
+
+        Built-ins unavailable since startup (``shell`` without isolation) are
+        omitted, so discovery and stale cached vectors never surface them.
+        """
         if self.builtin_executor is None:
             return []
+        hidden = unavailable_builtin_names(self.builtin_executor)
         return [
             _builtin_as_tool(bt.name, bt.description)
             for bt in self.builtin_executor.all_tools()
+            if bt.name not in hidden
         ]
 
     def _embed_if_needed(self, name: str, description: str) -> bool:

@@ -415,13 +415,7 @@ Supported vision providers: OpenAI (`gpt-4o`), Anthropic (`claude-3+`), Google G
 
 | Tool | Description | Confirmation required? |
 |------|-------------|----------------------|
-| `shell` | Execute shell commands | Yes — if destructive pattern |
-
-The `shell` tool has three backends, selected by `shell_backend` in `[agent]`:
-
-- **`subprocess`** (default) — cross-platform, fully buffered. Every dangerous pattern requires confirmation.
-- **`pty`** — POSIX only; gives commands a real TTY for line buffering, colour, and progress bars. Same confirmation rules as `subprocess`.
-- **`nsjail`** — Linux only; runs commands inside a kernel-level sandbox (mount/PID/net/user/IPC/UTS/cgroup namespaces + cgroup v2 limits). The mount table is derived once per session from the frozen path policy (agent-controlled dirs + `[security] allowed_dirs`); prohibited paths are never mounted. The confirmation gate becomes configurable via `shell_nsjail_confirm_mode` (`always` | `adaptive` | `never`); when nsjail is inactive (binary missing or non-Linux host) all modes fall back to `always`. See [`docs/nsjail-setup.md`](docs/nsjail-setup.md) for installation and prerequisites.
+| `shell` | Execute shell commands inside nsjail (Linux only) | Depends on `shell_nsjail_confirm_mode` |
 | `file_read` | Read a file; `offset: -5000` reads last 5 KB | Yes — if outside allowed tiers |
 | `file_write` | Write content to a file | Yes — if outside allowed tiers |
 | `file_send` | Send a file or photo to Telegram chat | No |
@@ -431,6 +425,10 @@ The `shell` tool has three backends, selected by `shell_backend` in `[agent]`:
 | `memory_graph_search` | Search graph memory (requires graph memory enabled) | No |
 | `memory_graph_store` | Store a fact/episode in graph memory | No |
 | `context_profile` | Return a JSON snapshot of estimated input tokens by category, compaction threshold, model identity, turn and liveness | No |
+
+**Shell migration:** Remove `[agent].shell_backend` or set it to `"nsjail"` before upgrading. Any other explicit value prevents startup. The host subprocess and PTY backends are gone, including live PTY output; `shell_pty_cols`, `shell_pty_rows`, and `shell_streaming` no longer affect execution.
+
+Every shell call requires a fresh Linux nsjail sandbox. If prerequisites are missing at startup, `shell` and the `shell_env_*` helpers are not offered to the model (they stay registered, so a direct shell call gets a refusal), the other tools still work; restore the missing prerequisite and restart the agent to enable shell. An invalid `timeout` (not a whole number of seconds, 1 or more) is refused before any confirmation or launch. If a launch fails after successful initialization, fix the cause and make a new call; there is no automatic replay or host fallback. See [`docs/nsjail-setup.md`](docs/nsjail-setup.md) for setup and confirmation modes.
 
 `spawn_agent` and `plan` calls do not accept per-call generation settings. A `spawn_agent` argument, or a top-level key of a `plan` or one of its steps, named `max_tokens`, `temperature` or `top_p` (any value, including `null`) is rejected before any sub-agent, client or credential is set up; the call returns an error naming the field. Models use their configured settings; to change model, pass `model` to `spawn_agent`. A plan step's `args` are the opaque arguments of its tool and are not interpreted as generation settings.
 

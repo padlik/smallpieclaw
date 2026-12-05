@@ -418,23 +418,6 @@ class _ProgressPanel:
             self._loop,
         )
 
-    def _handle_shell_chunk(self, msg: str) -> None:
-        """Handle live shell output chunks by updating the running step."""
-        # Live shell output chunk — update the last step entry in-place
-        # to show a scrolling tail rather than adding noise to the log.
-        tail_text = msg[len("__SHELL_CHUNK__:"):]
-        tail_lines = [
-            line for line in tail_text.splitlines() if line.strip()
-        ][-4:]
-        preview = " ↩ ".join(tail_lines)[:120]
-        if self._steps and self._steps[-1].tag == StepTag.TOOL_RUNNING:
-            step = self._steps[-1]
-            # Preserve the brief (drop any prior <i>...</i> tail)
-            # and append the live tail, keeping the same tag.
-            base = re.sub(r"\s*<i>.*?</i>\s*$", "", step.html, flags=re.DOTALL)
-            step.html = f"{base} <i>{html.escape(preview)}</i>"
-        self.flush_panel()
-
     def _handle_normal_progress(self, msg: str) -> None:
         """Append a regular progress message to the step log and flush."""
         elapsed = time.monotonic() - self._task_start
@@ -451,8 +434,7 @@ class _ProgressPanel:
     def dispatch_progress(self, msg: str) -> None:
         """Progress callback passed to the agent runtime.
 
-        Routes the message by prefix to a dedicated handler method.  Prefixes
-        that may overlap (``__FILE__`` and ``__SHELL_CHUNK__``) are tested first;
+        Routes the message by prefix to a dedicated handler method;
         verbose-event prefixes and normal progress are handled as fallbacks.
         """
         for prefix, handler in self._progress_dispatch.items():
@@ -463,9 +445,6 @@ class _ProgressPanel:
             msg.startswith(prefix) for prefix in _VERBOSE_EVENT_PREFIXES
         ):
             self._handle_verbose_event(msg)
-            return
-        if msg.startswith("__SHELL_CHUNK__:"):
-            self._handle_shell_chunk(msg)
             return
         self._handle_normal_progress(msg)
 

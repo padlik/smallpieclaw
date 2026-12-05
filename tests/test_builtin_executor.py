@@ -147,7 +147,7 @@ class TestShouldConfirm:
 
     def _make_shell(self, active: bool, mode: str) -> ShellTools:
         owner = MagicMock()
-        owner._shell_nsjail_active = active
+        owner.shell_startup_ready = active
         owner._shell_nsjail_confirm_mode = mode
         owner._allow_net = True
         return ShellTools(owner)
@@ -348,66 +348,66 @@ class TestTruncateOutput:
 class TestShellTruncation:
     """Integration tests for shell output truncation behavior."""
 
-    def _exec(self, make_builtin_executor, command, max_output=500, timeout=10):
-        return make_builtin_executor(max_output=max_output).execute(
+    def _exec(self, jailed_executor, command, max_output=500, timeout=10):
+        return jailed_executor(max_output=max_output).execute(
             "shell", {"command": command, "timeout": timeout}
         )
 
-    def test_short_output_not_truncated(self, make_builtin_executor):
-        result = self._exec(make_builtin_executor, "echo hello")
+    def test_short_output_not_truncated(self, jailed_executor):
+        result = self._exec(jailed_executor, "echo hello")
         assert result["success"] is True
         assert result["output"].strip() == "hello"
 
-    def test_long_stdout_truncated_with_marker(self, make_builtin_executor):
+    def test_long_stdout_truncated_with_marker(self, jailed_executor):
         # Generate more than 100 chars of output; use a small cap
-        result = self._exec(make_builtin_executor, "python3 -c \"print('x'*200)\"", max_output=50)
+        result = self._exec(jailed_executor, "python3 -c \"print('x'*200)\"", max_output=50)
         assert "omitted" in result["output"]
 
-    def test_long_stdout_tail_preserved(self, make_builtin_executor):
+    def test_long_stdout_tail_preserved(self, jailed_executor):
         # End of output must appear in result
-        result = self._exec(make_builtin_executor, 
+        result = self._exec(jailed_executor,
             "python3 -c \"for i in range(50): print(f'line{i}')\"",
             max_output=100,
         )
         # Last lines should appear
         assert "line49" in result["output"]
 
-    def test_stderr_uses_configurable_limit_not_500(self, make_builtin_executor):
+    def test_stderr_uses_configurable_limit_not_500(self, jailed_executor):
         # Previously stderr was hardcoded to 500 chars.
         # Now it uses max_output; with a generous limit all stderr should pass.
-        result = self._exec(make_builtin_executor, "python3 -c \"import sys; sys.stderr.write('e'*600)\"", max_output=5000)
+        result = self._exec(jailed_executor, "python3 -c \"import sys; sys.stderr.write('e'*600)\"", max_output=5000)
         # Should NOT be truncated to 500 — all 600 chars must be present in error
         assert "e" * 600 in (result["output"] + result["error"])
 
-    def test_stderr_truncated_with_marker_when_exceeds_limit(self, make_builtin_executor):
-        result = self._exec(make_builtin_executor, 
+    def test_stderr_truncated_with_marker_when_exceeds_limit(self, jailed_executor):
+        result = self._exec(jailed_executor,
             "python3 -c \"import sys; sys.stderr.write('e'*300)\"",
             max_output=100,
         )
         combined = result["output"] + result["error"]
         assert "omitted" in combined
 
-    def test_failed_command_promotes_stderr_to_output(self, make_builtin_executor):
+    def test_failed_command_promotes_stderr_to_output(self, jailed_executor):
         # When stdout empty and command fails, stderr is promoted
-        result = self._exec(make_builtin_executor, "ls /nonexistent_path_xyz_that_does_not_exist")
+        result = self._exec(jailed_executor, "ls /nonexistent_path_xyz_that_does_not_exist")
         assert result["success"] is False
         # Output should contain the error message (stderr promoted)
         assert result["output"]
 
-    def test_timeout_returns_useful_error(self, make_builtin_executor):
-        result = self._exec(make_builtin_executor, "sleep 10", timeout=1)
+    def test_timeout_returns_useful_error(self, jailed_executor):
+        result = self._exec(jailed_executor, "sleep 10", timeout=1)
         assert result["success"] is False
         assert "timed out" in result["error"].lower()
         assert result["exit_code"] == -1
 
-    def test_exit_code_preserved(self, make_builtin_executor):
-        result = self._exec(make_builtin_executor, "exit 42")
+    def test_exit_code_preserved(self, jailed_executor):
+        result = self._exec(jailed_executor, "exit 42")
         assert result["exit_code"] == 42
         assert result["success"] is False
 
 
 class TestShellNsjailErrorDetection:
-    """Unit tests for the nsjail-error detection path in _run_shell_subprocess.
+    """Unit tests for the nsjail-error detection path in _run_launcher.
 
     These tests mock subprocess.Popen so we can inject nsjail-style stderr
     (``[E][`` prefix) and verify the error classification logic without a real
@@ -420,21 +420,20 @@ class TestShellNsjailErrorDetection:
         return make_builtin_executor(
             max_output=4000,
             data_dir=tempfile.mkdtemp(),
-            shell_backend="subprocess",
         )
 
     def _run_with_mocked_popen(
         self,
         make_builtin_executor,
-        nsjail_cmd: list[str] | None,
+        nsjail_cmd: list[str],
         stdout: str,
         stderr: str,
         returncode: int,
     ) -> dict:
-        """Run _run_shell_subprocess with a mocked subprocess.Popen.
+        """Run _run_launcher with a mocked subprocess.Popen.
 
         Args:
-            nsjail_cmd: Pass as the nsjail_cmd kwarg (None for plain subprocess).
+            nsjail_cmd: The launcher argv passed to _run_launcher.
             stdout: Text the mock process writes to stdout.
             stderr: Text the mock process writes to stderr.
             returncode: Exit code of the mock process.
@@ -452,7 +451,7 @@ class TestShellNsjailErrorDetection:
         mock_proc.pid = 12345
 
         # Build a fake Popen that returns our mock proc.
-        # The select loop in _run_shell_subprocess reads from proc.stdout/stderr
+        # The select loop in _run_launcher reads from proc.stdout/stderr
         # via os.read. We need to simulate pipes that immediately yield the
         # configured text and then EOF.
         def _fake_popen(*args, **kwargs):
@@ -470,7 +469,7 @@ class TestShellNsjailErrorDetection:
             return mock_proc
 
         with patch("subprocess.Popen", side_effect=_fake_popen):
-            return shell._run_shell_subprocess(
+            return shell._run_launcher(
                 {"command": "echo test", "timeout": 5},
                 nsjail_cmd=nsjail_cmd,
             )
@@ -500,23 +499,21 @@ class TestShellNsjailErrorDetection:
         assert "[E][" not in result["output"]
 
     def test_nsjail_error_suggestion_present(self, make_builtin_executor):
-        """nsjail_error result includes a helpful suggestion."""
+        """nsjail_error suggestion is helpful and does not claim non-execution."""
         result = self._run_with_mocked_popen(make_builtin_executor, 
             nsjail_cmd=["nsjail", "--config", "/tmp/fake.cfg"],
             stdout="",
             stderr="[E][...] Failed to build mount tree\n",
             returncode=255,
         )
-        assert "nsjail sandbox failed" in result["suggestion"].lower()
+        suggestion = result["suggestion"].lower()
+        assert "not be determined" in suggestion
+        assert "did not run" not in suggestion
 
-    def test_plain_subprocess_stderr_still_promoted(self, make_builtin_executor):
-        """Non-nsjail failures still promote stderr→output when stdout is empty.
-
-        This verifies the fix didn't break the existing behavior for the
-        subprocess (non-nsjail) path.
-        """
+    def test_ordinary_command_stderr_still_promoted(self, make_builtin_executor):
+        """Jailed command failures still promote stderr→output when stdout is empty."""
         result = self._run_with_mocked_popen(make_builtin_executor, 
-            nsjail_cmd=None,
+            nsjail_cmd=["nsjail", "--config", "/tmp/fake.cfg"],
             stdout="",
             stderr="ls: cannot access '/nonexistent': No such file or directory\n",
             returncode=2,
@@ -541,204 +538,12 @@ class TestShellNsjailErrorDetection:
         assert "some output" in result["output"]
         assert "[E][" in result["error"]
 
-
-class TestShellPtyBackend:
-    """Tests for the PTY shell backend (POSIX-only)."""
-
-    def _exec(self, make_builtin_executor, command, max_output=4000, timeout=10):
-        return make_builtin_executor(
-            max_output=max_output,
-            shell_backend="pty",
-            shell_pty_cols=80,
-            shell_pty_rows=24,
-        ).execute("shell", {"command": command, "timeout": timeout})
-
-    def test_pty_basic_output(self, make_builtin_executor):
-        if sys.platform == "win32":
-            return  # PTY not available on Windows
-        result = self._exec(make_builtin_executor, "echo hello_pty")
-        assert result["success"] is True
-        assert "hello_pty" in result["output"]
-
-    def test_pty_exit_code_zero(self, make_builtin_executor):
-        if sys.platform == "win32":
-            return
-        result = self._exec(make_builtin_executor, "true")
-        assert result["success"] is True
-        assert result["exit_code"] == 0
-
-    def test_pty_exit_code_nonzero(self, make_builtin_executor):
-        if sys.platform == "win32":
-            return
-        result = self._exec(make_builtin_executor, "false")
-        assert result["success"] is False
-        assert result["exit_code"] != 0
-
-    def test_pty_multiline_output(self, make_builtin_executor):
-        if sys.platform == "win32":
-            return
-        result = self._exec(make_builtin_executor, "printf 'line1\\nline2\\nline3\\n'")
-        assert result["success"] is True
-        assert "line1" in result["output"]
-        assert "line3" in result["output"]
-
-    def test_pty_timeout(self, make_builtin_executor):
-        if sys.platform == "win32":
-            return
-        result = self._exec(make_builtin_executor, "sleep 10", timeout=1)
-        assert result["success"] is False
-        assert "timed out" in result["error"].lower()
-        assert result["exit_code"] == -1
-
-    def test_pty_truncation_marker(self, make_builtin_executor):
-        if sys.platform == "win32":
-            return
-        result = self._exec(make_builtin_executor, "python3 -c \"print('x'*300)\"", max_output=100)
-        assert "omitted" in result["output"]
-
-    def test_pty_tail_preserved(self, make_builtin_executor):
-        if sys.platform == "win32":
-            return
-        # Last line must be in output
-        result = self._exec(make_builtin_executor, 
-            "for i in $(seq 1 30); do echo \"line$i\"; done",
-            max_output=100,
-        )
-        assert "line30" in result["output"]
-
-    def test_pty_falls_back_on_windows(self, make_builtin_executor, monkeypatch):
-        """On Windows platform, PTY backend falls back to subprocess silently."""
-        monkeypatch.setattr("sys.platform", "win32")
-        # Should not raise; falls back to subprocess
-        result = make_builtin_executor(
-            max_output=4000, shell_backend="pty"
-        ).execute("shell", {"command": "echo hi"})
-        # On actual Linux/macOS with monkeypatched platform, subprocess used
-        assert result["success"] is True
-
-
-class TestShellStreaming:
-    """Tests for PTY streaming (chunk_callback) support in Phase 4."""
-
-    def test_streaming_callback_called(self, make_builtin_executor):
-        """chunk_callback receives output chunks during PTY execution."""
-        if sys.platform == "win32":
-            return
-        received: list[str] = []
-        executor = make_builtin_executor(
-            max_output=4000,
-            shell_backend="pty",
-            shell_streaming=True,
-        )
-        executor.execute(
-            "shell",
-            {"command": "echo streaming_test", "timeout": 10},
-            chunk_callback=received.append,
-        )
-        combined = "".join(received)
-        assert "streaming_test" in combined
-
-    def test_streaming_multiple_chunks_accumulated(self, make_builtin_executor):
-        """Each line of output results in one or more callback invocations."""
-        if sys.platform == "win32":
-            return
-        received: list[str] = []
-        executor = make_builtin_executor(
-            max_output=4000,
-            shell_backend="pty",
-            shell_streaming=True,
-        )
-        executor.execute(
-            "shell",
-            {"command": "for i in 1 2 3 4 5; do echo \"item$i\"; done", "timeout": 10},
-            chunk_callback=received.append,
-        )
-        combined = "".join(received)
-        for i in range(1, 6):
-            assert f"item{i}" in combined
-        assert len(received) >= 1
-
-    def test_streaming_disabled_callback_not_called(self, make_builtin_executor):
-        """When shell_streaming=False, chunk_callback is NOT invoked even if provided."""
-        if sys.platform == "win32":
-            return
-        received: list[str] = []
-        executor = make_builtin_executor(
-            max_output=4000,
-            shell_backend="pty",
-            shell_streaming=False,  # streaming disabled
-        )
-        executor.execute(
-            "shell",
-            {"command": "echo not_streamed", "timeout": 10},
-            chunk_callback=received.append,
-        )
-        # streaming disabled → callback must NOT be called
-        assert received == []
-
-    def test_streaming_subprocess_backend_no_callback(self, make_builtin_executor):
-        """Subprocess backend ignores chunk_callback (no streaming support)."""
-        received: list[str] = []
-        executor = make_builtin_executor(
-            max_output=4000,
-            shell_backend="subprocess",
-            shell_streaming=True,
-        )
-        result = executor.execute(
-            "shell",
-            {"command": "echo subprocess_test"},
-            chunk_callback=received.append,
-        )
-        # Command succeeds; callback not called by subprocess backend
-        assert result["success"] is True
-        assert "subprocess_test" in result["output"]
-        assert received == []
-
-    def test_streaming_callback_exception_does_not_crash(self, make_builtin_executor):
-        """A raising chunk_callback must not kill PTY execution."""
-        if sys.platform == "win32":
-            return
-
-        def _bad_callback(_chunk: str) -> None:
-            raise RuntimeError("boom")
-
-        executor = make_builtin_executor(
-            max_output=4000,
-            shell_backend="pty",
-            shell_streaming=True,
-        )
-        result = executor.execute(
-            "shell",
-            {"command": "echo safe", "timeout": 10},
-            chunk_callback=_bad_callback,
-        )
-        assert result["success"] is True
-        assert "safe" in result["output"]
-
-    def test_streaming_callback_none_when_streaming_enabled(self, make_builtin_executor):
-        """When shell_streaming=True but no callback passed, execution is unaffected."""
-        if sys.platform == "win32":
-            return
-        executor = make_builtin_executor(
-            max_output=4000,
-            shell_backend="pty",
-            shell_streaming=True,
-        )
-        result = executor.execute(
-            "shell",
-            {"command": "echo no_callback", "timeout": 10},
-            # no chunk_callback
-        )
-        assert result["success"] is True
-        assert "no_callback" in result["output"]
-
-
 class TestShellLogArtifacts:
     """Tests for full-log artifact persistence when output is truncated."""
 
-    def test_no_artifact_when_within_limit(self, make_builtin_executor, tmp_path, monkeypatch):
+    def test_no_artifact_when_within_limit(self, jailed_executor, tmp_path, monkeypatch):
         monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
-        ex = make_builtin_executor(max_output=4000, data_dir=str(tmp_path), agent_name="testagent")
+        ex = jailed_executor(max_output=4000, data_dir=str(tmp_path), agent_name="testagent")
         ex.conversation_id = "testconv"
         result = ex.execute("shell", {"command": "echo small"})
         assert result["success"] is True
@@ -748,9 +553,9 @@ class TestShellLogArtifacts:
         if log_dir.exists():
             assert list(log_dir.iterdir()) == []
 
-    def test_artifact_written_when_truncated(self, make_builtin_executor, tmp_path, monkeypatch):
+    def test_artifact_written_when_truncated(self, jailed_executor, tmp_path, monkeypatch):
         monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
-        ex = make_builtin_executor(max_output=50, data_dir=str(tmp_path), agent_name="testagent")
+        ex = jailed_executor(max_output=50, data_dir=str(tmp_path), agent_name="testagent")
         ex.conversation_id = "testconv"
         # Produce > 50 chars of output
         result = ex.execute(
@@ -765,8 +570,8 @@ class TestShellLogArtifacts:
         assert path in result["output"]
         assert "file_read" in result["output"]
 
-    def test_artifact_contains_full_output(self, make_builtin_executor, tmp_path):
-        ex = make_builtin_executor(max_output=50, data_dir=str(tmp_path))
+    def test_artifact_contains_full_output(self, jailed_executor, tmp_path):
+        ex = jailed_executor(max_output=50, data_dir=str(tmp_path))
         result = ex.execute(
             "shell",
             {"command": "for i in $(seq 1 40); do echo \"line$i\"; done"},
@@ -778,37 +583,20 @@ class TestShellLogArtifacts:
         assert "line1" in full
         assert "line40" in full
 
-    def test_elapsed_ms_present(self, make_builtin_executor, tmp_path):
-        ex = make_builtin_executor(max_output=4000, data_dir=str(tmp_path))
+    def test_elapsed_ms_present(self, jailed_executor, tmp_path):
+        ex = jailed_executor(max_output=4000, data_dir=str(tmp_path))
         result = ex.execute("shell", {"command": "echo timed"})
         assert "elapsed_ms" in result
         assert isinstance(result["elapsed_ms"], int)
         assert result["elapsed_ms"] >= 0
 
-    def test_pty_artifact_written_when_truncated(self, make_builtin_executor, tmp_path):
-        if sys.platform == "win32":
-            return
-        ex = make_builtin_executor(max_output=50, data_dir=str(tmp_path), shell_backend="pty")
-        result = ex.execute(
-            "shell",
-            {"command": "for i in $(seq 1 40); do echo \"line$i\"; done", "timeout": 10},
-        )
-        assert result["success"] is True
-        path = result.get("full_log_path")
-        assert path is not None
-        assert os.path.exists(path)
-        with open(path, encoding="utf-8") as fh:
-            full = fh.read()
-        assert "line1" in full
-        assert "line40" in full
-
 
 class TestShellLogRedaction:
     """Tests for vault-secret redaction in session log artifacts."""
 
-    def test_secret_is_redacted_in_artifact(self, make_builtin_executor, tmp_path, monkeypatch):
+    def test_secret_is_redacted_in_artifact(self, jailed_executor, tmp_path, monkeypatch):
         monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
-        ex = make_builtin_executor(
+        ex = jailed_executor(
             max_output=50,
             data_dir=str(tmp_path),
             agent_name="testagent",
@@ -829,9 +617,9 @@ class TestShellLogRedaction:
         assert "supersecret" not in content
         assert "[REDACTED]" in content
 
-    def test_large_file_deleted_when_over_size_limit(self, make_builtin_executor, tmp_path, monkeypatch):
+    def test_large_file_deleted_when_over_size_limit(self, jailed_executor, tmp_path, monkeypatch):
         monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
-        ex = make_builtin_executor(
+        ex = jailed_executor(
             max_output=50,
             data_dir=str(tmp_path),
             agent_name="testagent",
@@ -850,27 +638,8 @@ class TestShellLogRedaction:
 class TestShellStreamingThroughConfirm:
     """Streaming must survive the confirmation path (confirm → _run → shell)."""
 
-    def test_confirm_forwards_chunk_callback(self, make_builtin_executor):
-        if sys.platform == "win32":
-            return
-        ex = make_builtin_executor(
-            max_output=4000,
-            shell_backend="pty",
-            shell_streaming=True,
-        )
-        # A dangerous command requires confirmation
-        staged = ex.execute("shell", {"command": "rm -rf /tmp/does_not_exist_xyz && echo streamed_after_confirm"})
-        assert staged.get("requires_confirmation") is True
-        token = staged["token"]
-
-        received: list[str] = []
-        result = ex.confirm(token, chunk_callback=received.append)
-        combined = "".join(received)
-        assert "streamed_after_confirm" in combined
-        assert "streamed_after_confirm" in result["output"]
-
-    def test_confirm_without_callback_still_runs(self, make_builtin_executor):
-        ex = make_builtin_executor(max_output=4000, shell_backend="subprocess")
+    def test_confirm_without_callback_still_runs(self, jailed_executor):
+        ex = jailed_executor(max_output=4000)
         staged = ex.execute("shell", {"command": "rm -rf /tmp/does_not_exist_xyz && echo ok_confirm"})
         assert staged.get("requires_confirmation") is True
         token = staged["token"]
@@ -939,8 +708,8 @@ class TestSuccessfulStderrVisible:
         result = fmt_tool_result_progress("shell", {"command": "echo hi"}, outcome)
         assert "stderr" not in result
 
-    def test_subprocess_success_stderr_in_result(self, make_builtin_executor, tmp_path):
-        ex = make_builtin_executor(max_output=4000, data_dir=str(tmp_path))
+    def test_subprocess_success_stderr_in_result(self, jailed_executor, tmp_path):
+        ex = jailed_executor(max_output=4000, data_dir=str(tmp_path))
         result = ex.execute(
             "shell",
             {"command": "python3 -c \"import sys; print('out'); sys.stderr.write('warn\\n')\""},
@@ -953,7 +722,7 @@ class TestSuccessfulStderrVisible:
 class TestShellTimeoutCleanup:
     """Timeout must kill the whole process tree and not leak children."""
 
-    def test_timeout_kills_child_process_tree(self, make_builtin_executor, tmp_path):
+    def test_timeout_kills_child_process_tree(self, jailed_executor, tmp_path):
         if sys.platform == "win32":
             return
         import time as _t
@@ -965,7 +734,7 @@ class TestShellTimeoutCleanup:
             f"(for i in $(seq 1 100); do echo x >> {sentinel}; sleep 0.2; done) & "
             "sleep 30"
         )
-        ex = make_builtin_executor(max_output=4000, data_dir=str(tmp_path))
+        ex = jailed_executor(max_output=4000, data_dir=str(tmp_path))
         result = ex.execute("shell", {"command": cmd, "timeout": 1})
         assert result["success"] is False
         assert "timed out" in result["error"].lower()
@@ -976,10 +745,10 @@ class TestShellTimeoutCleanup:
         size2 = sentinel.stat().st_size if sentinel.exists() else 0
         assert size2 == size1, "child process kept running after timeout (leak)"
 
-    def test_timeout_returns_partial_tail(self, make_builtin_executor, tmp_path):
+    def test_timeout_returns_partial_tail(self, jailed_executor, tmp_path):
         if sys.platform == "win32":
             return
-        ex = make_builtin_executor(max_output=4000, data_dir=str(tmp_path))
+        ex = jailed_executor(max_output=4000, data_dir=str(tmp_path))
         result = ex.execute(
             "shell",
             {"command": "echo before_timeout; sleep 30", "timeout": 1},
@@ -992,11 +761,11 @@ class TestShellTimeoutCleanup:
 class TestShellLogPermissions:
     """Artifact logs must be owner-only (0600) in an owner-only dir (0700)."""
 
-    def test_artifact_file_and_dir_permissions(self, make_builtin_executor, tmp_path):
+    def test_artifact_file_and_dir_permissions(self, jailed_executor, tmp_path):
         if sys.platform == "win32":
             return
         import stat
-        ex = make_builtin_executor(max_output=50, data_dir=str(tmp_path))
+        ex = jailed_executor(max_output=50, data_dir=str(tmp_path))
         result = ex.execute(
             "shell",
             {"command": "for i in $(seq 1 40); do echo \"line$i\"; done"},
@@ -1009,38 +778,10 @@ class TestShellLogPermissions:
         assert dir_mode == 0o700, f"expected 0700, got {oct(dir_mode)}"
 
 
-class TestPtyTimeoutCleanup:
-    """PTY timeout must terminate background children that ignore SIGHUP."""
-
-    def test_pty_timeout_kills_background_child_ignoring_sighup(self, make_builtin_executor, tmp_path):
-        if sys.platform == "win32":
-            return
-        import time as _t
-        # Background child ignores SIGHUP and writes to a sentinel file every 0.2s.
-        sentinel = tmp_path / "alive.txt"
-        child_script = (
-            "import signal, time, sys; "
-            "signal.signal(signal.SIGHUP, signal.SIG_IGN); "
-            f"[open('{sentinel}', 'a').write('x') or time.sleep(0.2) for _ in range(100)]"
-        )
-        cmd = f"(python3 -c \"{child_script}\") & sleep 30"
-        ex = make_builtin_executor(max_output=4000, data_dir=str(tmp_path),
-                             shell_backend="pty", shell_pty_cols=80, shell_pty_rows=24)
-        result = ex.execute("shell", {"command": cmd, "timeout": 1})
-        assert result["success"] is False
-        assert "timed out" in result["error"].lower()
-        # Wait, then confirm child is not still running (file stops growing).
-        _t.sleep(0.5)
-        size1 = sentinel.stat().st_size if sentinel.exists() else 0
-        _t.sleep(1.0)
-        size2 = sentinel.stat().st_size if sentinel.exists() else 0
-        assert size2 == size1, "PTY child kept running after timeout (leak)"
-
-
 class TestSubprocessTimeoutNoBeyond:
     """Subprocess timeout must not hang past timeout when a descendant escapes the group."""
 
-    def test_subprocess_returns_within_bound_when_descendant_escapes(self, make_builtin_executor, tmp_path):
+    def test_subprocess_returns_within_bound_when_descendant_escapes(self, jailed_executor, tmp_path):
         if sys.platform == "win32":
             return
         import time as _t
@@ -1048,7 +789,7 @@ class TestSubprocessTimeoutNoBeyond:
         # while keeping inherited stdout open.
         child_script = "import os, time; os.setsid(); time.sleep(5)"
         cmd = f"python3 -c \"{child_script}\" &"
-        ex = make_builtin_executor(max_output=4000, data_dir=str(tmp_path))
+        ex = jailed_executor(max_output=4000, data_dir=str(tmp_path))
         _started = _t.monotonic()
         ex.execute("shell", {"command": cmd, "timeout": 1})
         elapsed = _t.monotonic() - _started
@@ -1059,8 +800,8 @@ class TestSubprocessTimeoutNoBeyond:
             f"(escaped descendant held pipe open)"
         )
 
-    def test_subprocess_timeout_preserves_stderr_when_stdout_present(self, make_builtin_executor, tmp_path):
-        ex = make_builtin_executor(max_output=4000, data_dir=str(tmp_path))
+    def test_subprocess_timeout_preserves_stderr_when_stdout_present(self, jailed_executor, tmp_path):
+        ex = jailed_executor(max_output=4000, data_dir=str(tmp_path))
         result = ex.execute(
             "shell",
             {"command": "echo out_before_timeout; echo err_before_timeout >&2; sleep 30", "timeout": 1},
@@ -1070,13 +811,13 @@ class TestSubprocessTimeoutNoBeyond:
         assert "Command timed out after 1s." in result["error"]
         assert "err_before_timeout" in result["error"]
 
-    def test_successful_subprocess_preserves_output_when_descendant_keeps_pipe_open(self, make_builtin_executor, tmp_path):
+    def test_successful_subprocess_preserves_output_when_descendant_keeps_pipe_open(self, jailed_executor, tmp_path):
         if sys.platform == "win32":
             return
         import time as _t
         child_script = "import os, time; os.setsid(); time.sleep(30)"
         cmd = f"python3 -c \"{child_script}\" & echo parent_done"
-        ex = make_builtin_executor(max_output=4000, data_dir=str(tmp_path))
+        ex = jailed_executor(max_output=4000, data_dir=str(tmp_path))
         _started = _t.monotonic()
         result = ex.execute("shell", {"command": cmd, "timeout": 1})
         elapsed = _t.monotonic() - _started
@@ -1088,7 +829,7 @@ class TestSubprocessTimeoutNoBeyond:
 class TestSubprocessMultibyteDecoding:
     """Multibyte UTF-8 characters spanning os.read() chunk boundaries must survive intact."""
 
-    def test_multibyte_output_not_corrupted_across_chunk_boundaries(self, make_builtin_executor, tmp_path):
+    def test_multibyte_output_not_corrupted_across_chunk_boundaries(self, jailed_executor, tmp_path):
         if sys.platform == "win32":
             return
         # Emit ~6000 three-byte characters (~18 KB) so the stream is split across
@@ -1096,7 +837,7 @@ class TestSubprocessMultibyteDecoding:
         count = 6000
         char = "\u20ac"  # euro sign, 3 bytes in UTF-8
         # large max_output so the full output (not just a tail) is returned.
-        ex = make_builtin_executor(max_output=100000, data_dir=str(tmp_path))
+        ex = jailed_executor(max_output=100000, data_dir=str(tmp_path))
         cmd = f"python3 -c \"import sys; sys.stdout.write('{char}' * {count})\""
         result = ex.execute("shell", {"command": cmd, "timeout": 10})
         assert result["success"] is True
@@ -1104,12 +845,12 @@ class TestSubprocessMultibyteDecoding:
         assert "\ufffd" not in result["output"]
         assert result["output"].count(char) == count
 
-    def test_multibyte_stderr_not_corrupted_across_chunk_boundaries(self, make_builtin_executor, tmp_path):
+    def test_multibyte_stderr_not_corrupted_across_chunk_boundaries(self, jailed_executor, tmp_path):
         if sys.platform == "win32":
             return
         count = 6000
         char = "\u4e2d"  # CJK char, 3 bytes in UTF-8
-        ex = make_builtin_executor(max_output=100000, data_dir=str(tmp_path))
+        ex = jailed_executor(max_output=100000, data_dir=str(tmp_path))
         cmd = f"python3 -c \"import sys; sys.stderr.write('{char}' * {count})\""
         result = ex.execute("shell", {"command": cmd, "timeout": 10})
         # stderr-only output is promoted into 'output' on failure; here exit==0 so
@@ -1122,7 +863,7 @@ class TestSubprocessMultibyteDecoding:
 class TestSubprocessArtifactWriteFailure:
     """Artifact write failures must degrade gracefully, not crash the shell tool."""
 
-    def test_artifact_write_oserror_returns_result_not_exception(self, make_builtin_executor, tmp_path, monkeypatch):
+    def test_artifact_write_oserror_returns_result_not_exception(self, jailed_executor, tmp_path, monkeypatch):
         """If artifact log write raises OSError (e.g. disk full), shell returns normally."""
         import io
 
@@ -1130,7 +871,7 @@ class TestSubprocessArtifactWriteFailure:
             def write(self, s):
                 raise OSError("disk full")
 
-        ex = make_builtin_executor(max_output=4000, data_dir=str(tmp_path))
+        ex = jailed_executor(max_output=4000, data_dir=str(tmp_path))
         # Inject a failing file handle so the first artifact write triggers OSError.
         original_open = ex._shell._open_shell_log
 
@@ -1362,18 +1103,13 @@ class TestSecretGet:
 class TestSubprocessTimeoutBoundedKill:
     """Timeout kill block must not run more than once; loop must break after kill."""
 
-    def test_timeout_kill_runs_once_for_unkillable_process(self, make_builtin_executor, tmp_path, monkeypatch):
+    def test_timeout_kill_runs_once_for_unkillable_process(self, jailed_executor, tmp_path, monkeypatch):
         """Even if proc.wait() after kill keeps timing out, the drain loop exits."""
         if sys.platform == "win32":
             return
         import time as _t
 
-        ex = make_builtin_executor(max_output=4000, data_dir=str(tmp_path))
-
-        original_run = ex._shell._run_shell_subprocess
-
-        def _patched_run(args, caller_tag=""):
-            return original_run(args, caller_tag)
+        ex = jailed_executor(max_output=4000, data_dir=str(tmp_path))
 
         # A command that sleeps long enough to guarantee timeout triggers.
         started = _t.monotonic()
@@ -1430,7 +1166,7 @@ def _nsjail_shell(tmp_path, monkeypatch, outcome, *, dump=False):
 
     monkeypatch.setattr("shutil.which", lambda _b: "/usr/bin/nsjail")
     monkeypatch.setattr("builtin_tools.shell.open_config_fd", _open_fd)
-    monkeypatch.setattr(shell, "_run_shell_subprocess", _run)
+    monkeypatch.setattr(shell, "_run_launcher", _run)
     return shell, fds, calls
 
 
@@ -1479,14 +1215,11 @@ class TestNsjailAnonymousHandoff:
         from outcome_utils import read_execution
 
         shell, _, calls = _nsjail_shell(tmp_path, monkeypatch, {"success": True})
-        shell._owner._shell_backend = "nsjail"
-        shell._owner._shell_nsjail_active = True
 
         def _fail(_text):
             raise NsjailConfigHandoffError("nsjail config handoff unavailable")
 
         monkeypatch.setattr("builtin_tools.shell.open_config_fd", _fail)
-        monkeypatch.setattr(shell, "_run_shell_pty", lambda *a, **k: pytest.fail("pty"))
         result = shell._run_shell({"command": "echo hi", "timeout": 1})
         assert calls == []
         assert result["success"] is False
@@ -1529,26 +1262,28 @@ class TestSpawnDescriptorPassing:
             shell_mod.subprocess, "Popen",
             lambda argv, **kw: seen.update(kw) or MagicMock(),
         )
-        shell_mod._spawn("", nsjail_cmd=["nsjail"], pass_fds=(7,))
+        shell_mod._spawn(["nsjail"], pass_fds=(7,))
         assert seen["pass_fds"] == (7,)
         assert "stdin" not in seen
         assert seen.get("close_fds", True) is True
 
-    def test_plain_spawn_passes_no_descriptors(self, monkeypatch):
+    def test_spawn_never_uses_a_host_shell(self, monkeypatch):
         import builtin_tools.shell as shell_mod
 
         seen: dict = {}
         monkeypatch.setattr(
             shell_mod.subprocess, "Popen",
-            lambda argv, **kw: seen.update(kw) or MagicMock(),
+            lambda argv, **kw: seen.update(kw, argv=argv) or MagicMock(),
         )
-        shell_mod._spawn("echo hi")
+        shell_mod._spawn(["nsjail", "--config", "/proc/self/fd/7"])
+        assert seen["shell"] is False
+        assert seen["argv"] == ["nsjail", "--config", "/proc/self/fd/7"]
         assert not seen.get("pass_fds")
 
 class TestShellErrorClassificationParity:
     """Subprocess and PTY backends must classify standard shell errors identically."""
 
-    @pytest.mark.parametrize("backend", ["subprocess", "pty"])
+    @pytest.mark.parametrize("backend", ["nsjail"])
     @pytest.mark.parametrize(
         "command, expected_error_type",
         [
@@ -1557,43 +1292,40 @@ class TestShellErrorClassificationParity:
         ],
     )
     def test_backend_error_types_match(
-        self, make_builtin_executor, backend: str, command: str, expected_error_type: str, tmp_path
+        self, jailed_executor, backend: str, command: str, expected_error_type: str, tmp_path
     ) -> None:
-        ex = make_builtin_executor(
+        ex = jailed_executor(
             max_output=4000,
             data_dir=str(tmp_path),
-            shell_backend=backend,
-        )
+            )
         result = ex.execute("shell", {"command": command, "timeout": 5})
         assert result["error_type"] == expected_error_type
 
-    @pytest.mark.parametrize("backend", ["subprocess", "pty"])
-    def test_backend_permission_denied_matches(self, make_builtin_executor, backend: str, tmp_path) -> None:
+    @pytest.mark.parametrize("backend", ["nsjail"])
+    def test_backend_permission_denied_matches(self, jailed_executor, backend: str, tmp_path) -> None:
         if sys.platform == "win32":
             return
         forbidden = tmp_path / "forbidden.txt"
         forbidden.write_text("secret", encoding="utf-8")
         forbidden.chmod(0o000)
         try:
-            ex = make_builtin_executor(
+            ex = jailed_executor(
                 max_output=4000,
                 data_dir=str(tmp_path),
-                shell_backend=backend,
-            )
+                )
             result = ex.execute("shell", {"command": f"cat {forbidden}", "timeout": 5})
             assert result["error_type"] == "permission_denied"
         finally:
             forbidden.chmod(0o600)
 
-    @pytest.mark.parametrize("backend", ["subprocess", "pty"])
-    def test_backend_timeout_classification_matches(self, make_builtin_executor, backend: str, tmp_path) -> None:
+    @pytest.mark.parametrize("backend", ["nsjail"])
+    def test_backend_timeout_classification_matches(self, jailed_executor, backend: str, tmp_path) -> None:
         if sys.platform == "win32":
             return
-        ex = make_builtin_executor(
+        ex = jailed_executor(
             max_output=4000,
             data_dir=str(tmp_path),
-            shell_backend=backend,
-        )
+            )
         result = ex.execute("shell", {"command": "sleep 30", "timeout": 1})
         assert result["success"] is False
         assert result["error_type"] == "tool_timeout"
@@ -1625,16 +1357,17 @@ class TestNsjailDescriptorLifecycle:
         launch.config_text = "name: x\n"
         launch.argv.side_effect = ValueError("bad descriptor")
         shell._owner._nsjail_builder.render.return_value = launch
-        with pytest.raises(ValueError):
-            shell._run_shell_nsjail({"command": "echo", "timeout": 1})
+        result = shell._run_shell_nsjail({"command": "echo", "timeout": 1})
+        assert result["error_type"] == "nsjail_config_handoff"
+        assert "bad descriptor" not in str(result)
         assert calls == []
         assert not _fd_open(fds[0])
 
     def test_render_failure_opens_no_descriptor(self, tmp_path, monkeypatch):
         shell, fds, calls = _nsjail_shell(tmp_path, monkeypatch, {"success": True})
         shell._owner._nsjail_builder.render.side_effect = RuntimeError("render")
-        with pytest.raises(RuntimeError):
-            shell._run_shell_nsjail({"command": "echo", "timeout": 1})
+        result = shell._run_shell_nsjail({"command": "echo", "timeout": 1})
+        assert result["error_type"] == "nsjail_config_handoff"
         assert fds == [] and calls == []
 
     def test_close_error_is_logged_not_raised(self, tmp_path, monkeypatch, caplog):
@@ -1704,7 +1437,7 @@ class TestNsjailConfigLoadClassification:
 
     def _run(self, make_builtin_executor, tmp_path, argv, max_output=4000):
         ex = make_builtin_executor(max_output=max_output, data_dir=str(tmp_path))
-        return ex._shell._run_shell_subprocess(
+        return ex._shell._run_launcher(
             {"command": "echo hi", "timeout": 10},
             nsjail_cmd=argv, config_path=_CFG,
         )
@@ -1741,7 +1474,7 @@ class TestNsjailConfigLoadClassification:
         shell, fds, _ = _nsjail_shell(tmp_path, monkeypatch, {"success": True})
         seen = {}
         monkeypatch.setattr(
-            shell, "_run_shell_subprocess",
+            shell, "_run_launcher",
             lambda args, **kw: seen.update(kw) or {"success": True},
         )
         shell._run_shell_nsjail({"command": "echo", "timeout": 1})
@@ -1761,7 +1494,7 @@ class TestNsjailLauncherStartFailure:
 
         monkeypatch.setattr("builtin_tools.shell._spawn", _boom)
         ex = make_builtin_executor(max_output=4000, data_dir=str(tmp_path))
-        return ex._shell._run_shell_subprocess(
+        return ex._shell._run_launcher(
             {"command": self.SECRET_CMD, "timeout": 5},
             nsjail_cmd=argv, pass_fds=(7,), config_path="/proc/self/fd/7",
         )
@@ -1807,10 +1540,8 @@ class TestNsjailLauncherStartFailure:
         from outcome_utils import read_execution
 
         shell, fds, _ = _nsjail_shell(tmp_path, monkeypatch, {"success": True})
-        shell._owner._shell_backend = "nsjail"
-        shell._owner._shell_nsjail_active = True
         monkeypatch.setattr(
-            shell, "_run_shell_subprocess",
+            shell, "_run_launcher",
             lambda *_a, **_k: {
                 "success": False, "error_type": "nsjail_launch_failed",
                 "error": "x", "output": "", "exit_code": -1,
@@ -1827,21 +1558,6 @@ class TestNsjailLauncherStartFailure:
         assert info is not None
         assert info.recoverable is False
         assert info.max_retries == 0
-
-    @pytest.mark.parametrize("exc, expected", [
-        (FileNotFoundError(2, "No such file or directory", "x"), "command_not_found"),
-        (PermissionError(13, "Permission denied", "x"), "tool_timeout"),
-    ])
-    def test_ordinary_subprocess_classification_unchanged(
-        self, make_builtin_executor, tmp_path, monkeypatch, exc, expected,
-    ):
-        def _boom(*_a, **_k):
-            raise exc
-
-        monkeypatch.setattr("builtin_tools.shell._spawn", _boom)
-        ex = make_builtin_executor(max_output=4000, data_dir=str(tmp_path))
-        result = ex._shell._run_shell_subprocess({"command": "x", "timeout": 5})
-        assert result["error_type"] == expected
 
 
 class TestNsjailSetupFailureDiagnostics:
@@ -1896,7 +1612,7 @@ class TestNsjailSetupFailureDiagnostics:
     def test_warning_has_status_without_content(self, tmp_path, monkeypatch, caplog):
         with caplog.at_level("WARNING"):
             self._run(tmp_path, monkeypatch, self._setup(), scope=True)
-        msgs = [r.getMessage() for r in caplog.records if "setup failure" in r.getMessage()]
+        msgs = [r.getMessage() for r in caplog.records if "nsjail reported failure" in r.getMessage()]
         assert len(msgs) == 1
         msg = msgs[0]
         assert "mode=scope" in msg and "exit=255" in msg and "stderr=present" in msg
@@ -1919,14 +1635,29 @@ class TestNsjailSetupFailureDiagnostics:
         with caplog.at_level("WARNING"):
             result = self._run(tmp_path, monkeypatch, outcome)
         assert result == outcome
-        assert not any("setup failure" in r.getMessage() for r in caplog.records)
+        assert not any("nsjail reported failure" in r.getMessage() for r in caplog.records)
 
     def test_config_load_result_keeps_artifact_path(self, make_builtin_executor, tmp_path):
         lines = [_WARN] * 60 + [_FATAL]
         ex = make_builtin_executor(max_output=300, data_dir=str(tmp_path))
-        result = ex._shell._run_shell_subprocess(
+        result = ex._shell._run_launcher(
             {"command": "echo hi", "timeout": 10},
             nsjail_cmd=_fake_nsjail(lines), config_path=_CFG,
         )
         assert result["error_type"] == "nsjail_config_handoff"
         assert result["full_log_path"]
+
+
+class TestFakeNsjailRejectsUnknownCommands:
+    """The FakeNsjail stand-in never interprets tool-provided command text."""
+
+    def test_unknown_command_is_rejected_without_spawning(self, jailed_executor, fake_nsjail):
+        sentinel = "fake-nsjail-unknown-command-sentinel"
+        from tests.conftest import FakeNsjailUnknownCommand
+
+        ex = jailed_executor(max_output=4000)
+        with pytest.raises(FakeNsjailUnknownCommand):
+            ex.execute("shell", {"command": sentinel, "timeout": 5})
+        assert fake_nsjail.rejected == [sentinel]
+        assert fake_nsjail.launches == []
+        assert fake_nsjail.commands == []

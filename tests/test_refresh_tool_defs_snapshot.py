@@ -159,3 +159,58 @@ def test_refresh_attributes_mcp_server_tools() -> None:
     assert updated.tool_defs_by_server["github"] > 0
     assert updated.tool_defs_tokens == sum(updated.tool_defs_by_server.values())
     assert updated.is_live is False
+
+
+def _refresh_with_readiness(shell_startup_ready: bool) -> ContextSnapshot:
+    """Refresh with an agent executor of the given shell readiness; return the snapshot."""
+    from types import SimpleNamespace
+
+    last = ContextSnapshot(
+        system_prompt_tokens=1, chat_history_tokens=1, tool_defs_tokens=0,
+        tool_defs_by_server={}, compaction_threshold=3072, is_live=True,
+        turn=1, model_id="m",
+    )
+    iface = _make_iface(last)
+    iface.agent.builtin_executor = SimpleNamespace(shell_startup_ready=shell_startup_ready)
+    _refresh_tool_defs_snapshot(iface)
+    return iface.agent.context_monitor.publish.call_args[0][0]
+
+
+def test_refresh_omits_shell_when_executor_shell_unavailable() -> None:
+    """The refreshed builtin token count matches native offers: no shell when unready."""
+    ready = _refresh_with_readiness(True)
+    unready = _refresh_with_readiness(False)
+
+    assert unready.tool_defs_by_server["builtin"] < ready.tool_defs_by_server["builtin"]
+    assert unready.tool_defs_tokens == sum(unready.tool_defs_by_server.values())
+    assert ready.tool_defs_tokens == sum(ready.tool_defs_by_server.values())
+
+
+def test_refresh_uses_native_offer_filtering() -> None:
+    """The refresh groups exactly the definitions the native offer path would send."""
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from builtin_tools.schemas import (
+        build_tool_definitions,
+        unavailable_builtin_names,
+        without_hidden_builtins,
+    )
+
+    for ready in (True, False):
+        executor = SimpleNamespace(shell_startup_ready=ready)
+        last = ContextSnapshot(
+            system_prompt_tokens=1, chat_history_tokens=1, tool_defs_tokens=0,
+            tool_defs_by_server={}, compaction_threshold=3072, is_live=True,
+            turn=1, model_id="m",
+        )
+        iface = _make_iface(last)
+        iface.agent.builtin_executor = executor
+        with patch("telegram_mcp_commands.group_tool_defs_by_server",
+                   return_value={"builtin": 5}) as grouper:
+            _refresh_tool_defs_snapshot(iface)
+        offered = grouper.call_args[0][0]
+        expected = without_hidden_builtins(
+            build_tool_definitions(iface.mcp_manager), unavailable_builtin_names(executor))
+        assert offered == expected
+        assert ("shell" in [d["function"]["name"] for d in offered]) is ready

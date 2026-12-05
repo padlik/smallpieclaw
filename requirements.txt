@@ -16,6 +16,3 @@ structlog>=24.1.0
 tiktoken>=0.7.0
 # Optional: graph-based memory (install to enable [graph_memory] enabled = true)
 # ladybug>=0.7.0
-# PTY shell backend — enables line-buffered, TTY-aware shell execution for
-# sophisticated scripts. Already transitively present via python-telegram-bot.
-ptyprocess>=0.7.0

@@ -425,10 +425,9 @@ class AgentConfig:
     default_model: str = ""
     background_model: str = ""
     fallback_models: list[str] = field(default_factory=list)
-    # Shell execution backend — "subprocess" (default, cross-platform) or "pty"
-    # (POSIX-only; gives commands a real TTY, enabling line buffering, color
-    # output, and progress indicators from tools like pytest, git, npm, etc.)
-    shell_backend: str = "subprocess"
+    # Shell execution backend — only "nsjail" is supported; ``parse_config``
+    # rejects any other explicit value (see ``_parse_shell_backend``).
+    shell_backend: str = "nsjail"
     shell_pty_cols: int = 220  # terminal width reported to the child (wide → fewer wraps)
     shell_pty_rows: int = 50
     # Stream live shell output to the progress panel in real-time (PTY backend only).
@@ -804,6 +803,26 @@ def _resolve_embedding_settings(section: Any) -> tuple[dict[str, Any], str]:
     return result, ""
 
 
+def _parse_shell_backend(section: dict) -> str:
+    """Return the shell backend; omitted means ``"nsjail"``, the only accepted value.
+
+    Raises:
+        ConfigError: If ``agent.shell_backend`` is present and is not exactly
+            the string ``"nsjail"``.
+    """
+    if "shell_backend" not in section:
+        return "nsjail"
+    value = section["shell_backend"]
+    if isinstance(value, str) and value == "nsjail":
+        return value
+    # The rejected value is never echoed: env:/sec: references are resolved
+    # before parsing, so it may be a secret.
+    raise ConfigError(
+        "Config field 'agent.shell_backend' has an unsupported value; the built-in "
+        'shell only supports nsjail isolation. Remove the setting or set it to "nsjail".'
+    )
+
+
 def _parse_agent(raw: dict) -> AgentConfig:
     section = raw.get("agent") or {}
     agent_name = section.get("agent_name", "piclaw")
@@ -844,7 +863,7 @@ def _parse_agent(raw: dict) -> AgentConfig:
         default_model="",
         background_model="",
         fallback_models=[],
-        shell_backend=str(section.get("shell_backend", "subprocess")),
+        shell_backend=_parse_shell_backend(section),
         shell_pty_cols=_parse_int(section.get("shell_pty_cols"), 220, "agent.shell_pty_cols"),
         shell_pty_rows=_parse_int(section.get("shell_pty_rows"), 50, "agent.shell_pty_rows"),
         shell_streaming=_parse_bool(section.get("shell_streaming", False), "agent.shell_streaming"),

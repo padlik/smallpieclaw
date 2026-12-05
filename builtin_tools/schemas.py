@@ -40,7 +40,7 @@ BUILTIN_TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
         },
     },
     "shell": {
-        "description": "Execute a shell command on the host system.",
+        "description": "Execute a shell command inside an isolated nsjail sandbox.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -540,6 +540,40 @@ PSEUDO_TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
 # ---------------------------------------------------------------------------
 # Builder
 # ---------------------------------------------------------------------------
+
+# Shell and its session-environment helpers, which only affect shell calls.
+_SHELL_FAMILY = frozenset({
+    "shell", "shell_env_set", "shell_env_unset", "shell_env_list", "shell_env_get",
+})
+
+
+def unavailable_builtin_names(executor: object) -> frozenset[str]:
+    """Return built-in names that must not be offered for *executor*.
+
+    ``shell`` and the ``shell_env_*`` helpers (which only affect shell calls)
+    are hidden only when the executor (or a read-through view of it) reports
+    ``shell_startup_ready is False``; that readiness is fixed at startup, so no
+    runtime launcher state is consulted.  The tools stay registered and callable
+    directly.  Executors without the attribute (test doubles) hide nothing.
+    """
+    if getattr(executor, "shell_startup_ready", True) is False:
+        return _SHELL_FAMILY
+    return frozenset()
+
+
+def without_hidden_builtins(
+    tool_defs: list[dict[str, Any]], hidden: frozenset[str],
+) -> list[dict[str, Any]]:
+    """Drop *hidden* built-ins from definitions assembled by :func:`build_tool_definitions`.
+
+    Filtering runs after assembly, so the built-in already reserved its name
+    and any colliding MCP tool was skipped; removing the name here can only
+    remove the built-in itself.
+    """
+    if not hidden:
+        return tool_defs
+    return [d for d in tool_defs if d["function"]["name"] not in hidden]
+
 
 def build_tool_definitions(
     mcp_manager: object | None = None,

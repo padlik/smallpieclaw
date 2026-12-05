@@ -5,6 +5,8 @@ from __future__ import annotations
 import os
 from unittest.mock import patch
 
+import pytest
+
 import main as main_mod
 from config_schema import ExecutorPaths
 from path_policy import PathPolicy
@@ -147,10 +149,13 @@ class TestBuiltinExecutorWiring:
                 nsjail_session_tmpdir=str(tmp_path / "nsjail_session"),
             ),
         )
-        assert ex._shell_nsjail_active is False
+        assert ex.shell_startup_ready is False
 
+    @pytest.mark.usefixtures("fake_nsjail")
     def test_nsjail_with_path_policy_is_active(self, make_builtin_executor, tmp_path):
         policy = _make_path_policy(str(tmp_path))
+        (tmp_path / "tmp").mkdir()
+        (tmp_path / "nsjail_session").mkdir()
         with patch("shutil.which", return_value="/usr/bin/nsjail"):
             ex = make_builtin_executor(
                 path_policy=policy,
@@ -163,7 +168,7 @@ class TestBuiltinExecutorWiring:
                     nsjail_session_tmpdir=str(tmp_path / "nsjail_session"),
                 ),
             )
-        assert ex._shell_nsjail_active is True
+        assert ex.shell_startup_ready is True
         assert ex._nsjail_builder is not None
 
     def test_nsjail_inactive_when_binary_missing(self, make_builtin_executor, tmp_path):
@@ -180,7 +185,7 @@ class TestBuiltinExecutorWiring:
                     nsjail_session_tmpdir=str(tmp_path / "nsjail_session"),
                 ),
             )
-        assert ex._shell_nsjail_active is False
+        assert ex.shell_startup_ready is False
 
     def test_executor_paths_results_dir_is_wired(self, tmp_path):
         paths = ExecutorPaths(

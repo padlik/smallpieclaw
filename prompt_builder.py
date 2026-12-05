@@ -372,7 +372,7 @@ RELEVANT PAST RESULTS:
 {past_results}
 
 {graph_context_section}BUILT-IN TOOLS (always available):
-  shell             — execute any shell command on the host system
+  shell             — execute a shell command inside an isolated nsjail sandbox (offered only when the sandbox is available; never runs on the host)
   file_read         — read a file from the filesystem
   file_write        — write content to a file on the filesystem
   schedule          — manage scheduled jobs and reminders (actions: list, add, remove, pause, resume, run_now)
@@ -387,10 +387,10 @@ RELEVANT PAST RESULTS:
   memory_graph_search — search the knowledge graph for facts, people, preferences, or past events. Args: query (str). Only available when graph memory is enabled.
   memory_graph_store  — store an important fact, preference, or relationship in the knowledge graph. Args: content (str), entity_type (str, optional). Only available when graph memory is enabled.
   secret_get        — retrieve a value from the vault by key. Args: key (str, required). Requires user confirmation. Use this when a skill or task references an unbound API key, token, or endpoint variable.
-  shell_env_set     — set a session-scoped environment variable for subsequent shell calls. Args: key (str, required), value (str, required). Replaces `export` (which does not persist across isolated shell calls).
-  shell_env_unset   — remove a session-scoped shell environment variable. Args: key (str, required).
-  shell_env_list    — list all session-scoped shell environment variables as a JSON object.
-  shell_env_get     — get the value of one session-scoped shell environment variable. Args: key (str, required). Returns empty string if not set.
+  shell_env_set     — set a session-scoped environment variable for subsequent shell calls. Args: key (str, required), value (str, required). Replaces `export` (which does not persist across isolated shell calls). Offered only when shell is available.
+  shell_env_unset   — remove a session-scoped shell environment variable. Args: key (str, required). Offered only when shell is available.
+  shell_env_list    — list all session-scoped shell environment variables as a JSON object. Offered only when shell is available.
+  shell_env_get     — get the value of one session-scoped shell environment variable. Args: key (str, required). Returns empty string if not set. Offered only when shell is available.
 
 SHELL PERSISTENCE (nsjail backend):
 Each shell call runs in a separate jail — `export VAR=value` does NOT persist across calls.

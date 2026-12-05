@@ -13,7 +13,7 @@ Error classification:
   ``nsjail_error``.
 * Fatal (no retry, environment/fix required): ``permission_denied``,
   ``file_not_found``, ``command_not_found``, ``nsjail_config_handoff``,
-  ``nsjail_launch_failed``.
+  ``nsjail_launch_failed``, ``shell_unavailable``.
 """
 
 from __future__ import annotations
@@ -72,3 +72,4 @@ class ErrorTypeRegistry:
         self.register(ErrorTypeInfo("nsjail_error", False, 0, 0.0, True))
         self.register(ErrorTypeInfo("nsjail_config_handoff", False, 0, 0.0))
         self.register(ErrorTypeInfo("nsjail_launch_failed", False, 0, 0.0))
+        self.register(ErrorTypeInfo("shell_unavailable", False, 0, 0.0))

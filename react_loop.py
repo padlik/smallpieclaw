@@ -26,6 +26,8 @@ import agent_logging
 from builtin_tools.schemas import (
     build_tool_definitions,
     builtin_tool_names,
+    unavailable_builtin_names,
+    without_hidden_builtins,
 )
 from confirmation import ConfirmationManager
 from context_manager import (
@@ -1094,7 +1096,10 @@ def _ensure_tool_defs(
             "build_tool_definitions failed (%s) — MCP tools skipped", type(_btd_exc).__name__,
         )
         tool_defs = build_tool_definitions(mcp_manager=None, **view_kwargs)
-    ctx._tool_defs = tool_defs
+    # Startup-unavailable built-ins are removed after assembly (collisions intact).
+    ctx._tool_defs = without_hidden_builtins(
+        tool_defs, unavailable_builtin_names(ctx.builtin_executor),
+    )
     ctx._tool_defs_view = view
     ctx._tool_defs_by_server = None
     ctx._tool_defs_tokens = 0
@@ -2237,31 +2242,9 @@ def _dispatch_tool(
                 **args,
                 "_operator_prompt_id": ctx.prompt_id,
             }
-        # For shell tool with streaming enabled, create a live-chunk callback.
-        chunk_callback: Optional[Callable[[str], None]] = None
-        if (tool_name == "shell"
-                and getattr(ctx.builtin_executor, "_shell_streaming", False)):
-            # Keep only a bounded rolling tail (last few lines) rather than the
-            # full output history — avoids O(n²) re-joins and unbounded memory
-            # growth on high-output commands. We only ever display the tail.
-            _tail_buf: list[str] = [""]
-
-            def _on_chunk(chunk: str) -> None:
-                merged = _tail_buf[0] + chunk
-                # Retain only the last 8 line-segments, and cap total length to
-                # guard against a single very long line with no newlines.
-                lines = merged.rsplit("\n", 8)
-                tail = "\n".join(lines[-8:])[-2000:]
-                _tail_buf[0] = tail
-                # Emit a special-prefixed progress message so the UI handler can
-                # update the live tail without adding new panel steps.
-                _progress(f"__SHELL_CHUNK__:{tail}")
-
-            chunk_callback = _on_chunk
-
         outcome = ctx.builtin_executor.execute(
             tool_name, args, caller_depth=ctx.depth, caller_tag=ctx.caller_tag,
-            chunk_callback=chunk_callback, trace_id=ctx.trace_id,
+            trace_id=ctx.trace_id,
         )
 
         if outcome.get("requires_confirmation"):
@@ -2273,7 +2256,7 @@ def _dispatch_tool(
             )
 
             if result_confirmed:
-                outcome = ctx.builtin_executor.confirm(token, chunk_callback=chunk_callback)
+                outcome = ctx.builtin_executor.confirm(token)
                 _progress(f"✅ Confirmed — executing `{tool_name}`\n{fmt_tool_call(tool_name, args)}")
             else:
                 ctx.builtin_executor.cancel(token)

@@ -27,7 +27,7 @@ BUILTIN_TOOLS: dict[str, BuiltinTool] = {
     ),
     "shell": BuiltinTool(
         name="shell",
-        description="Execute a shell command on the host system. Args: command (str), timeout (int, default 30).",
+        description="Execute a shell command inside an isolated nsjail sandbox. Args: command (str), timeout (int, default 30).",
     ),
     "file_read": BuiltinTool(
         name="file_read",

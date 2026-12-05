@@ -18,6 +18,12 @@ The built-in `shell` tool MUST execute each command only through a fresh nsjail 
 - **THEN** the command runs in a fresh nsjail sandbox with the configured mount, PID, network, user, IPC, UTS and cgroup namespace and resource settings
 - **AND** stdout and stderr stream to the agent process and the child exit status is passed through
 
+#### Scenario: Unmounted paths are invisible inside the jail
+- **GIVEN** the nsjail backend is active
+- **WHEN** the agent runs a command that accesses a path not explicitly mounted in the jail config
+- **THEN** the path is not found (No such file or directory)
+- **AND** the host filesystem outside mounted paths is inaccessible
+
 ### Requirement: Shell startup configuration allows only nsjail
 
 Omitted `[agent].shell_backend` MUST default to `"nsjail"`; any other explicit value MUST cause a configuration error. Startup readiness requires Linux, nsjail on `PATH`, agent temp and session scratch paths, and a builder initialized with a frozen `PathPolicy`. Startup MUST NOT launch a test jail.
@@ -50,15 +56,17 @@ The tool MUST check availability on each call after successful startup initializ
 - **WHEN** it exits with status `1` and writes to stderr
 - **THEN** the result reports the command's status and shell remains available
 
-#### Scenario: Timeout enforcement via nsjail time_limit
+### Requirement: Shell reports observed timeout outcomes
+
+The tool MUST configure nsjail's `time_limit` for the call and retain its own host watchdog. If the watchdog expires, the tool MUST report `error_type: tool_timeout` and `exit_code: -1` without claiming the command did not run. Otherwise, the tool MUST preserve the exit status returned by the launcher and MUST NOT infer a timeout from the status alone. Neither outcome triggers automatic replay by the shell tool.
+
+#### Scenario: Host watchdog expires
 - **GIVEN** the nsjail backend is active and a shell command is called with a timeout
-- **WHEN** the command runs longer than the timeout
-- **THEN** nsjail sends SIGKILL to the child process
-- **AND** the shell tool returns exit code 137 with a timeout error message
+- **WHEN** the shell tool's host watchdog expires
+- **THEN** the shell tool returns `tool_timeout` with exit code `-1` and a timeout error message
 - **AND** shell remains available for a later invocation
 
-#### Scenario: Unmounted paths are invisible inside the jail
+#### Scenario: Launcher returns exit code 137
 - **GIVEN** the nsjail backend is active
-- **WHEN** the agent runs a command that accesses a path not explicitly mounted in the jail config
-- **THEN** the path is not found (No such file or directory)
-- **AND** the host filesystem outside mounted paths is inaccessible
+- **WHEN** the launcher returns exit code `137` without the host watchdog expiring
+- **THEN** the shell tool returns exit code `137` without inferring a timeout from that status

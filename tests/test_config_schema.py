@@ -1619,3 +1619,56 @@ def test_parse_config_provider_behaviour_is_unchanged(case: str) -> None:
         got = parse_config(raw).providers
         assert {n: [p.type, p.api_key, p.base_url, p.request_timeout] for n, p in got.items()} == expected
     assert raw == before  # the caller's input is never mutated
+
+
+class TestShellBackendNsjailOnly:
+    """``[agent].shell_backend`` defaults to nsjail and accepts only "nsjail"."""
+
+    def test_omitted_defaults_to_nsjail(self, minimal_config: dict) -> None:
+        minimal_config.setdefault("agent", {}).pop("shell_backend", None)
+        assert parse_config(minimal_config).agent.shell_backend == "nsjail"
+
+    def test_dataclass_default_is_nsjail(self) -> None:
+        from config_schema import AgentConfig
+        assert AgentConfig().shell_backend == "nsjail"
+
+    def test_exact_nsjail_accepted(self, minimal_config: dict) -> None:
+        minimal_config.setdefault("agent", {})["shell_backend"] = "nsjail"
+        assert parse_config(minimal_config).agent.shell_backend == "nsjail"
+
+    @pytest.mark.parametrize(
+        "value", ["subprocess", "pty", "NSJAIL", " nsjail", "nsjail ", ""]
+    )
+    def test_other_strings_rejected_with_guidance(
+        self, minimal_config: dict, value: str
+    ) -> None:
+        minimal_config.setdefault("agent", {})["shell_backend"] = value
+        with pytest.raises(ConfigError) as exc:
+            parse_config(minimal_config)
+        msg = str(exc.value)
+        assert "agent.shell_backend" in msg
+        assert "remove" in msg.lower() and '"nsjail"' in msg
+
+    @pytest.mark.parametrize("value", [None, 1, True, ["nsjail"], {"x": 1}])
+    def test_non_string_rejected(self, minimal_config: dict, value: object) -> None:
+        minimal_config.setdefault("agent", {})["shell_backend"] = value
+        with pytest.raises(ConfigError, match="agent.shell_backend"):
+            parse_config(minimal_config)
+
+    @pytest.mark.parametrize("via_env", [False, True])
+    def test_rejected_value_not_echoed(
+        self, minimal_config: dict, monkeypatch: pytest.MonkeyPatch, via_env: bool
+    ) -> None:
+        sentinel = "BENIGN-SHELL-BACKEND-SENTINEL"
+        if via_env:
+            monkeypatch.setenv("SHELL_BACKEND_SENTINEL_VAR", sentinel)
+            value = "env:SHELL_BACKEND_SENTINEL_VAR"
+        else:
+            value = sentinel
+        minimal_config.setdefault("agent", {})["shell_backend"] = value
+        with pytest.raises(ConfigError) as exc:
+            parse_config(minimal_config)
+        msg = str(exc.value)
+        assert sentinel not in msg
+        assert "SHELL_BACKEND_SENTINEL_VAR" not in msg
+        assert "agent.shell_backend" in msg and '"nsjail"' in msg

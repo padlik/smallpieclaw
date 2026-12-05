@@ -956,10 +956,10 @@ def test_oversized_dump_python_and_url_spellings_not_recoverable(
     ],
 )
 def test_shell_artifact_python_and_url_spellings_not_recoverable(
-    make_builtin_executor, tmp_path, monkeypatch, secret, printed
+    jailed_executor, tmp_path, monkeypatch, secret, printed
 ):
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
-    exc = make_builtin_executor(
+    exc = jailed_executor(
         max_output=50,
         data_dir=str(tmp_path),
         agent_name="testagent",
@@ -1062,10 +1062,10 @@ def test_oversized_dump_round6_spellings_not_recoverable(
     ],
 )
 def test_shell_artifact_round6_spellings_not_recoverable(
-    make_builtin_executor, tmp_path, monkeypatch, secret, printed
+    jailed_executor, tmp_path, monkeypatch, secret, printed
 ):
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
-    exc = make_builtin_executor(
+    exc = jailed_executor(
         max_output=50,
         data_dir=str(tmp_path),
         agent_name="testagent",
@@ -1175,10 +1175,10 @@ def test_oversized_dump_independent_percent_run_readings_not_recoverable(
 
 
 def test_shell_artifact_independent_percent_run_readings_not_recoverable(
-    make_builtin_executor, tmp_path, monkeypatch
+    jailed_executor, tmp_path, monkeypatch
 ):
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
-    exc = make_builtin_executor(
+    exc = jailed_executor(
         max_output=50,
         data_dir=str(tmp_path),
         agent_name="testagent",
@@ -1263,10 +1263,10 @@ def test_oversized_dump_replacement_reading_not_recoverable(
 
 @pytest.mark.parametrize(("secret", "msg"), _REPLACEMENT_CASES)
 def test_shell_artifact_replacement_reading_not_recoverable(
-    make_builtin_executor, tmp_path, monkeypatch, secret, msg
+    jailed_executor, tmp_path, monkeypatch, secret, msg
 ):
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
-    exc = make_builtin_executor(
+    exc = jailed_executor(
         max_output=50,
         data_dir=str(tmp_path),
         agent_name="testagent",

@@ -12,7 +12,7 @@ variables:
 ---
 
 BUILT-IN TOOLS (always available):
-  shell             — execute any shell command on the host system
+  shell             — execute a shell command inside an isolated nsjail sandbox (offered only when the sandbox is available; never runs on the host)
   file_read         — read a file from the filesystem
   file_write        — write content to a file on the filesystem
   schedule          — manage scheduled jobs and reminders (actions: list, add, remove, pause, resume, run_now)
@@ -27,10 +27,10 @@ BUILT-IN TOOLS (always available):
   secret_get        — retrieve a value from the vault by key. Args: key (str, required). Requires user confirmation. Use this when a skill or task references an unbound API key, token, or endpoint variable.
   log_query         — query the agent's own structured run log (SQLite, full 30-day retention) to inspect recent tool activity, errors, and events for the current or a specified run. Read-only and non-destructive. Every returned record includes its store id; use before_id (int) to page newest→oldest through match sets larger than one page. Prefer this over file_read for inspecting agent logs.
   log_detail        — read one full log record by its store id (Args: id, integer, required). No per-field truncation. Records larger than 65536 serialized chars dump to the run-scoped results directory and return a preview + dump_path; not-found/unreadable ids return {"found": false}. Use after log_query to inspect a failure at full fidelity.
-  shell_env_set     — set a session-scoped environment variable for subsequent shell calls. Args: key (str, required), value (str, required). Replaces `export` (which does not persist across isolated shell calls).
-  shell_env_unset   — remove a session-scoped shell environment variable. Args: key (str, required).
-  shell_env_list    — list all session-scoped shell environment variables as a JSON object.
-  shell_env_get     — get the value of one session-scoped shell environment variable. Args: key (str, required). Returns empty string if not set.
+  shell_env_set     — set a session-scoped environment variable for subsequent shell calls. Args: key (str, required), value (str, required). Replaces `export` (which does not persist across isolated shell calls). Offered only when shell is available.
+  shell_env_unset   — remove a session-scoped shell environment variable. Args: key (str, required). Offered only when shell is available.
+  shell_env_list    — list all session-scoped shell environment variables as a JSON object. Offered only when shell is available.
+  shell_env_get     — get the value of one session-scoped shell environment variable. Args: key (str, required). Returns empty string if not set. Offered only when shell is available.
 
 SHELL PERSISTENCE (nsjail backend):
 Each shell call runs in a separate jail — `export VAR=value` does NOT persist across calls.
@@ -42,7 +42,7 @@ Each shell call runs in a separate jail — `export VAR=value` does NOT persist 
 - Do not rely on `export`, `source`, or shell startup files for state between calls.
 - Large shell outputs are saved to a path readable by both file_read and shell.
   The [full output saved to: <path>] notice in the tool result gives the path.
-  The same path works inside the nsjail jail (if active) via a read-only mount.
+  The same path works inside the nsjail jail via a read-only mount.
 
 AVAILABLE TOOLS:
 {{tools}}

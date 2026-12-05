@@ -27,8 +27,10 @@ Result dicts produced by built-in tools include the following recovery fields:
 from __future__ import annotations
 
 import logging
+import os
 import secrets
 import shutil
+import sys
 import threading
 import time
 from dataclasses import dataclass
@@ -278,10 +280,6 @@ class BuiltinExecutor:
         self._vault_secrets: list[str] = list(paths.vault_secrets or [])
         self._graph_memory = None   # Optional[GraphMemoryStore] — set by main.py after init
         self._graph_memory_writer = None  # Optional[GraphMemoryWriter] — set by main.py after init
-        self._shell_backend = agent_cfg.shell_backend   # "subprocess" or "pty"
-        self._shell_pty_cols = agent_cfg.shell_pty_cols
-        self._shell_pty_rows = agent_cfg.shell_pty_rows
-        self._shell_streaming = agent_cfg.shell_streaming  # forward chunks to on_chunk callback (PTY only)
         # nsjail shell backend state
         self._shell_nsjail_confirm_mode = agent_cfg.shell_nsjail_confirm_mode
         self._shell_nsjail_memory_mb = agent_cfg.shell_nsjail_memory_mb
@@ -294,8 +292,9 @@ class BuiltinExecutor:
         # Session-scoped env dict for nsjail -E flag injection
         self._shell_env: dict[str, str] = {}
         self._shell_env_lock = threading.Lock()
-        # Whether nsjail backend is actually active (binary found + backend selected)
-        self._shell_nsjail_active = False
+        # Process-lifetime shell readiness, fixed once by _init_nsjail().
+        self._shell_startup_ready = False
+        self._shell_unavailable_reason = ""
         # Background sub-agent lifecycle is owned by the supervisor, which also
         # owns the thread pool. The model-facing _exec_spawn_agent shim and the
         # scheduler both delegate accepted runs to it.
@@ -322,7 +321,7 @@ class BuiltinExecutor:
         self._shell = ShellTools(self)
         self._shell_env_tools = ShellEnvTools(self)
         self._agents = AgentTools(self)
-        # nsjail config builder — only instantiated when nsjail backend is selected
+        # nsjail config builder — instantiated only when startup readiness holds
         self._nsjail_builder: Optional[NsjailConfigBuilder] = None
         # Frozen three-tier path policy (ADR-0026). Must be set before
         # _init_nsjail() so the builder can derive its mount table.
@@ -425,48 +424,70 @@ class BuiltinExecutor:
         }
 
     def _init_nsjail(self) -> None:
-        """Activate the nsjail shell backend if selected and configured.
+        """Establish process-lifetime shell readiness; never launches a test jail.
 
-        Requires ``self._allow_net`` and ``self._nsjail_dns_nameserver`` to be set
-        before this helper is called. Falls back to subprocess with a warning
-        when the runtime or binary is unavailable.
+        Readiness requires the ``nsjail`` backend, Linux, ``nsjail`` on PATH,
+        existing agent temp and session scratch directories, a frozen
+        ``PathPolicy`` and an initialized config builder.  When any is missing,
+        shell stays registered but unavailable until the agent is restarted;
+        other tools are unaffected.  Requires ``self._allow_net`` and
+        ``self._nsjail_dns_nameserver`` to be set before this helper is called.
         """
-        if self._agent_cfg.shell_backend != "nsjail":
-            return
-        session_tmpdir = self._paths.nsjail_session_tmpdir
-        tmp_dir = self._paths.tmp_dir
-        if not (session_tmpdir and tmp_dir):
-            logger.warning(
-                "shell_backend='nsjail' but nsjail_session_tmpdir=%r/tmp_dir=%r not both "
-                "set — falling back to subprocess",
-                session_tmpdir, tmp_dir,
-            )
-            return
-        nsjail_binary = shutil.which("nsjail")
-        if nsjail_binary is not None:
-            if self.path_policy is None:
-                # Fail closed (ADR-0026): no frozen policy → no jail. main.py
-                # constructs PathPolicy at startup; tests/legacy setups that
-                # build executors without a policy get the subprocess backend.
-                logger.warning(
-                    "shell_backend='nsjail' but no path_policy was provided — "
-                    "falling back to subprocess"
+        reason = self._missing_shell_prerequisite()
+        policy = self.path_policy
+        if not reason and policy is not None:
+            try:
+                self._nsjail_builder = NsjailConfigBuilder(
+                    session_tmpdir=self._paths.nsjail_session_tmpdir,
+                    tmp_dir=self._paths.tmp_dir,
+                    path_policy=policy,
+                    memory_mb=self._agent_cfg.shell_nsjail_memory_mb,
+                    pids_max=self._agent_cfg.shell_nsjail_pids_max,
+                    cpu_percent=self._agent_cfg.shell_nsjail_cpu_percent,
+                    allow_net=self._allow_net,
+                    dns_nameserver=self._nsjail_dns_nameserver,
                 )
-                return
-            self._shell_nsjail_active = True
-            self._nsjail_builder = NsjailConfigBuilder(
-                session_tmpdir=session_tmpdir,
-                tmp_dir=tmp_dir,
-                path_policy=self.path_policy,
-                memory_mb=self._agent_cfg.shell_nsjail_memory_mb,
-                pids_max=self._agent_cfg.shell_nsjail_pids_max,
-                cpu_percent=self._agent_cfg.shell_nsjail_cpu_percent,
-                allow_net=self._allow_net,
-                dns_nameserver=self._nsjail_dns_nameserver,
+            except (OSError, ValueError) as exc:
+                reason = f"the nsjail config builder could not be initialized ({type(exc).__name__})"
+        if reason:
+            self._nsjail_builder = None
+            self._shell_unavailable_reason = reason
+            logger.warning(
+                "Built-in shell is unavailable: %s. Other tools remain available. "
+                "Restore the prerequisite and restart the agent to enable shell.",
+                reason,
             )
-            logger.info("nsjail shell backend active (binary: %s)", nsjail_binary)
-        else:
-            logger.warning("shell_backend='nsjail' but nsjail binary not found — falling back to subprocess")
+            return
+        self._shell_startup_ready = True
+        logger.info("Built-in shell ready: nsjail isolation prerequisites present")
+
+    def _missing_shell_prerequisite(self) -> str:
+        """Return a description of the first missing shell prerequisite, or ``""``."""
+        if self._agent_cfg.shell_backend != "nsjail":
+            return 'agent.shell_backend must be "nsjail"'
+        if not sys.platform.startswith("linux"):
+            return f"nsjail isolation requires Linux (host platform is {sys.platform})"
+        if shutil.which("nsjail") is None:
+            return "the nsjail launcher was not found on PATH"
+        for label, path in (
+            ("agent temp directory", self._paths.tmp_dir),
+            ("session scratch temp directory", self._paths.nsjail_session_tmpdir),
+        ):
+            if not path or not os.path.isdir(path):
+                return f"the {label} is missing ({path or 'unset'})"
+        if self.path_policy is None:
+            return "no frozen PathPolicy was provided"
+        return ""
+
+    @property
+    def shell_startup_ready(self) -> bool:
+        """Whether shell isolation prerequisites held at startup (fixed for the process)."""
+        return self._shell_startup_ready
+
+    @property
+    def shell_unavailable_reason(self) -> str:
+        """Missing startup prerequisite when shell is unavailable, else ``""``."""
+        return self._shell_unavailable_reason
 
     # ------------------------------------------------------------------
     # Public API
@@ -517,8 +538,8 @@ class BuiltinExecutor:
         caller_depth is the depth of the AgentController invoking this tool
         (0 = main agent, 1 = sub-agent). Used to enforce the no-nested-spawn rule.
         caller_tag is a human-readable label for logging (e.g. "[main]", "[sa-fcf85d]").
-        chunk_callback is an optional callable invoked with each output chunk during PTY
-        shell execution (only when shell_streaming=True). Ignored for other tools.
+        chunk_callback is accepted for interface compatibility; the isolated shell
+        does not stream chunks and other tools ignore it.
         trace_id is the request-scoped trace of the invoking run; it is propagated to
         spawned sub-agents so their logs correlate with the parent request.
         scheduled marks a scheduled-run dispatch (see :class:`ScheduledToolDispatch`):
@@ -624,8 +645,8 @@ class BuiltinExecutor:
                 *, _emit_lifecycle: bool = True) -> dict:
         """Execute a previously staged dangerous operation after user confirmation.
 
-        chunk_callback is forwarded to the shell backend so live streaming keeps
-        working for commands that required confirmation before running.
+        chunk_callback is accepted for interface compatibility only; it is
+        ignored because the isolated shell does not stream output.
 
         execute() deferred the TOOL_END/TOOL_FAILED when it returned
         ``requires_confirmation`` (nothing had run yet), so the confirmed run

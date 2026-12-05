@@ -7,7 +7,6 @@ Covers:
 - ``_ProgressPanel`` merged-line TOOL_END behavior (Task 7.4)
 - Thinking duration retroactive patch (Task 7.5)
 - ``_MAX_STEPS = 5`` (Task 7.6)
-- ``__SHELL_CHUNK__`` preserve-brief behavior (Task 7.7)
 """
 
 from __future__ import annotations
@@ -623,75 +622,6 @@ class TestMaxSteps:
         assert len(step_lines) == 5
         # The last visible step should be tool7
         assert "tool7" in step_lines[-1]
-
-
-# ---------------------------------------------------------------------------
-# 7.7 — __SHELL_CHUNK__ preserve-brief behavior
-# ---------------------------------------------------------------------------
-
-
-class TestShellChunkPreserveBrief:
-    def test_brief_preserved_while_tail_updates(self) -> None:
-        panel = _make_panel()
-        # TOOL_START with brief
-        panel.dispatch_progress("🖥️ Running tool: `shell`\nshell \"python3 script.py\"")
-        assert "python3 script.py" in panel._steps[-1].html
-        assert panel._steps[-1].tag == StepTag.TOOL_RUNNING
-
-        # Shell chunk arrives
-        panel.dispatch_progress("__SHELL_CHUNK__:line1\nline2")
-        # Brief should be preserved
-        assert "python3 script.py" in panel._steps[-1].html
-        # Tail should be appended
-        assert "<i>" in panel._steps[-1].html
-        assert "line1" in panel._steps[-1].html or "line2" in panel._steps[-1].html
-        # Tag should remain TOOL_RUNNING
-        assert panel._steps[-1].tag == StepTag.TOOL_RUNNING
-
-    def test_tail_dropped_on_tool_end(self) -> None:
-        panel = _make_panel()
-        panel.dispatch_progress("🖥️ Running tool: `shell`\nshell \"ls\"")
-        panel.dispatch_progress("__SHELL_CHUNK__:output line 1\noutput line 2")
-        assert "<i>" in panel._steps[-1].html  # tail present
-
-        # TOOL_END arrives via structured signal
-        panel.dispatch_progress("__TOOL_END__:ok:shell\n🖥️ **shell** ✅\n```\noutput\n```")
-        # Tail should be dropped
-        assert "<i>" not in panel._steps[-1].html
-        # Brief should be preserved
-        assert "ls" in panel._steps[-1].html
-        # Result marker should be present
-        assert "✅" in panel._steps[-1].html
-
-    def test_multiple_shell_chunks_update_tail(self) -> None:
-        panel = _make_panel()
-        panel.dispatch_progress("🖥️ Running tool: `shell`\nshell \"ls\"")
-        panel.dispatch_progress("__SHELL_CHUNK__:first")
-        first_html = panel._steps[-1].html
-        panel.dispatch_progress("__SHELL_CHUNK__:second")
-        second_html = panel._steps[-1].html
-        # Brief preserved in both
-        assert "ls" in first_html
-        assert "ls" in second_html
-        # Tail changed
-        assert first_html != second_html
-
-    def test_shell_chunk_no_steps_noop(self) -> None:
-        panel = _make_panel()
-        # No steps yet — should not crash
-        panel.dispatch_progress("__SHELL_CHUNK__:output")
-        assert len(panel._steps) == 0
-
-    def test_shell_chunk_ignored_when_last_step_is_thinking(self) -> None:
-        """RISK-3: __SHELL_CHUNK__ must not corrupt a THINKING step."""
-        panel = _make_panel()
-        panel.dispatch_progress("⚙️ Thinking… (step 1)")
-        assert panel._steps[-1].tag == StepTag.THINKING
-        original_html = panel._steps[-1].html
-        panel.dispatch_progress("__SHELL_CHUNK__:some output")
-        # Thinking step should be unchanged (tag guard prevents mutation)
-        assert panel._steps[-1].html == original_html
-        assert panel._steps[-1].tag == StepTag.THINKING
 
 
 # ---------------------------------------------------------------------------

@@ -981,7 +981,7 @@ def _scheduled_policy(tmp_path):
 
 
 @pytest.fixture
-def active_operator(make_builtin_executor, tmp_path):
+def active_operator(jailed_executor, tmp_path):
     """Shared executor during an active operator turn holding a session grant.
 
     The grant covers ``outside/`` (an unrecognised, otherwise confirmable
@@ -990,8 +990,10 @@ def active_operator(make_builtin_executor, tmp_path):
     import os
 
     policy = _scheduled_policy(tmp_path)
-    ex = make_builtin_executor(path_policy=policy, data_dir=str(tmp_path),
-                               vault_path=str(tmp_path / "vault.toml"))
+    # Shell is startup-ready (stand-in nsjail) so the headless shell policy
+    # itself is what blocks dangerous scheduled commands.
+    ex = jailed_executor(path_policy=policy, data_dir=str(tmp_path),
+                         vault_path=str(tmp_path / "vault.toml"))
     coordinator = ConfirmationManager()
     coordinator.default_headless_timeout = 0  # an unanswered prompt never blocks the test
     ex._coordinator = coordinator

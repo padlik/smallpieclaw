@@ -1,8 +1,8 @@
 # Nsjail Shell Backend Setup
 
-nsjail is Google's Linux sandboxing tool, built on kernel namespaces and cgroup v2 (seccomp-bpf filtering is not currently applied by this agent). The agent can use it as a shell backend (`shell_backend = "nsjail"`) to run shell commands inside a kernel-level sandbox.
+nsjail is Google's Linux sandboxing tool, built on kernel namespaces and cgroup v2 (seccomp-bpf filtering is not currently applied by this agent). The agent requires it for every built-in shell call.
 
-nsjail is **Linux-only**. On macOS the agent falls back to the subprocess backend. Minimum supported version: **v2.9** (cgroup v2 support). Recommended version: **v3.6** (latest stable tag).
+nsjail is **Linux-only**. The built-in shell is unavailable on macOS; other tools remain available. There is no host subprocess or PTY fallback. Minimum supported version: **v2.9** (cgroup v2 support). Recommended version: **v3.6** (pinned in the test infrastructure).
 
 ## Prerequisites (all methods)
 
@@ -36,7 +36,7 @@ nsjail is **Linux-only**. On macOS the agent falls back to the subprocess backen
    nsjail --help | head -1
    ```
 
-4. Enable in the agent config:
+4. Configure shell options in the agent config. `shell_backend` may be omitted:
    ```toml
    [agent]
    shell_backend = "nsjail"
@@ -44,7 +44,7 @@ nsjail is **Linux-only**. On macOS the agent falls back to the subprocess backen
    shell_nsjail_memory_mb = 256
    shell_nsjail_pids_max = 64
    shell_nsjail_cpu_percent = 50
-allow_net = false
+   allow_net = false
    ```
 
 5. Verify cgroup v2 delegation is working:
@@ -126,7 +126,7 @@ The VM uses the VZ backend (Apple Virtualization.framework), Ubuntu 26.04 ARM64,
 
 | Field | Default | Description |
 |---|---|---|
-| `shell_backend` | `"subprocess"` | Set to `"nsjail"` to enable sandboxing |
+| `shell_backend` | `"nsjail"` | Only `"nsjail"` is accepted. Remove legacy values or replace them with `"nsjail"` before starting the agent. |
 | `shell_nsjail_confirm_mode` | `"always"` | Confirmation mode: `"always"`, `"adaptive"`, `"never"` |
 | `shell_nsjail_memory_mb` | `256` | Memory limit in MB (cgroup) or `RLIMIT_AS` (rlimits fallback) |
 | `shell_nsjail_pids_max` | `64` | Max PIDs inside the jail (cgroup only) |
@@ -135,11 +135,11 @@ The VM uses the VZ backend (Apple Virtualization.framework), Ubuntu 26.04 ARM64,
 
 ## Confirmation modes
 
-- `"always"` (default): Confirm all dangerous shell patterns. Backward-compatible with the subprocess backend.
+- `"always"` (default): Confirm all dangerous shell patterns.
 - `"adaptive"`: Skip confirmation for `network`-category patterns (`curl|sh`, `wget|sh`, `/dev/tcp`, `nc -e`) when network isolation is active (`allow_net = false`). All other categories (`host_escape`, `project`, `resource`, `policy`) still require confirmation.
 - `"never"`: Skip all confirmation while nsjail is active. **Warning:** RW-mounted host directories such as the project directory and RW trusted dirs are **not** protected by the jail. A command like `rm -rf` on a project path will delete real host files. Use with caution.
 
-When nsjail is inactive (binary missing, non-Linux host), all modes fall back to `"always"`.
+Confirmation cannot override isolation. A call known to be unavailable is refused without a prompt. Legacy PTY dimensions and streaming settings no longer affect shell execution.
 
 ## Trusted directories and XDG state location
 
@@ -161,7 +161,8 @@ Operators who override `XDG_STATE_HOME` (e.g. container deployments) get the new
 
 ## Troubleshooting
 
-- **nsjail binary not found**: The agent logs a warning and falls back to the subprocess backend. Install nsjail or set `shell_backend = "subprocess"`.
+- **Shell unavailable at startup** (`shell_unavailable`): Check the startup warning for the missing prerequisite (Linux, nsjail on the agent's `PATH`, required temp directories, or initialized path policy and configuration builder). Restore it and restart the agent. Startup does not launch a test jail. While unavailable, `shell` and the `shell_env_*` helpers are not offered to the model.
+- **nsjail disappears after startup** (`nsjail_launch_failed`): Restore it on the agent's `PATH` and make a new call. No restart is required, and the failed call is not replayed.
 - **Sandbox launcher could not start** (`nsjail_launch_failed`): The command did not run. The error names the launcher (`nsjail` or `systemd-run`) and reports the OS error. Check that the named launcher is installed and executable by the agent user; for `systemd-run`, also check that the agent has an active systemd user session. Increasing the shell timeout will not fix a launcher start failure.
 - **Recognized sandbox setup failure**: Check `nsjail_launch_mode` (`direct` or `scope`), `exit_code`, and the nsjail messages in `error` or the full-output artifact if one was saved. The agent also logs a summary for the trace without copying the config, command arguments, or environment into that summary.
 - **nsjail config handoff failed** (`nsjail_config_handoff`): The agent could not prepare or pass the anonymous in-memory launch config. Check that the Linux host and runtime allow `memfd_create` and that nsjail can open inherited descriptors through `/proc/self/fd`. Fix the reported problem before retrying. The agent does not create a named launch file or retry a failed config handoff on the host.
@@ -169,7 +170,7 @@ Operators who override `XDG_STATE_HOME` (e.g. container deployments) get the new
 - **Config dump skipped**: The legacy `shell_nsjail_dump_config_on_error` setting is still accepted, but this launcher does not write a dump because it cannot verify that the destination is inaccessible from the jail. Use the nsjail error output to diagnose setup failures. Remove the setting or set it to `false` to silence the warning.
 - **Permission denied on cgroup writes**: cgroup v2 delegation is not set up. The agent falls back to rlimits. For full limits, ensure systemd user delegation is available.
 - **AppArmor blocks user namespaces (Ubuntu 24.04+)**: Apply the sysctl fix shown in Prerequisites.
-- **`clone_newcgroup` fails on old kernels**: Kernel >= 4.6 is required. Upgrade the kernel or use the subprocess backend.
+- **`clone_newcgroup` fails on old kernels**: Kernel >= 4.6 is required. Upgrade the kernel before using the built-in shell.
 
 ## Version compatibility note
 

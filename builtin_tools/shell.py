@@ -1,22 +1,24 @@
-"""Shell built-in tool: subprocess and PTY backends plus artifact logging.
+"""Shell built-in tool: nsjail-isolated execution plus artifact logging.
 
 Handler module: ``ShellTools`` holds a back-reference to the ``BuiltinExecutor``
 façade (``owner``) and reads constructor-time settings (``default_timeout``,
 ``max_output``, ``_data_dir``, ``_state_home``, ``_shell_*``) via it at call
 time. Confirmation is
 staged only through ``owner._requires_confirmation`` (Decision 8 seam
-constraint); no lifecycle logging happens here. The PTY fallback,
-process-group kill, and incremental UTF-8 decode behaviour are preserved
-verbatim. Heavy/optional imports (``select``, ``ptyprocess``) stay
-function-local; the ``builtin_executor`` import is under ``TYPE_CHECKING`` only.
+constraint); no lifecycle logging happens here. Every command runs only
+through a fresh nsjail launch (no host shell, subprocess or PTY fallback); the
+launcher subprocess is started without a shell and receives the SEC-01
+anonymous config descriptor. ``select`` stays function-local; the
+``builtin_executor`` import is under ``TYPE_CHECKING`` only.
 """
 
 from __future__ import annotations
 
 import codecs
 import logging
+import math
 import os
-import re as _re
+import re
 import secrets
 import signal
 import subprocess
@@ -54,16 +56,12 @@ class _SupportsWriteClose(Protocol):
     def close(self) -> None: ...
 
 
-def _spawn(
-    command: str,
-    nsjail_cmd: Optional[list[str]] = None,
-    pass_fds: tuple[int, ...] = (),
-) -> subprocess.Popen:
-    """Start the shell command (or nsjail wrapper) in a new process group.
+def _spawn(nsjail_cmd: list[str], pass_fds: tuple[int, ...] = ()) -> subprocess.Popen:
+    """Start the nsjail launcher argv (never a host shell) in a new process group.
 
-    ``pass_fds`` (nsjail only) lists the anonymous config descriptor; it is the
-    only extra descriptor the child inherits (``close_fds`` stays on), and
-    stdin is left untouched for the command.
+    ``pass_fds`` lists the anonymous config descriptor; it is the only extra
+    descriptor the child inherits (``close_fds`` stays on), and stdin is left
+    untouched for the command.
 
     Returns the ``Popen`` object with stdout/stderr piped.
     """
@@ -72,17 +70,10 @@ def _spawn(
         popen_kwargs["start_new_session"] = True
     else:  # pragma: no cover - Windows-only
         popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-
-    if nsjail_cmd is not None:
-        if pass_fds:
-            popen_kwargs["pass_fds"] = tuple(pass_fds)
-        return subprocess.Popen(
-            nsjail_cmd, shell=False,
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            **popen_kwargs,
-        )
+    if pass_fds:
+        popen_kwargs["pass_fds"] = tuple(pass_fds)
     return subprocess.Popen(
-        command, shell=True,
+        nsjail_cmd, shell=False,
         stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         **popen_kwargs,
     )
@@ -276,10 +267,6 @@ class _StreamAccumulator:
         self._total_err += len(text)
         self._tail_err = (self._tail_err + text)[-self._max_output:]
 
-    def append_output(self, text: str) -> None:
-        """Add merged stdout/stderr text (PTY single-stream) to the rolling tail."""
-        self.append_stdout(text)
-
     def truncated_output(self) -> str:
         """Return the truncated stdout representation."""
         return _truncate_tail(self._tail_out, self._total_out, self._max_output)
@@ -292,57 +279,6 @@ class _StreamAccumulator:
     def total_combined(self) -> int:
         """Combined stdout + stderr character count."""
         return self._total_out + self._total_err
-
-
-def _process_pty_chunk(
-    chunk: str,
-    accumulator: _StreamAccumulator,
-    artifact_log: _ShellArtifactLog,
-    chunk_callback: Optional[Callable[[str], None]],
-    streaming: bool,
-    ansi_re: _re.Pattern[str],
-) -> None:
-    """Normalize and account for one PTY chunk.
-
-    Strips ANSI sequences, updates the rolling tail, writes to the artifact
-    log, and forwards to the streaming callback when enabled.
-    """
-    chunk = chunk.replace('\r\n', '\n').replace('\r', '\n')
-    chunk = ansi_re.sub('', chunk)
-    accumulator.append_output(chunk)
-    artifact_log.write_stdout(chunk)
-    if streaming and chunk_callback is not None:
-        try:
-            chunk_callback(chunk)
-        except Exception:  # noqa: BLE001
-            pass
-
-
-def _drain_pty_output(
-    proc: object,
-    accumulator: _StreamAccumulator,
-    artifact_log: _ShellArtifactLog,
-    chunk_callback: Optional[Callable[[str], None]],
-    streaming: bool,
-    ansi_re: _re.Pattern[str],
-    max_iterations: int = 20,
-) -> None:
-    """Read remaining PTY output after the main select loop exits.
-
-    Bound by ``max_iterations`` and a short per-iteration select timeout so the
-    drain cannot block indefinitely on an escaped descendant.
-    """
-    import select as _select
-
-    for _ in range(max_iterations):
-        try:
-            r, _, _ = _select.select([proc.fd], [], [], 0.05)
-            if not r:
-                break
-            chunk = proc.read(4096)
-            _process_pty_chunk(chunk, accumulator, artifact_log, chunk_callback, streaming, ansi_re)
-        except (EOFError, OSError, ValueError):
-            break
 
 
 def _classify_exit(
@@ -378,6 +314,8 @@ def _classify_exit(
             "suggestion": "Try the command again with a longer timeout.",
         }
     if is_nsjail_error:
+        # An nsjail-style "[E][" line can come from nsjail or from the jailed
+        # command itself; it is not evidence that the command did not run.
         return {
             "success": False,
             "output": output,
@@ -388,8 +326,10 @@ def _classify_exit(
             "error_type": "nsjail_error",
             "recoverable": False,
             "suggestion": (
-                "The nsjail sandbox failed to set up. "
-                "Check kernel namespace permissions, cgroup availability, or nsjail binary."
+                "nsjail or the command reported an error. Whether the command "
+                "started could not be determined, so do not assume it had no "
+                "effect. If nsjail failed to set up the sandbox, check kernel "
+                "namespace permissions, cgroup availability and the nsjail binary."
             ),
         }
 
@@ -448,8 +388,25 @@ def _config_load_failure_result(
     }
 
 
-# Recognized nsjail setup failures after the launcher started (existing
-# classifications only; ambiguous command output is never relabelled).
+def _prep_refusal(step: str, exc: BaseException) -> dict:
+    """Sanitized refusal for a failure preparing the nsjail launch (before any launch)."""
+    logger.error("nsjail: launch preparation failed at %s (%s)", step, type(exc).__name__)
+    return {
+        "success": False,
+        "output": "",
+        "error": f"nsjail launch preparation failed ({type(exc).__name__}); the command was not run.",
+        "exit_code": -1,
+        "error_type": "nsjail_config_handoff",
+        "recoverable": False,
+        "suggestion": (
+            "The sandbox launch could not be prepared, so the command did not run. "
+            "Check the agent log for this trace (log_query), then retry the call."
+        ),
+    }
+
+
+# nsjail failures after the launcher started that get a diagnostics pointer
+# (``nsjail_error`` is ambiguous: it may also be command output).
 _NSJAIL_SETUP_FAILURE_TYPES = frozenset({"nsjail_error", "nsjail_config_handoff"})
 
 
@@ -476,7 +433,7 @@ def _annotate_setup_failure(result: dict, use_scope: bool) -> dict:
             "(log_query) and the nsjail installation."
         )
     logger.warning(
-        "nsjail setup failure: type=%s mode=%s exit=%s stderr=%s artifact=%s",
+        "nsjail reported failure: type=%s mode=%s exit=%s stderr=%s artifact=%s",
         result.get("error_type"), mode, result.get("exit_code"),
         "present" if has_stderr else "empty", "yes" if has_artifact else "no",
     )
@@ -507,13 +464,13 @@ def _launcher_start_failure(nsjail_cmd: list[str], exc: OSError) -> dict:
         suggestion = (
             "The systemd-run scope wrapper could not be started, so the command did "
             "not run. Check that systemd-run is installed and executable and that a "
-            "systemd user session is available, then restart the agent."
+            "systemd user session is available, then retry the call."
         )
     else:
         suggestion = (
             "The nsjail binary could not be started, so the command did not run. "
             "Check that nsjail is installed, on PATH and executable by the agent "
-            "user, then restart the agent."
+            "user, then retry the call."
         )
     return {
         "success": False,
@@ -545,26 +502,139 @@ def _config_handoff_refusal(exc: NsjailConfigHandoffError) -> dict:
     }
 
 
+# Results that establish the command was not started (refused disposition).
+_NOT_STARTED_TYPES = frozenset(
+    {"shell_unavailable", "nsjail_config_handoff", "nsjail_launch_failed"}
+)
+
+
+def _startup_unavailable(reason: str) -> dict:
+    """Refusal for a shell whose startup prerequisites were missing."""
+    detail = f" ({reason})" if reason else ""
+    return {
+        "success": False,
+        "output": "",
+        "error": f"Built-in shell is unavailable: nsjail isolation was not ready at startup{detail}.",
+        "exit_code": -1,
+        "error_type": "shell_unavailable",
+        "recoverable": False,
+        "suggestion": (
+            "The command was not run. Restore the missing prerequisite and restart "
+            "the agent to enable shell; other tools remain available."
+        ),
+    }
+
+
+def _launcher_missing() -> dict:
+    """Refusal for a call made while nsjail is absent from PATH after startup."""
+    return {
+        "success": False,
+        "output": "",
+        "error": "Could not find sandbox launcher nsjail on PATH.",
+        "exit_code": -1,
+        "error_type": "nsjail_launch_failed",
+        "recoverable": False,
+        "suggestion": (
+            "The command was not run. Restore nsjail on PATH, then retry the call; "
+            "no restart is needed."
+        ),
+    }
+
+
+# Largest accepted shell timeout in seconds: INT32_MAX.  It fits every C-level
+# timeout representation the launch path relies on (nsjail ``time_limit``,
+# ``select``/``waitpid`` timeouts) and stays below ``threading.TIMEOUT_MAX``.
+_MAX_TIMEOUT_SECONDS = 2_147_483_647
+
+
+def _parse_timeout(raw: object) -> Optional[int]:
+    """Return the shell timeout in whole seconds, or ``None`` when invalid.
+
+    Accepts integers, integral floats and decimal-integer strings (surrounding
+    whitespace and leading zeros allowed); the result must be between 1 and
+    :data:`_MAX_TIMEOUT_SECONDS`.  Booleans, fractions, non-finite numbers,
+    oversized values and other types are invalid.  Never raises.
+    """
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        value = raw
+    elif isinstance(raw, float):
+        if not math.isfinite(raw) or not raw.is_integer() or abs(raw) > _MAX_TIMEOUT_SECONDS:
+            return None
+        value = int(raw)
+    elif isinstance(raw, str):
+        # Bounded digit count so int() never sees an oversized string.
+        match = re.fullmatch(r"([+-]?)0*(\d{1,10})", raw.strip())
+        if match is None:
+            return None
+        value = int(match.group(1) + match.group(2))
+    else:
+        return None
+    return value if 1 <= value <= _MAX_TIMEOUT_SECONDS else None
+
+
+def _invalid_timeout() -> dict:
+    """Sanitized, actionable refusal for an invalid ``timeout`` argument."""
+    return {
+        "success": False,
+        "output": "",
+        "error": (
+            "Invalid shell argument: timeout must be a positive integer number of "
+            f"seconds, at most {_MAX_TIMEOUT_SECONDS}."
+        ),
+        "exit_code": -1,
+        "error_type": "validation_error",
+        "recoverable": True,
+        "suggestion": (
+            "The command was not run. Retry with timeout as a whole number of "
+            f"seconds from 1 to {_MAX_TIMEOUT_SECONDS}, or omit it to use the default "
+            "(agent.tool_timeout, which must satisfy the same rule)."
+        ),
+    }
+
+
 class ShellTools:
-    """Shell tool handlers (subprocess + PTY) with run-scoped artifact logging."""
+    """Shell tool handlers: every command runs in a fresh nsjail sandbox."""
 
     def __init__(self, owner: BuiltinExecutor) -> None:
         self._owner = owner
 
+    def _isolation_refusal(self) -> Optional[dict]:
+        """Shared execution gate: a refusal when isolation is unavailable, else None.
+
+        Applied before confirmation is staged and again for every run,
+        including approved runs, so no caller can reach a host backend.
+        """
+        owner = self._owner
+        if not owner.shell_startup_ready or owner._nsjail_builder is None:
+            return _startup_unavailable(owner.shell_unavailable_reason)
+        import shutil as _shutil
+
+        if _shutil.which("nsjail") is None:
+            logger.warning("nsjail launcher not found on PATH; refusing this shell call")
+            return _launcher_missing()
+        return None
+
+    def _timeout_of(self, args: dict) -> Optional[int]:
+        """Return the validated timeout for *args* (default when absent), else ``None``."""
+        raw = args["timeout"] if "timeout" in args else self._owner.default_timeout
+        return _parse_timeout(raw)
+
     def _should_confirm(self, category: str) -> bool:
         """Decide whether a dangerous shell pattern requires confirmation.
 
-        Uses ``shell_nsjail_confirm_mode`` and whether nsjail is active:
+        Uses ``shell_nsjail_confirm_mode`` for isolated calls:
         - ``"always"`` (default): confirm all dangerous patterns regardless of category.
         - ``"adaptive"``: skip confirmation for ``network`` category patterns when
           nsjail network isolation is active (``allow_net = false``).
           All other categories (including ``resource``) still confirm.
-        - ``"never"``: skip confirmation for all dangerous patterns when nsjail is active.
+        - ``"never"``: skip confirmation for all dangerous patterns.
 
-        Falls back to ``"always"`` behaviour when nsjail is not active (subprocess
-        fallback) — the sandbox is not present, so all dangerous patterns must confirm.
+        Confirms defensively when isolation was not ready at startup (such calls
+        are refused by the execution gate before reaching this point).
         """
-        if not self._owner._shell_nsjail_active:
+        if not self._owner.shell_startup_ready:
             return True
         mode = self._owner._shell_nsjail_confirm_mode
         if mode == "never":
@@ -580,12 +650,18 @@ class ShellTools:
     def _exec_shell(self, args: dict, caller_depth: int = 0, caller_tag: str = "",
                     chunk_callback: Optional[Callable[[str], None]] = None,
                     scheduled: bool = False) -> dict:
+        """Gate, optionally stage confirmation, then run the command in nsjail."""
         command = str(args.get("command", "")).strip()
         if not command:
             return with_execution(
                 {"success": False, "output": "", "error": "No command provided.", "exit_code": -1},
                 "refused",
             )
+        refusal = self._isolation_refusal()
+        if refusal is not None:
+            return with_execution(refusal, "refused")
+        if self._timeout_of(args) is None:
+            return with_execution(_invalid_timeout(), "refused")
 
         dangerous, reason, category = _is_dangerous_shell(command)
         if dangerous and self._should_confirm(category):
@@ -599,25 +675,26 @@ class ShellTools:
 
     def _run_shell(self, args: dict, caller_tag: str = "",
                    chunk_callback: Optional[Callable[[str], None]] = None) -> dict:
-        """Dispatch to the configured shell backend (subprocess, pty, or nsjail)."""
+        """Run the command in a fresh nsjail sandbox after the shared execution gate.
+
+        Also the post-approval runner. ``chunk_callback`` is accepted for
+        interface compatibility; isolated output is not streamed.
+        """
         if not str(args.get("command", "")).strip():
             return with_execution(
                 {"success": False, "output": "", "error": "No command provided.", "exit_code": -1},
                 "refused",
             )
-        if self._owner._shell_backend == "nsjail" and self._owner._shell_nsjail_active:
-            result = self._run_shell_nsjail(args, caller_tag=caller_tag)
-        elif self._owner._shell_backend == "pty" and sys.platform != "win32":
-            result = self._run_shell_pty(args, caller_tag=caller_tag, chunk_callback=chunk_callback)
-        else:
-            result = self._run_shell_subprocess(args, caller_tag=caller_tag)
-        # A sandbox setup failure means the command never ran.
-        disposition = (
-            "refused"
-            if result.get("error_type")
-            in ("nsjail_error", "nsjail_config_handoff", "nsjail_launch_failed")
-            else "executed"
-        )
+        refusal = self._isolation_refusal()
+        if refusal is not None:
+            return with_execution(refusal, "refused")
+        timeout = self._timeout_of(args)
+        if timeout is None:
+            return with_execution(_invalid_timeout(), "refused")
+        args = {**args, "timeout": timeout}
+        result = self._run_shell_nsjail(args, caller_tag=caller_tag)
+        # Only established non-starts are refusals; anything else may have run.
+        disposition = "refused" if result.get("error_type") in _NOT_STARTED_TYPES else "executed"
         return with_execution(result, disposition)
 
     def _open_shell_log(self, caller_tag: str = "", conv_id: str = "") -> tuple[Optional[_SupportsWriteClose], Optional[str]]:
@@ -765,7 +842,7 @@ class ShellTools:
 
         Renders the per-call config in memory via ``NsjailConfigBuilder``,
         places it in a fresh anonymous descriptor owned by this call, and
-        delegates to ``_run_shell_subprocess`` with ``--config
+        delegates to ``_run_launcher`` with ``--config
         /proc/self/fd/N`` and that descriptor as the only extra inherited fd
         (reusing the same select() loop, output truncation, artifact logging,
         and error classification).  The descriptor is closed in a ``finally``
@@ -775,27 +852,22 @@ class ShellTools:
         destination can be positively proven host-only, so the dump is
         skipped with a warning (fail closed).  The descriptor is never reopened.
 
-        Falls back to ``_run_shell_subprocess`` if the nsjail binary is not
-        found at runtime (e.g. binary removed after startup).
+        Never falls back to host execution: callers pass the shared
+        execution gate first, and a missing builder is refused here.
         """
-        import shutil as _shutil
-
-        if _shutil.which("nsjail") is None:
-            logger.warning("nsjail binary not found at runtime — falling back to subprocess")
-            self._owner._shell_nsjail_active = False
-            return self._run_shell_subprocess(args, caller_tag=caller_tag)
-
         builder = self._owner._nsjail_builder
         if builder is None:
-            logger.warning("nsjail builder not initialised — falling back to subprocess")
-            return self._run_shell_subprocess(args, caller_tag=caller_tag)
+            return _startup_unavailable(self._owner.shell_unavailable_reason)
 
         conv_id = self._owner.conversation_id or "default"
         command = str(args.get("command", "")).strip()
         timeout = int(args.get("timeout", self._owner.default_timeout))
         with self._owner._shell_env_lock:
             env_snapshot = dict(self._owner._shell_env)
-        launch = builder.render(command, timeout, shell_env=env_snapshot)
+        try:
+            launch = builder.render(command, timeout, shell_env=env_snapshot)
+        except Exception as exc:  # noqa: BLE001 - prelaunch only; reported sanitized
+            return _prep_refusal("render", exc)
         try:
             config_fd = open_config_fd(launch.config_text)
         except NsjailConfigHandoffError as exc:
@@ -804,9 +876,12 @@ class ShellTools:
             return _config_handoff_refusal(exc)
 
         try:
-            nsjail_cmd = launch.argv(config_fd)
-            result = self._run_shell_subprocess(
-                args, caller_tag=caller_tag, nsjail_cmd=nsjail_cmd,
+            try:
+                nsjail_cmd = launch.argv(config_fd)
+            except Exception as exc:  # noqa: BLE001 - prelaunch only; reported sanitized
+                return _prep_refusal("argv", exc)
+            result = self._run_launcher(
+                args, nsjail_cmd=nsjail_cmd, caller_tag=caller_tag,
                 conv_id=conv_id, pass_fds=(config_fd,),
                 config_path=f"/proc/self/fd/{config_fd}",
             )
@@ -832,14 +907,18 @@ class ShellTools:
             except OSError as exc:
                 logger.warning("nsjail: failed to close config descriptor %d: %s", config_fd, exc)
 
-    def _run_shell_subprocess(self, args: dict, caller_tag: str = "",
-                              nsjail_cmd: Optional[list[str]] = None,
-                              conv_id: str = "",
-                              pass_fds: tuple[int, ...] = (),
-                              config_path: str = "") -> dict:
+    def _run_launcher(self, args: dict, nsjail_cmd: list[str], *, caller_tag: str = "",
+                      conv_id: str = "",
+                      pass_fds: tuple[int, ...] = (),
+                      config_path: str = "") -> dict:
+        """Run the nsjail launcher argv and classify its outcome.
+
+        The command text reaches the sandbox only through the rendered config;
+        it is never interpreted by a host shell.
+        """
         command = str(args.get("command", "")).strip()
         timeout = int(args.get("timeout", self._owner.default_timeout))
-        logger.info("Built-in shell (subprocess) executing: %s", command[:120])
+        logger.info("Built-in shell (nsjail) executing: %s", command[:120])
         _start = time.monotonic()
 
         # Open artifact log for incremental writing; kept only if output is large.
@@ -848,27 +927,10 @@ class ShellTools:
         accumulator = _StreamAccumulator(self._owner.max_output)
 
         try:
-            proc = _spawn(command, nsjail_cmd=nsjail_cmd, pass_fds=pass_fds)
+            proc = _spawn(nsjail_cmd, pass_fds=pass_fds)
         except OSError as exc:
             artifact_log.disable()
-            if nsjail_cmd is not None:
-                return _launcher_start_failure(nsjail_cmd, exc)
-            err_text = str(exc)
-            error_type = "command_not_found" if "No such file or directory" in err_text else "tool_timeout"
-            suggestion = (
-                "Check the command name or install the missing executable."
-                if error_type == "command_not_found"
-                else "Try the command again with a longer timeout."
-            )
-            return {
-                "success": False,
-                "output": "",
-                "error": err_text,
-                "exit_code": -1,
-                "error_type": error_type,
-                "recoverable": error_type == "tool_timeout",
-                "suggestion": suggestion,
-            }
+            return _launcher_start_failure(nsjail_cmd, exc)
 
         def _append_stdout(text: str) -> None:
             accumulator.append_stdout(text)
@@ -876,10 +938,7 @@ class ShellTools:
 
         # Startup state is tracked on the raw stream, independently of the
         # rolling output buffer and truncation.
-        tracker = (
-            ConfigLoadTracker(config_path)
-            if nsjail_cmd is not None and config_path else None
-        )
+        tracker = ConfigLoadTracker(config_path) if config_path else None
 
         def _append_stderr(text: str) -> None:
             if tracker is not None:
@@ -926,8 +985,7 @@ class ShellTools:
         )
         # Detect nsjail-own failures before any stderr→output promotion.
         is_nsjail_error = (
-            nsjail_cmd is not None
-            and not timed_out
+            not timed_out
             and returncode != 0
             and "[E][" in error
         )
@@ -953,117 +1011,4 @@ class ShellTools:
         return _classify_exit(
             returncode, output, error, elapsed_ms, full_log_path,
             timed_out=timed_out, timeout=timeout, is_nsjail_error=is_nsjail_error,
-        )
-
-    def _run_shell_pty(self, args: dict, caller_tag: str = "",
-                       chunk_callback: Optional[Callable[[str], None]] = None) -> dict:
-        """Run shell command inside a pseudo-terminal.
-
-        Gives the child process a real TTY so isatty()==True, enabling:
-        - line-buffered (real-time) output instead of 64 KB block buffering
-        - ANSI colour codes from tools like git, pytest, npm
-        - progress indicators that detect a terminal
-        stdout and stderr are merged by the PTY line discipline (chronological
-        order preserved).  Falls back to subprocess on import error.
-
-        When chunk_callback is provided and self._owner._shell_streaming is True, each
-        decoded text chunk is forwarded to the callback as it arrives.
-        """
-        conv_id = self._owner.conversation_id or "default"
-        command = str(args.get("command", "")).strip()
-        timeout = int(args.get("timeout", self._owner.default_timeout))
-        logger.info("Built-in shell (pty) executing: %s", command[:120])
-        streaming = self._owner._shell_streaming and chunk_callback is not None
-
-        try:
-            from ptyprocess import PtyProcessUnicode  # type: ignore[import]
-        except ImportError:
-            logger.warning("ptyprocess not available, falling back to subprocess")
-            return self._run_shell_subprocess(args, caller_tag=caller_tag)
-
-        import select as _select
-        _ANSI_RE = _re.compile(r'\x1b\[[0-9;]*[mGKHF]|\x1b\].*?\x07')
-
-        try:
-            proc = PtyProcessUnicode.spawn(
-                ['/bin/sh', '-c', command],
-                dimensions=(self._owner._shell_pty_rows, self._owner._shell_pty_cols),
-                echo=False,
-            )
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("PTY spawn failed (%s), falling back to subprocess", exc)
-            return self._run_shell_subprocess(args, caller_tag=caller_tag)
-
-        import time as _time
-        timed_out = False
-        _start = _time.monotonic()
-        deadline = _start + timeout
-
-        accumulator = _StreamAccumulator(self._owner.max_output)
-        _log_fh, _artifact_path = self._open_shell_log(caller_tag, conv_id=conv_id)
-        artifact_log = _ShellArtifactLog(_log_fh, _artifact_path, self._owner.max_output)
-
-        try:
-            while proc.isalive():
-                remaining = deadline - _time.monotonic()
-                if remaining <= 0:
-                    timed_out = True
-                    break
-                try:
-                    ready, _, _ = _select.select([proc.fd], [], [], min(remaining, 0.25))
-                except (OSError, ValueError):
-                    break
-                if not ready:
-                    continue
-                try:
-                    chunk = proc.read(4096)
-                except EOFError:
-                    break
-                _process_pty_chunk(
-                    chunk, accumulator, artifact_log,
-                    chunk_callback, streaming, _ANSI_RE,
-                )
-
-            # Drain remaining output after loop
-            if not timed_out:
-                _drain_pty_output(
-                    proc, accumulator, artifact_log,
-                    chunk_callback, streaming, _ANSI_RE,
-                )
-        finally:
-            if timed_out:
-                # On POSIX, signal the PTY child's process group so background
-                # children that ignore SIGHUP also get terminated.
-                if sys.platform != "win32":
-                    try:
-                        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-                    except (OSError, ProcessLookupError):
-                        pass
-                proc.terminate(force=True)
-            proc.close(force=False)
-
-        elapsed_ms = (_time.monotonic() - _start) * 1000.0
-        total_chars = accumulator.total_combined
-        full_log_path = artifact_log.finalize(self, total_chars, caller_tag)
-
-        output = accumulator.truncated_output()
-        if full_log_path:
-            output = output + f"\n[full output saved to: {full_log_path} — use file_read to view it]"
-
-        exit_code = proc.exitstatus if not timed_out else -1
-        # exitstatus is None if signalled; treat as failure
-        if exit_code is None:
-            exit_code = -1
-        logger.info(
-            "Built-in shell (pty) exit=%s combined=%d chars in %.0fms",
-            exit_code, total_chars, elapsed_ms,
-        )
-
-        # PTY merges stderr into stdout, so pass the merged output as both
-        # output and the classification error source.  _classify_exit handles
-        # the success/error field split and timeout path uniformly with the
-        # subprocess backend.
-        return _classify_exit(
-            exit_code, output, output if (exit_code != 0 and not timed_out) else "", elapsed_ms, full_log_path,
-            timed_out=timed_out, timeout=timeout, is_nsjail_error=False,
         )

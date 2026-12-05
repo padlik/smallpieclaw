@@ -53,3 +53,24 @@ None. The revised spec deltas are frozen.
 
 - OpenSpec 2.1 requires scenario names to survive `MODIFIED` deltas. Explicitly retired and replaced the two affected requirements instead of retaining obsolete fallback scenario names.
 - Split replacement requirements by behavior to pass strict validation. The reviewer confirmed that the approved scope and behavior were preserved.
+
+## specs Round 3 — 2026-12-04
+
+### Outstanding
+
+None. The revised timeout contract is frozen.
+
+### Addressed
+
+- The timeout scenario now distinguishes host watchdog expiry from launcher status `137`; nsjail's own time limit remains in place. The reviewer confirmed consistency with the frozen proposal and design.
+- The requirement expressly prohibits claiming non-execution on timeout and shell-tool replay; the reviewer noted optional scenario-level repetition.
+
+## tasks Round 2 — 2026-12-04
+
+### Outstanding
+
+None. The revised task 2.3 passed review.
+
+### Addressed
+
+- Task 2.3 now names the watchdog result and `137` passthrough explicitly, while preserving nsjail's per-call time limit. The reviewer traced the behavior to existing source and tests; timeout disposition and lack of replay were confirmed by source inspection.

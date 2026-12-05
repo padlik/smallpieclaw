@@ -188,39 +188,18 @@ scheduled_max_iterations = 100
 step_notify_interval = 30
 # Warn in chat when a sub-agent has been running longer than this many minutes. 0 = disabled.
 long_run_warn_minutes = 30
-# Shell execution backend.
-#   "subprocess" (default) — cross-platform, fully buffered. Safe and simple.
-#   "pty"                  — POSIX only (Linux/macOS). Spawns the child inside a
-#                            pseudo-terminal so it sees isatty()=True. This enables
-#                            line-buffered output, ANSI colours, progress bars, and
-#                            commands that require a controlling terminal (e.g. pytest
-#                            live progress, git colours, npm spinners). Recommended
-#                            for sophisticated multi-step scripts.
-#                            Requires: ptyprocess>=0.7.0 (usually already installed).
-#   "nsjail"               — Linux only. Runs shell commands inside a kernel-level
-#                            sandbox (mount/PID/net/user/IPC/UTS/cgroup namespaces +
-#                            cgroup v2 resource limits). Confines blast radius to the
-#                            project directory and explicitly trusted RW directories.
-#                            See docs/nsjail-setup.md for installation and prerequisites.
-#                            Falls back to "subprocess" on macOS or if the nsjail
-#                            binary is missing.
-# shell_backend = "subprocess"
-# Terminal dimensions reported to child processes in PTY mode.
-# Wider columns prevent spurious line-wrapping in captured text.
-# shell_pty_cols = 220
-# shell_pty_rows = 50
-# Stream live shell output to the progress panel chunk-by-chunk.
-# Requires shell_backend = "pty".  Updates are debounced at the panel's
-# 1.5 s edit interval so Telegram rate limits are not hit.
-# shell_streaming = false
+# Shell requires nsjail on Linux. Omit shell_backend or set it to "nsjail";
+# any other value prevents startup. Host subprocess and PTY modes are removed.
+# If shell is unavailable at startup, fix the prerequisite and restart.
+# After successful startup, fix a per-call launch failure and retry the call.
+# See docs/nsjail-setup.md.
+# shell_backend = "nsjail"
 #
 # nsjail shell backend — confirmation gate and resource limits.
-# Only take effect when shell_backend = "nsjail". When nsjail is inactive
-# (binary missing or non-Linux host), all modes fall back to "always".
+# Confirmation applies only to eligible isolated calls.
 #
 # shell_nsjail_confirm_mode — confirmation gate for dangerous shell patterns:
-#   "always"   (default) — confirm all dangerous patterns. Backward-compatible
-#                          with the subprocess backend.
+#   "always"   (default) — confirm all dangerous patterns.
 #   "adaptive"           — skip confirmation for "network"-category patterns
 #                          (curl|sh, wget|sh, /dev/tcp, nc -e) when network
 #                          isolation is active (allow_net = false).

@@ -141,7 +141,7 @@ def _record(agent_id: str, status: str = "done"):
 
 
 @pytest.fixture
-def world(make_builtin_executor, tmp_path):
+def world(make_builtin_executor, jailed_executor, tmp_path):
     policy = _make_policy(str(tmp_path))
     memory = MemoryStore(str(tmp_path / "memory.json"))
     scheduler = MagicMock()
@@ -153,7 +153,7 @@ def world(make_builtin_executor, tmp_path):
     )
     monitor = MagicMock()
     monitor.read.return_value = snapshot
-    full = make_builtin_executor(
+    full = jailed_executor(
         path_policy=policy, memory=memory, scheduler=scheduler,
         context_monitor=monitor, log_store_path=str(tmp_path / "missing.sqlite"),
         vault_path=str(tmp_path / "vault.toml"),
@@ -531,7 +531,7 @@ def _first_tool_state(world, action, confirm=None):
 class TestLoopDispositionThroughRealExecutor:
     def test_mocked_nonzero_exit_is_an_executed_disposition(self, world):
         failed = {"success": False, "output": "", "error": "exit 2", "exit_code": 2}
-        with patch.object(world.full._shell, "_run_shell_subprocess", return_value=failed):
+        with patch.object(world.full._shell, "_run_launcher", return_value=failed):
             result, traces, _ = _run(world, [_SHELL % "false", _FINISH])
         assert result == "done"
         assert [t.execution_disposition for t in traces] == ["executed"]
@@ -539,17 +539,17 @@ class TestLoopDispositionThroughRealExecutor:
     def test_three_identical_empty_command_refusals_abort_before_finish(self, world):
         # The existing doom-loop policy aborts on the 3rd identical failure, so
         # the trailing finish is never consumed and no step is executed.
-        with patch.object(world.full._shell, "_run_shell_subprocess") as subprocess_run:
+        with patch.object(world.full._shell, "_run_launcher") as launcher_run:
             result, traces, llm = _run(world, [_SHELL % ""] * 3 + [_FINISH])
-        subprocess_run.assert_not_called()
+        launcher_run.assert_not_called()
         assert result != "done"
         assert [t.execution_disposition for t in traces] == ["refused"] * 3
         assert len(llm.calls) == 3
 
     def test_fewer_than_three_empty_command_refusals_then_valid_finish_completes(self, world):
-        with patch.object(world.full._shell, "_run_shell_subprocess") as subprocess_run:
+        with patch.object(world.full._shell, "_run_launcher") as launcher_run:
             result, traces, llm = _run(world, [_SHELL % ""] * 2 + [_FINISH])
-        subprocess_run.assert_not_called()
+        launcher_run.assert_not_called()
         assert result == "done" and len(llm.calls) == 3  # completion only after the finish turn
         assert [t.execution_disposition for t in traces] == ["refused", "refused"]
 
@@ -1162,7 +1162,7 @@ class TestPersistenceExceptionsAreNotUsableOutcomes:
         ctx.builtin_executor = world.full
         state = react_loop._LoopState(messages=[], goal_idx=0, max_steps=10)
         action = {"action": "tool", "tool": "shell", "args": {"command": "false"}}
-        with patch.object(world.full._shell, "_run_shell_subprocess", return_value=failed) as run:
+        with patch.object(world.full._shell, "_run_launcher", return_value=failed) as run:
             react_loop._dispatch_action(
                 ctx, action, MagicMock(), state, "goal", time.time(), lambda _m: None,
             )

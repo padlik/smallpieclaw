@@ -11,7 +11,12 @@ import logging
 from dataclasses import replace as dataclass_replace
 from typing import TYPE_CHECKING, Any, Awaitable, Callable
 
-from builtin_tools.schemas import build_tool_definitions, builtin_tool_names
+from builtin_tools.schemas import (
+    build_tool_definitions,
+    builtin_tool_names,
+    unavailable_builtin_names,
+    without_hidden_builtins,
+)
 from context_monitor import group_tool_defs_by_server
 from telegram import Update
 from telegram.constants import ParseMode
@@ -142,14 +147,17 @@ def _refresh_tool_defs_snapshot(iface: "TelegramInterface") -> None:
     # clobbered by this is_live=False snapshot. This is benign and self-healing
     # — the ReAct loop republishes a live snapshot every step.
     builtin_names = builtin_tool_names()
+    # Same availability filtering as the native tool offer (react_loop): a
+    # startup-unavailable shell is not counted as an offered definition.
+    hidden = unavailable_builtin_names(getattr(iface.agent, "builtin_executor", None))
     fresh = group_tool_defs_by_server(
-        build_tool_definitions(iface.mcp_manager),
+        without_hidden_builtins(build_tool_definitions(iface.mcp_manager), hidden),
         iface.tool_registry,
         iface.mcp_manager,
         builtin_names,
     )
-    # NOTE: The refresh uses the full tool set from build_tool_definitions, not
-    # a per-run filtered subset like ctx._tool_defs in the ReAct loop. The
+    # NOTE: The refresh uses the availability-filtered tool set, not a per-run
+    # filtered subset like ctx._tool_defs in the ReAct loop. The
     # is_live=False marker flags this snapshot as approximate.
     fresh_tokens = sum(fresh.values())
     updated = dataclass_replace(
