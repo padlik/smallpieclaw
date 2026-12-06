@@ -23,6 +23,13 @@ from checkpoint_store import (
     startup_checkpoint_notice,
 )
 from telegram_commands import cmd_resume
+from tests.telegram_runner_helpers import (
+    RESUME_BUSY,
+    drain_flush_tasks,
+    make_ctx,
+    make_real_iface,
+    make_update,
+)
 
 
 def _checkpoint(trace: str, goal: str, created: str, *, retryable: bool | None = True,
@@ -115,9 +122,8 @@ def test_controller_still_resumes_legacy_checkpoint_with_retryable_true(tmp_path
 def _iface(store: CheckpointStore, *, busy: bool = False) -> MagicMock:
     iface = MagicMock()
     iface._is_authorized.return_value = True
-    iface._get_agent_lock.return_value.locked.return_value = busy
+    iface._session_busy.return_value = busy
     iface.agent.checkpoint_store = store
-    iface._pending_resume = {}
     iface._run_agent_task = AsyncMock()
     return iface
 
@@ -165,7 +171,7 @@ async def test_resume_n_selects_from_the_filtered_list_and_leaves_ineligible_fil
     iface = _iface(store)
     update, ctx = _update(["2"])
     await cmd_resume(iface, update, ctx)
-    assert iface._pending_resume == {7: "r-cccc0003"}
+    assert iface._run_agent_task.call_args.kwargs["resume_from"] == "r-cccc0003"
     assert path_b.read_bytes() == before
 
 
@@ -174,8 +180,10 @@ async def test_resume_announces_goal_with_step_over_max(tmp_path):
     store = CheckpointStore(str(tmp_path))
     _write(store, _checkpoint("r-aaaa0001", "goal A", "2026-08-03T00:00:00Z"))
     update, ctx = _update()
-    await cmd_resume(_iface(store), update, ctx)
-    assert _texts(update) == ["💾 Resuming: goal A (step 2/8)"]
+    iface = _iface(store)
+    await cmd_resume(iface, update, ctx)
+    assert _texts(update) == []  # announced by the runner after admission
+    assert iface._run_agent_task.call_args.kwargs["announcement"] == "💾 Resuming: goal A (step 2/8)"
 
 
 @pytest.mark.asyncio
@@ -203,9 +211,7 @@ async def test_resume_while_busy_is_rejected(mixed_store):
     store, _ = mixed_store
     update, ctx = _update()
     await cmd_resume(_iface(store, busy=True), update, ctx)
-    assert _texts(update) == [
-        "⚠️ Agent is currently running. Wait for it to finish or /stop it first."
-    ]
+    assert _texts(update) == [RESUME_BUSY]
 
 
 @pytest.mark.asyncio
@@ -313,7 +319,87 @@ async def test_abandoned_checkpoint_is_offered_by_resume_without_new_controls(tm
     iface = _iface(store)
     update, ctx = _update()
     await cmd_resume(iface, update, ctx)
-    (text,) = _texts(update)
-    assert text.startswith("💾 Resuming: list files (step ")
-    assert iface._pending_resume == {7: "r-interactive1"}
+    call = iface._run_agent_task.call_args
+    assert call.kwargs["announcement"].startswith("💾 Resuming: list files (step ")
+    assert call.kwargs["resume_from"] == "r-interactive1"
     assert not any("reply_markup" in call.kwargs for call in update.effective_message.reply_text.call_args_list)
+
+
+# ---------------------------------------------------------------------------
+# Pre-dispatch failures and vanished checkpoints (fix-resume-admission 1.1)
+# Real runner and real CheckpointStore; only Telegram network objects mocked.
+# ---------------------------------------------------------------------------
+
+def _real_runner(store: CheckpointStore, handler):
+    iface = make_real_iface()
+    iface.agent = MagicMock()
+    iface.agent.checkpoint_store = store
+    iface.agent_handler = handler
+    return iface
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failing_prefix", ["💾 Resuming", "🔄 Processing"])
+async def test_failed_pre_dispatch_reply_releases_without_dispatch(tmp_path, failing_prefix):
+    store = CheckpointStore(str(tmp_path))
+    path = _write(store, _checkpoint("r-aaaa0001", "goal A", "2026-08-03T00:00:00Z"))
+    before = path.read_bytes()
+    handler = MagicMock(return_value="done")
+    iface = _real_runner(store, handler)
+    update = make_update(user_id=42)
+
+    async def reply(text, *args, **kwargs):
+        if text.startswith(failing_prefix):
+            raise RuntimeError("telegram send failed")
+        return MagicMock(edit_text=AsyncMock())
+
+    update.effective_message.reply_text = AsyncMock(side_effect=reply)
+    ctx = make_ctx()
+    await cmd_resume(iface, update, ctx)
+
+    handler.assert_not_called()
+    assert path.read_bytes() == before
+    assert not iface._session_gate.locked()
+    assert iface._active_turns == 0
+    await iface._run_agent_task(make_update(user_id=42), make_ctx(), "fresh")
+    handler.assert_called_once()
+    assert handler.call_args.kwargs["resume_from"] is None
+    assert path.read_bytes() == before
+    await drain_flush_tasks(iface)
+
+
+@pytest.mark.asyncio
+async def test_vanished_checkpoint_shows_fixed_refusal_without_fresh_run(
+    tmp_path, make_agent_controller,
+):
+    store = CheckpointStore(str(tmp_path))
+    path = _write(store, _checkpoint("r-aaaa0001", "goal A", "2026-08-03T00:00:00Z"))
+    llm = MagicMock()
+    llm.llm_cfg = {"id": "canonical-test-id", "model": "fixture"}
+    controller = make_agent_controller(llm=llm, checkpoint_store=store)
+
+    def handler(_uid, text, _progress, **kwargs):
+        # Mirrors main.py's agent_handler for Telegram root and /resume runs.
+        return controller.run(
+            text, resume_from=kwargs["resume_from"], checkpoint_recovery_eligible=True,
+        )
+
+    iface = _real_runner(store, handler)
+    update = make_update(user_id=42)
+    sent: list[str] = []
+
+    async def reply(text, *args, **kwargs):
+        sent.append(text)
+        if text.startswith("🔄 Processing"):
+            path.unlink()  # vanishes after admission, before the controller loads it
+        return MagicMock(edit_text=AsyncMock())
+
+    update.effective_message.reply_text = AsyncMock(side_effect=reply)
+    iface._send_safe = AsyncMock(side_effect=lambda _m, chunk: sent.append(chunk))
+    ctx = make_ctx()
+    with patch("agent_controller.react_loop") as loop:
+        await cmd_resume(iface, update, ctx)
+    loop.assert_not_called()
+    assert any(t.startswith("❌ Cannot resume checkpoint") for t in sent), sent
+    assert not any(t.startswith("❌ Error:") for t in sent)
+    await drain_flush_tasks(iface)

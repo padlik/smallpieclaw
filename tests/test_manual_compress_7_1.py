@@ -38,6 +38,7 @@ from model_registry import (
     ProviderState,
 )
 from tests.model_stores import ModelStores
+from tests.telegram_runner_helpers import bind_session_admission
 from telegram_commands import cmd_compress
 
 AGENT = AgentConfig(ctx_max_tokens=4096, max_retries=1, retry_delay=0)
@@ -157,10 +158,9 @@ def test_success_publishes_single_entry_and_leaves_working_memory(rig, tmp_path)
 def _command_inputs(rig: _Rig):
     iface = MagicMock()
     iface._is_authorized.return_value = True
-    iface._get_agent_lock.return_value = asyncio.Lock()
+    bind_session_admission(iface)
     iface.agent_compress_fn = rig.controller.compress_context
     iface._safe_edit = AsyncMock()
-    iface._offer_pending_deferred_prompt = AsyncMock()
     update = MagicMock(
         effective_user=MagicMock(id=42),
         effective_message=MagicMock(reply_text=AsyncMock(return_value=MagicMock())),
@@ -174,7 +174,7 @@ async def test_busy_command_lock_refuses_before_any_summary_call_or_history_chan
     history = copy.deepcopy(rig.short_term.get_messages())
     summary_text = rig.working.to_summary_text()
     iface, update, ctx = _command_inputs(rig)
-    lock = iface._get_agent_lock(42)
+    lock = iface._session_gate
 
     async with lock:
         # A missing guard would wait on the held lock forever; bound it so that fails.
@@ -199,4 +199,4 @@ async def test_idle_command_runs_real_controller_once_and_releases_lock(rig, mon
     assert len(rig.requests) == 1
     assert len(rig.short_term.get_messages()) == 1
     assert iface._safe_edit.await_args.args[1].startswith("✅ Context compressed.")
-    assert not iface._get_agent_lock(42).locked()
+    assert not iface._session_gate.locked()

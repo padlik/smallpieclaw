@@ -9,7 +9,6 @@ compaction of a later run.
 
 from __future__ import annotations
 
-import asyncio
 import copy
 import dataclasses
 import json
@@ -28,6 +27,7 @@ from config_schema import ProviderConfig
 from memory_store import ShortTermMemory
 from model_registry import CatalogDocument, ModelMetadata, ModelRecord, ProviderState
 from tests.model_stores import ModelStores
+from tests.telegram_runner_helpers import bind_session_admission
 from telegram_commands import cmd_compress
 from tests.test_main_run_admission import _Memory, _NullToolIndex
 from tests import test_manual_compress_7_2 as base
@@ -507,10 +507,9 @@ async def test_real_ollama_malformed_reply_through_real_cmd_compress_never_escap
     before = world.state()
     iface = MagicMock()
     iface._is_authorized.return_value = True
-    iface._get_agent_lock.return_value = asyncio.Lock()
+    bind_session_admission(iface)
     iface.agent_compress_fn = world.controller.compress_context
     iface._safe_edit = AsyncMock()
-    iface._offer_pending_deferred_prompt = AsyncMock()
     update = MagicMock(
         effective_user=MagicMock(id=42),
         effective_message=MagicMock(reply_text=AsyncMock(return_value=MagicMock())),

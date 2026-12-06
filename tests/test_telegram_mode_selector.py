@@ -38,8 +38,7 @@ def _make_iface(mode: str | None = None):
     Args:
         mode: When provided, seeds ``config["agent"]["mode"]``.
     """
-    from telegram_interface import TelegramInterface
-    import time
+    from tests.telegram_runner_helpers import make_real_iface
 
     config: dict = {
         "telegram": {
@@ -51,31 +50,8 @@ def _make_iface(mode: str | None = None):
     if mode is not None:
         config["agent"] = {"mode": mode}
 
-    iface = TelegramInterface.__new__(TelegramInterface)
+    iface = make_real_iface()
     iface._config = config
-    iface.token = "fake:token"
-    iface.security_mode = "allowlist"
-    iface.allowed_ids = {42}
-    iface.agent_handler = MagicMock(return_value="done")
-    iface.agent_reset_fn = None
-    iface.agent_compress_fn = None
-    iface.agent = None
-    iface.scheduler = None
-    iface.tool_registry = None
-    iface.llm_client = None
-    iface._tool_index = None
-    iface.skill_registry = None
-    iface._usage_registry = None
-    iface.mcp_manager = None
-    iface._downloads_dir = "/tmp"
-    iface._start_time = time.time()
-    iface._pending_pairs = {}
-    iface._agent_locks = {}
-    iface._deferred_messages = {}
-    iface._current_deferred_token = {}
-    iface._verbose = False
-    iface._app = None
-    iface._loop = None
     return iface
 
 

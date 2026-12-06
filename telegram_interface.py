@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import dataclasses
 import enum
 import html
@@ -22,12 +23,13 @@ from collections import deque
 from dataclasses import dataclass
 from functools import partial
 from concurrent.futures import Future
-from typing import Callable, Optional
+from typing import AsyncIterator, Callable, Optional
 
 import httpx
 
 from model_registry import ModelRegistryError
 from trace_context import new_trace_id
+from turn_completion import await_to_completion
 
 from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ChatAction, ParseMode
@@ -53,7 +55,7 @@ from telegram_commands import (
     cmd_verbose, cmd_jobs, cmd_agents, cmd_prompts, cmd_tools, cmd_skills,
     cmd_reindex, cmd_pair, cmd_unpair, cmd_myid,
     cmd_show_ctx, cmd_show_env, cmd_memory, cmd_models, cmd_effort, cmd_mode,
-    cmd_resume, cmd_context,
+    cmd_resume, cmd_context, RESUME_BUSY_TEXT,
 )
 from telegram_mcp_commands import cmd_mcp
 from telegram_callbacks import (
@@ -135,9 +137,7 @@ class _ProgressPanel:
     """Scrolling step-log panel for a single agent run.
 
     Owns step accumulation, message classification, edit throttling and the
-    progress callback used by the agent runtime.  All mutable state that used
-    to be threaded through list-cell closures inside
-    `_run_agent_task_locked` now lives on this instance.
+    progress callback used by the agent runtime for one ``_complete_turn``.
     """
 
     _MIN_EDIT_INTERVAL: float = 1.5
@@ -506,26 +506,26 @@ class TelegramInterface:
         # Pairing state: {token: (issuer_user_id, monotonic_expiry)}
         self._pending_pairs: dict[str, tuple[int, float]] = {}
 
-        # Per-user interactive agent lock + deferred-message state.
-        # At most one interactive agent run per user at a time.  If a second
-        # message arrives while the lock is held, it is stored here (replacing
-        # any earlier pending item) and the operator is offered Run / Discard
-        # controls once the current task finishes.
-        self._agent_locks: dict[int, asyncio.Lock] = {}
+        # One interactive session gate shared by every authorized alias: at
+        # most one operator turn, /reset or /compress runs at a time.  /stop,
+        # confirmation callbacks and scheduled runs never take it.  A message
+        # arriving while it is held is deferred per sender (replacing that
+        # sender's earlier pending item) and offered Run / Discard afterwards.
+        self._session_gate = asyncio.Lock()
         # Deferred messages are keyed by a per-message token (not user_id) so
         # that each Run/Discard button targets exactly the entry it was created
         # for — an old button cannot accidentally run a newer deferred item.
         self._deferred_messages: dict[str, _DeferredMessage] = {}
-        # Maps user_id → token of the *latest* deferred item for that user.
-        # Used after a task finishes to find which token's prompt to show.
+        # Maps user_id → token of that sender's latest *unredeemed* deferred
+        # item.  Cleared only by Run/Discard naming that token, or replaced
+        # (invalidating the older payload) by a newer deferral.
         self._current_deferred_token: dict[int, str] = {}
+        # Tokens whose Run/Discard offer has not been sent yet.  Detached
+        # synchronously when the session is released and delivered outside it.
+        self._pending_offers: list[str] = []
 
         # Verbose mode: send each agent action as a new message instead of editing
         self._verbose: bool = False
-
-        # Resume route-through state: per-user stashed checkpoint trace_id so a
-        # resumed run can be passed to agent_handler via _run_agent_task_locked.
-        self._pending_resume: dict[int, str] = {}
 
         self._app: Optional[Application] = None
         # Saved when run() starts — used by send_message_to_users() from threads
@@ -843,20 +843,63 @@ class TelegramInterface:
         logger.info("Message from user %d: %s", user.id, text[:80])
         await self._run_agent_task(update, ctx, text)
 
-    def _get_agent_lock(self, user_id: int) -> asyncio.Lock:
-        """Return (or lazily create) the per-user interactive agent lock."""
-        if user_id not in self._agent_locks:
-            self._agent_locks[user_id] = asyncio.Lock()
-        return self._agent_locks[user_id]
+    def _session_busy(self) -> bool:
+        """Return True while any authorized alias holds the interactive session."""
+        return self._session_gate.locked()
+
+    @contextlib.asynccontextmanager
+    async def _admitted_session(self) -> AsyncIterator[None]:
+        """Hold the session gate, then deliver detached deferred offers outside it.
+
+        Callers refuse or defer when ``_session_busy()``; entering then takes
+        the free gate without yielding.  Entering a held gate is a caller bug
+        and raises ``RuntimeError`` instead of waiting.  Offers are detached
+        with no await before release, so this cleanup never consumes a later
+        operation's deferrals; their delivery is best effort.
+        """
+        if self._session_busy():
+            raise RuntimeError("interactive session is already admitted")
+        offers: list[str] = []
+        try:
+            async with self._session_gate:
+                try:
+                    yield
+                finally:
+                    offers = self._detach_pending_offers()
+        finally:
+            await self._deliver_deferred_offers(offers)
+
+    def _detach_pending_offers(self) -> list[str]:
+        """Take the tokens awaiting an offer; pointers and payloads stay intact."""
+        offers, self._pending_offers = self._pending_offers, []
+        return offers
+
+    async def _deliver_deferred_offers(self, tokens: list[str]) -> None:
+        """Best-effort Run/Discard offers on each deferred item's original message.
+
+        A token replaced by a newer deferral (or already redeemed) is skipped.
+        """
+        for token in tokens:
+            deferred = self._deferred_messages.get(token)
+            if deferred is None or self._current_deferred_token.get(deferred.user_id) != token:
+                continue
+            await self._send_deferred_prompt(deferred)
 
     async def _run_agent_task(
         self, update: Update, ctx: ContextTypes.DEFAULT_TYPE, task_text: str,
         images: Optional[list[str]] = None,
+        *,
+        resume_from: Optional[str] = None,
+        announcement: Optional[str] = None,
     ) -> None:
         """Run the agent with a given task, showing streaming progress.
 
-        Only one interactive agent run is allowed per user at a time.  If the
-        user sends a second message while the agent is busy, it is stored as a
+        ``resume_from`` binds a selected checkpoint trace to this request only;
+        ``announcement`` (HTML) is sent after the session is reserved.  A
+        resume request that finds the session busy is refused, never deferred.
+
+        Only one session operation is admitted at a time across all authorized
+        aliases.  If a sender's message arrives while the session is busy, it is stored as a
         *deferred message* (replacing any earlier pending item) and the operator
         is offered explicit Run / Discard controls once the current task ends.
         This prevents concurrent corruption of shared WorkingMemory,
@@ -864,20 +907,25 @@ class TelegramInterface:
         """
         user = update.effective_user
         user_id = user.id if user else 0
-        lock = self._get_agent_lock(user_id)
+        busy = self._session_busy()
 
-        # Non-blocking lock attempt: if the agent is already running, defer this
-        # message and return immediately rather than racing the active run.
-        if lock.locked():
-            # A /resume intent for this user is being deferred — clear it now
-            # so it does not leak onto a later run that doesn't know about it.
-            self._pending_resume.pop(user_id, None)
+        # Never wait for admission: a busy session refuses /resume and defers
+        # ordinary messages, returning immediately.
+        if busy and resume_from is not None:
+            try:
+                await update.effective_message.reply_text(RESUME_BUSY_TEXT)
+            except Exception as exc:
+                logger.warning("Could not send busy /resume reply to user %d: %s", user_id, exc)
+            return
+        if busy:
             # Replacing any earlier pending item: drop the previous deferred
             # entry for this user so its (now stale) Run/Discard button resolves
             # to "expired" instead of running an outdated message.
             prev_token = self._current_deferred_token.pop(user_id, None)
             if prev_token is not None:
                 self._deferred_messages.pop(prev_token, None)
+                if prev_token in self._pending_offers:
+                    self._pending_offers.remove(prev_token)
             deferred_token = secrets.token_hex(8)
             self._deferred_messages[deferred_token] = _DeferredMessage(
                 task_text=task_text,
@@ -887,6 +935,7 @@ class TelegramInterface:
                 token=deferred_token,
             )
             self._current_deferred_token[user_id] = deferred_token
+            self._pending_offers.append(deferred_token)
             preview = html.escape(task_text[:120] + ("…" if len(task_text) > 120 else ""))
             logger.info(
                 "User %d: agent busy — message deferred: %s", user_id, task_text[:80]
@@ -903,51 +952,72 @@ class TelegramInterface:
                 pass
             return
 
-        async with lock:
+        async with self._admitted_session():
             await self._begin_turn()
+            cancelling = False
             try:
-                await self._run_agent_task_locked(update, ctx, task_text, images, user_id)
+                if announcement is None or await self._announce(update, announcement, user_id):
+                    await self._dispatch_admitted_turn(
+                        update, ctx, task_text, images, user_id, resume_from=resume_from,
+                    )
+            except asyncio.CancelledError:
+                cancelling = True
+                raise
             finally:
-                await self._end_turn()
+                # Pair the completed _begin_turn even if this waiter is cancelled
+                # (repeatedly) while cleanup runs; cancellation re-raises after.
+                try:
+                    await await_to_completion(asyncio.ensure_future(self._end_turn()))
+                except Exception:
+                    if not cancelling:
+                        raise
+                    # Keep the propagating cancellation; do not lose the cleanup error.
+                    logger.exception("Turn cleanup failed while cancelling for user %d", user_id)
 
-        # After releasing the lock, offer any message that was deferred while
-        # this run held the lock.  Session commands (/reset, /compress) reuse
-        # the same handoff so a message arriving during a command is not
-        # stranded.
-        await self._offer_pending_deferred_prompt(user_id)
+    async def _announce(self, update: Update, announcement: str, user_id: int) -> bool:
+        """Send the pre-dispatch resume announcement; False means do not dispatch."""
+        try:
+            await update.effective_message.reply_text(announcement, parse_mode=ParseMode.HTML)
+        except Exception as exc:
+            logger.warning(
+                "Resume announcement failed for user %d; not dispatching: %s", user_id, exc,
+            )
+            return False
+        return True
 
-    async def _offer_pending_deferred_prompt(self, user_id: int) -> None:
-        """Offer the latest deferred message once a session operation has ended.
-
-        Called after the per-user lock is released by ``_run_agent_task`` and by
-        the ``/reset`` / ``/compress`` commands.  Uses ``_current_deferred_token``
-        to find the latest deferred entry for this user.  The entry itself
-        remains in ``_deferred_messages`` until the operator presses Run or
-        Discard — the callback is the sole owner of that pop.
-        """
-        pending_token = self._current_deferred_token.pop(user_id, None)
-        if pending_token:
-            deferred = self._deferred_messages.get(pending_token)
-            if deferred:
-                await self._send_deferred_prompt(deferred)
-
-    async def _run_agent_task_locked(
+    async def _dispatch_admitted_turn(
         self, update: Update, ctx: ContextTypes.DEFAULT_TYPE, task_text: str,
         images: Optional[list[str]], user_id: int,
+        resume_from: Optional[str] = None,
     ) -> None:
-        """Inner task runner — called with the per-user lock already held."""
-        user = update.effective_user
+        """Inner task runner — called with the session gate already held.
+
+        The "Processing" reply is pre-dispatch setup: failure or cancellation
+        aborts without a worker.  Everything after dispatch runs in a tracked
+        completion task that the gate owner awaits to the end, even if this
+        waiter is cancelled; the recorded cancellation is then re-raised.
+        """
         try:
             status_msg = await update.effective_message.reply_text("🔄 Processing…")
         except Exception:
             return
+        completion = asyncio.ensure_future(self._complete_turn(
+            update, ctx, status_msg, task_text, images, resume_from,
+        ))
+        await await_to_completion(completion)
+
+    async def _complete_turn(
+        self, update: Update, ctx: ContextTypes.DEFAULT_TYPE, status_msg,
+        task_text: str, images: Optional[list[str]], resume_from: Optional[str],
+    ) -> None:
+        """Run the dispatched worker, deliver its result, and finalize the turn."""
+        user = update.effective_user
         loop = asyncio.get_running_loop()
 
         panel = _ProgressPanel(self, status_msg, loop, update, ctx)
         typing_task = asyncio.create_task(panel.typing_loop())
 
         trace_id = new_trace_id()
-        resume_from = self._pending_resume.pop(user_id, None)
         prompt_record = None
         if self._prompt_registry is not None:
             prompt_record = self._prompt_registry.start(trace_id, task_text)

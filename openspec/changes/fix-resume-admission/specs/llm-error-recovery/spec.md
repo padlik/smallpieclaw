@@ -2,9 +2,7 @@
 
 ### Requirement: /resume command for eligible checkpoint recovery
 
-The system SHALL provide `/resume` for eligible main-agent checkpoints only. The controller/recovery layer SHALL own eligibility and SHALL reject a valid checkpoint marked `error_info.retryable=false` before manual retry authorization or any send; Telegram SHALL apply the same rule for presentation only. `/resume` and `/resume N` SHALL use one filtered, newest-first, contiguously numbered list. Resume SHALL NOT delete ineligible files, refill the automatic budget or replay completed tools. Each resumed execution SHALL admit the current active model once, preserving the saved state and historical identity without requiring model equality. An unavailable or inadmissible active model SHALL cause actionable local failure without sending or changing the checkpoint.
-
-Telegram SHALL bind the selected checkpoint reference to that request through dispatch. Telegram SHALL reserve the shared interactive session before announcing “Resuming.” This announcement SHALL indicate Telegram admission only, not checkpoint validation or model admission. Busy resume requests SHALL be refused without deferral. Failure of either pre-dispatch reply SHALL release the session without dispatching work, modifying the checkpoint, or assigning the reference to another request. A controller refusal SHALL report the existing recovery failure or model-selection guidance without starting the saved goal as a fresh prompt.
+The system SHALL provide `/resume` for eligible main-agent checkpoints only. The controller/recovery layer SHALL own eligibility and reject a valid checkpoint marked `error_info.retryable=false` before manual retry authorization or any send; Telegram SHALL apply the same rule for presentation only. `/resume` and `/resume N` SHALL use one filtered, newest-first, contiguously numbered list. Resume SHALL NOT delete ineligible files.
 
 #### Scenario: /resume with single checkpoint resumes immediately
 - **GIVEN** one eligible checkpoint from a prior timeout exists and the Telegram session is idle
@@ -33,17 +31,6 @@ Telegram SHALL bind the selected checkpoint reference to that request through di
 - **WHEN** the operator invokes `/resume` or `/resume N`
 - **THEN** the response says "⚠️ Agent is currently running. Wait for it to finish or /stop it first."
 - **AND** the second request is not announced, dispatched, or deferred and does not replace an already deferred message
-
-#### Scenario: Failed pre-dispatch reply leaves the checkpoint available
-- **GIVEN** an eligible checkpoint was selected and Telegram reserved the session
-- **WHEN** sending either “Resuming” or “Processing” fails before dispatch
-- **THEN** the checkpoint bytes are unchanged and no agent work is started for that request
-- **AND** the session is released so the next ordinary prompt can run as fresh work without the selected checkpoint
-
-#### Scenario: A selected checkpoint is no longer available at admission
-- **GIVEN** Telegram reserved the session for an eligible selected checkpoint
-- **WHEN** that checkpoint is no longer available when the controller loads it
-- **THEN** Telegram presents the existing recovery refusal without running the saved goal or sending it to the provider as a fresh prompt
 
 #### Scenario: /resume preserves corrupted checkpoint files
 - **GIVEN** a checkpoint has invalid JSON or missing required fields
@@ -83,3 +70,39 @@ Telegram SHALL bind the selected checkpoint reference to that request through di
 - **WHEN** `/resume` is attempted
 - **THEN** actionable selection/configuration guidance is returned without a provider send
 - **AND** the checkpoint bytes remain unchanged
+
+## ADDED Requirements
+
+### Requirement: Resume preserves saved execution state on the active model
+
+Each resumed execution SHALL admit the current active model once, preserving the saved state and historical identity without requiring model equality. Resume SHALL NOT refill the automatic budget or replay completed tools. An unavailable or inadmissible active model SHALL cause actionable local failure without sending or changing the checkpoint.
+
+#### Scenario: Continued execution uses one model admission
+- **GIVEN** a selected checkpoint records previous attempts and completed tool results
+- **WHEN** the controller continues that checkpoint on the active model
+- **THEN** it admits the active model once for that execution and carries forward the recorded attempts and results
+
+### Requirement: Telegram resume reserves the shared session before announcing
+
+Telegram SHALL bind the selected checkpoint reference to that request through dispatch. Telegram SHALL reserve the shared interactive session before announcing “Resuming.” The announcement SHALL indicate Telegram admission only, not checkpoint validation or model admission. Busy resume requests SHALL be refused without deferral.
+
+#### Scenario: Telegram announcement precedes controller admission
+- **GIVEN** the session is idle and the operator selects an eligible checkpoint
+- **WHEN** Telegram announces “Resuming”
+- **THEN** it already holds the session and retains the selected checkpoint reference for that request
+- **AND** the announcement does not indicate that the controller accepted the checkpoint or admitted a model
+
+### Requirement: Failed Telegram resume never starts a fresh prompt
+
+Failure of either pre-dispatch reply SHALL release the session without dispatching work, modifying the checkpoint, or assigning the reference to another request. A controller refusal SHALL report the existing recovery failure or model-selection guidance without starting the saved goal as a fresh prompt.
+
+#### Scenario: Failed pre-dispatch reply leaves the checkpoint available
+- **GIVEN** an eligible checkpoint was selected and Telegram reserved the session
+- **WHEN** sending either “Resuming” or “Processing” fails before dispatch
+- **THEN** the checkpoint bytes are unchanged and no agent work is started for that request
+- **AND** the session is released so the next ordinary prompt can run as fresh work without the selected checkpoint
+
+#### Scenario: A selected checkpoint is no longer available at admission
+- **GIVEN** Telegram reserved the session for an eligible selected checkpoint
+- **WHEN** that checkpoint is no longer available when the controller loads it
+- **THEN** Telegram presents the existing recovery refusal without running the saved goal or sending it to the provider as a fresh prompt

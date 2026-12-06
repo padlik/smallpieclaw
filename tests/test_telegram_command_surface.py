@@ -60,7 +60,8 @@ def _make_iface():
     iface._downloads_dir = "/tmp"
     iface._start_time = time.time()
     iface._pending_pairs = {}
-    iface._agent_locks = {}
+    iface._session_gate = asyncio.Lock()
+    iface._pending_offers = []
     iface._deferred_messages = {}
     iface._current_deferred_token = {}
     iface._verbose = False
@@ -1721,7 +1722,6 @@ def _ordinary_turn(tmp_path: Path, handler) -> tuple[list[str], str]:
     from prompt_registry import PromptRegistry
 
     iface = _make_iface()
-    iface._pending_resume = {}
     iface._prompt_registry = PromptRegistry(str(tmp_path / "prompts"))
     iface.agent_handler = handler
     status = MagicMock()
@@ -1735,7 +1735,7 @@ def _ordinary_turn(tmp_path: Path, handler) -> tuple[list[str], str]:
     ctx = MagicMock()
     ctx.bot.send_chat_action = AsyncMock()
 
-    _run_on_inline_loop(iface._run_agent_task_locked(update, ctx, "do work", None, 42))
+    _run_on_inline_loop(iface._dispatch_admitted_turn(update, ctx, "do work", None, 42))
 
     edits = [call.args[0] for call in status.edit_text.await_args_list]
     (record,) = iface._prompt_registry.list_recent(5)

@@ -412,3 +412,53 @@ async def test_restart_drops_pending_notices_and_claims_no_redelivery(tmp_path, 
     assert _sent(after) == []
     assert _sent(before) == []
     assert list(tmp_path.rglob("*")) == []
+
+
+# ---------------------------------------------------------------------------
+# Scheduler dispatch stays outside the interactive session gate
+# (fix-resume-admission 2.2 evidence).  Dispatch proceeds while an operator
+# turn holds the gate; only the resulting Telegram notice is deferred.
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_scheduled_dispatch_neither_takes_nor_waits_on_the_session_gate(tmp_path, monkeypatch):
+    from scheduler import Scheduler
+    from tests.telegram_runner_helpers import drain_flush_tasks, start_paused_turn
+    from xdg import xdg_paths
+
+    iface = _make_iface()
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    config_path = tmp_path / "scheduler.toml"
+    config_path.write_text("")
+    sched = Scheduler(
+        config={"scheduler": {"enabled": False}, "agent": {}},
+        notify_fn=MagicMock(),
+        agent_fn=MagicMock(return_value="unused"),
+        scheduler_config_path=str(config_path),
+        paths=xdg_paths("test-agent"),
+    )
+    sched._jobs_meta["nightly"] = {
+        "task": "summarize", "enabled": True, "notify": False, "_next_run": "2026-10-04T02:00:00",
+    }
+    observed: dict[str, bool] = {}
+
+    def spawn_agent(_args, options=None):
+        observed["gate_held_during_dispatch"] = iface._session_gate.locked()
+        iface.enqueue_scheduled_notice(ResultNotice("<b>✅ Scheduled job finished: nightly</b>"))
+        return {"success": True}
+
+    sched.builtin_executor = SimpleNamespace(spawn_agent=MagicMock(side_effect=spawn_agent))
+
+    turn, release = await start_paused_turn(iface, 42, "operator work")
+    gate = iface._session_gate
+    await asyncio.wait_for(asyncio.to_thread(sched._run_job, "nightly"), 2.0)
+
+    sched.builtin_executor.spawn_agent.assert_called_once()
+    assert observed == {"gate_held_during_dispatch": True}
+    assert gate.locked()  # still owned by the operator turn, never taken by the scheduler
+    await _quiet()
+    assert _sent(iface) == []  # the notice (not the dispatch) waits for the idle session
+    release.set()
+    await asyncio.wait_for(turn, 2.0)
+    await _until(lambda: len(_sent(iface)) == 1)
+    await drain_flush_tasks(iface)

@@ -19,6 +19,12 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ParseMode
 from telegram.ext import ContextTypes
 from sub_agent_registry import get_registry as _get_agent_registry
+from turn_completion import await_to_completion
+
+# Refusals shown while the shared interactive session is reserved.
+RESUME_BUSY_TEXT = "⚠️ Agent is currently running. Wait for it to finish or /stop it first."
+SESSION_BUSY_TEXT = "⚠️ Agent is busy. Wait for the current operation to finish."
+
 
 if TYPE_CHECKING:
     from model_registry import EffortState, ModelRegistry
@@ -368,14 +374,10 @@ async def cmd_stop(iface: "TelegramInterface", update: Update, ctx: ContextTypes
 @_require_auth
 async def cmd_resume(iface: "TelegramInterface", update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     """Resume an interrupted run from a saved checkpoint."""
-    user_id = update.effective_user.id
-
-    # Check if agent is busy via the per-user lock
-    agent_lock = iface._get_agent_lock(user_id)
-    if agent_lock.locked():
-        await update.effective_message.reply_text(
-            "⚠️ Agent is currently running. Wait for it to finish or /stop it first."
-        )
+    # Early refusal while the shared session is busy; the runner repeats the
+    # check at final admission.
+    if iface._session_busy():
+        await update.effective_message.reply_text(RESUME_BUSY_TEXT)
         return
 
     # Get checkpoint store from agent
@@ -433,74 +435,81 @@ async def cmd_resume(iface: "TelegramInterface", update: Update, ctx: ContextTyp
     step = checkpoint.get("step", 0)
     max_steps = checkpoint.get("max_steps", "?")
 
-    await update.effective_message.reply_text(
-        f"💾 Resuming: {html.escape(goal[:60])} (step {step}/{max_steps})",
-        parse_mode=ParseMode.HTML,
+    # The runner reserves the session before announcing, and carries the
+    # selected trace with this request only; a busy session refuses it.
+    await iface._run_agent_task(
+        update, ctx, goal,
+        resume_from=trace_id,
+        announcement=f"💾 Resuming: {html.escape(goal[:60])} (step {step}/{max_steps})",
     )
 
-    # Stash the checkpoint trace_id so _run_agent_task_locked can pass it
-    # as resume_from to agent_handler.
-    iface._pending_resume[user_id] = trace_id  # type: ignore[attr-defined]
-    await iface._run_agent_task(update, ctx, goal)
+
+async def _report_worker_outcome(
+    iface: "TelegramInterface", status_msg: Any, work: "asyncio.Future[Any]", failure_text: str,
+) -> None:
+    """Best-effort status edit for a finished worker whose waiter was cancelled."""
+    if work.cancelled():
+        return
+    text = failure_text if work.exception() is not None else work.result()
+    try:
+        await iface._safe_edit(status_msg, text)
+    except Exception as exc:  # noqa: BLE001 - best effort; the cancellation must propagate
+        logger.warning("Could not report session command outcome: %s", exc)
 
 
 @_require_auth
 async def cmd_reset(iface: "TelegramInterface", update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
-    lock = iface._get_agent_lock(update.effective_user.id)
-    if lock.locked():
-        await update.effective_message.reply_text(
-            "⚠️ Agent is busy. Wait for the current operation to finish."
-        )
+    if iface._session_busy():
+        await update.effective_message.reply_text(SESSION_BUSY_TEXT)
         return
-    try:
-        async with lock:
-            args = ctx.args or []
-            discard = "discard" in [a.lower() for a in args]
+    async with iface._admitted_session():
+        args = ctx.args or []
+        discard = "discard" in [a.lower() for a in args]
 
-            status_msg = await update.effective_message.reply_text(
-                "🗑️ Discarding task context…" if discard else "💾 Saving task context…"
-            )
+        status_msg = await update.effective_message.reply_text(
+            "🗑️ Discarding task context…" if discard else "💾 Saving task context…"
+        )
 
-            if iface.agent_reset_fn:
-                loop = asyncio.get_running_loop()
-                try:
-                    result = await loop.run_in_executor(
-                        None, lambda: iface.agent_reset_fn(save=not discard)
-                    )
-                except Exception:
-                    await iface._safe_edit(status_msg, "❌ Reset failed.")
-                    raise
-                await iface._safe_edit(status_msg, result)
-            else:
-                await iface._safe_edit(status_msg, "✅ Context cleared.")
-    finally:
-        await iface._offer_pending_deferred_prompt(update.effective_user.id)
+        if iface.agent_reset_fn:
+            loop = asyncio.get_running_loop()
+            work = loop.run_in_executor(None, lambda: iface.agent_reset_fn(save=not discard))
+            try:
+                # The gate owner waits for the worker even if cancelled.
+                result = await await_to_completion(work)
+            except asyncio.CancelledError:
+                await _report_worker_outcome(iface, status_msg, work, "❌ Reset failed.")
+                raise
+            except Exception:
+                await iface._safe_edit(status_msg, "❌ Reset failed.")
+                raise
+            await iface._safe_edit(status_msg, result)
+        else:
+            await iface._safe_edit(status_msg, "✅ Context cleared.")
 
 
 @_require_auth
 async def cmd_compress(iface: "TelegramInterface", update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
-    lock = iface._get_agent_lock(update.effective_user.id)
-    if lock.locked():
-        await update.effective_message.reply_text(
-            "⚠️ Agent is busy. Wait for the current operation to finish."
-        )
+    if iface._session_busy():
+        await update.effective_message.reply_text(SESSION_BUSY_TEXT)
         return
-    try:
-        async with lock:
-            status_msg = await update.effective_message.reply_text("🗜️ Compressing context…")
+    async with iface._admitted_session():
+        status_msg = await update.effective_message.reply_text("🗜️ Compressing context…")
 
-            if iface.agent_compress_fn:
-                loop = asyncio.get_running_loop()
-                try:
-                    result = await loop.run_in_executor(None, iface.agent_compress_fn)
-                except Exception:
-                    await iface._safe_edit(status_msg, "❌ Compression failed.")
-                    raise
-                await iface._safe_edit(status_msg, result)
-            else:
-                await iface._safe_edit(status_msg, "ℹ️ Compress not available.")
-    finally:
-        await iface._offer_pending_deferred_prompt(update.effective_user.id)
+        if iface.agent_compress_fn:
+            loop = asyncio.get_running_loop()
+            work = loop.run_in_executor(None, iface.agent_compress_fn)
+            try:
+                # The gate owner waits for the worker even if cancelled.
+                result = await await_to_completion(work)
+            except asyncio.CancelledError:
+                await _report_worker_outcome(iface, status_msg, work, "❌ Compression failed.")
+                raise
+            except Exception:
+                await iface._safe_edit(status_msg, "❌ Compression failed.")
+                raise
+            await iface._safe_edit(status_msg, result)
+        else:
+            await iface._safe_edit(status_msg, "ℹ️ Compress not available.")
 
 
 @_require_auth

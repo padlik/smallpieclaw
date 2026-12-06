@@ -60,3 +60,13 @@ No serious findings remain; both deltas frozen. Verify existing controller refus
 - Made the existing refusal, request trace separation, and scheduler-gate boundary explicit as evidence criteria. Named `README.md` and required focused red evidence for cancellation.
 
 No serious findings remain; tasks and ADR manifest reviewed.
+
+## Implementation and verification
+
+- TDD red, slice 1: the focused resume files failed before the fix. At the paused announcement a second same-account resume was announced and dispatched rather than refused; after a failed “Processing” reply, the next request received `r-aaaa0001` instead of `None`.
+- TDD red, slice 2: the focused deferral and session-command files failed before the shared gate was implemented. A second alias dispatched instead of deferring, cross-alias context commands were admitted, and a detached offer lost its sender's latest-token pointer.
+- TDD red, slice 3: `.venv/bin/pytest tests/test_telegram_session_commands.py -q -o faulthandler_timeout=10 -k "cancel or cleanup_error"` failed 4 tests before the cancellation fix. Cancellation released the gate while worker or turn cleanup was still active and allowed a second context command to run.
+- Implementation detail: the completion helper waits with `asyncio.wait` instead of `asyncio.shield`, preserving the same work across repeated waiter cancellation without an extra shield future reporting an unhandled exception.
+- Final implementation check: `.venv/bin/python -m pytest -q` with the 16 files listed in `tasks.md` plus `tests/test_telegram_mode_selector.py`, `tests/test_telegram_models.py`, and `tests/test_turn_completion.py` returned 0 (639 passed). `ruff check .` (PATH executable), `.venv/bin/vulture . vulture_whitelist.py --min-confidence 80`, and `git diff --check` each returned 0. No VM-backed or live-service tests ran.
+- The architecture, implementation, and risk panel approved with no required fixes. Formal verification mapped all 9 tasks and the recovery and Telegram command requirements to the implementation and regression tests.
+- `openspec validate fix-resume-admission --type change --strict` initially returned 1 because the resume requirement exceeded 500 characters. After splitting the prose while retaining all 12 canonical scenarios in the modified block, the same command returned 0 (`Change 'fix-resume-admission' is valid`).

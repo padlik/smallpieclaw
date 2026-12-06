@@ -440,9 +440,9 @@ async def cb_deferred(iface: "TelegramInterface", update: Update, ctx: ContextTy
     # replies thread correctly beneath it.  Build a minimal Update-like wrapper
     # that _run_agent_task can use.
     #
-    # We re-enter _run_agent_task which will acquire the per-user lock normally.
-    # If the lock is already held again (another message raced in), the deferred
-    # run itself will be deferred — handled correctly by the same mechanism.
+    # We re-enter _run_agent_task, which applies ordinary shared-session
+    # admission.  If the session is busy again, the run is deferred again under
+    # a new token; the consumed token stays expired.
     class _FakeUpdate:
         """Minimal Update stand-in that provides just what _run_agent_task needs."""
         def __init__(self, message, uid):

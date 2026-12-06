@@ -3,10 +3,10 @@
 These tests verify the concurrency serialization behavior directly on the
 TelegramInterface state machine without instantiating a real bot or Telegram
 app.  They exercise:
-  - Second message while agent is running → deferred storage (not double-run)
+  - Second message while the shared session is busy → deferred storage (not double-run)
   - Deferred message replaced when a third message arrives
-  - Run deferred → _run_agent_task_locked called exactly once
-  - Discard deferred → _run_agent_task_locked not called; state cleaned up
+  - Run deferred → _dispatch_admitted_turn called exactly once
+  - Discard deferred → _dispatch_admitted_turn not called; state cleaned up
   - Pre-pop bug: deferred entry persists in _deferred_messages until callback
   - Authorization: unauthorized presser cannot run/discard operator's task
 """
@@ -16,97 +16,27 @@ from __future__ import annotations
 import asyncio
 from unittest.mock import AsyncMock, MagicMock
 
+import pytest
 
-# ---------------------------------------------------------------------------
-# Minimal helpers
-# ---------------------------------------------------------------------------
+from telegram_callbacks import cb_deferred
+from telegram_commands import cmd_resume
+from tests.telegram_runner_helpers import (
+    BARRIER_TIMEOUT,
+    RESUME_BUSY,
+    deferred_callback,
+    drain_flush_tasks,
+    make_ctx as _make_ctx,
+    make_deferred as _make_deferred,
+    make_real_iface,
+    make_update as _make_update,
+    offered_token,
+    start_paused_turn,
+)
+
 
 def _make_iface():
-    """Build a TelegramInterface with fake config, bypassing all real I/O."""
-    from telegram_interface import TelegramInterface
-
-    config = {
-        "telegram": {
-            "bot_token": "fake:token",
-            "security_mode": "allowlist",
-            "allowed_user_ids": [42],
-        }
-    }
-    iface = TelegramInterface.__new__(TelegramInterface)
-    # Init only the fields needed by the deferred-message paths
-    import time
-    iface._config = config
-    iface.token = "fake:token"
-    iface.security_mode = "allowlist"
-    iface.allowed_ids = {42}
-    iface.agent_handler = MagicMock(return_value="done")
-    iface.agent_reset_fn = None
-    iface.agent_compress_fn = None
-    iface.agent = None
-    iface.scheduler = None
-    iface.tool_registry = None
-    iface.llm_client = None
-    iface._tool_index = None
-    iface.skill_registry = None
-    iface._usage_registry = None
-    iface.mcp_manager = None
-    iface._downloads_dir = "/tmp"
-    iface._start_time = time.time()
-    iface._pending_pairs = {}
-    iface._agent_locks = {}
-    iface._pending_resume = {}
-    iface._deferred_messages = {}
-    iface._current_deferred_token = {}
-    iface._verbose = False
-    iface._app = None
-    iface._loop = None
-    from collections import deque
-    iface._notice_queue = deque()
-    iface._notice_gate = asyncio.Lock()
-    iface._active_turns = 0
-    iface._flush_tasks = set()
-    return iface
-
-
-def _make_update(user_id: int = 42, text: str = "hello") -> MagicMock:
-    msg = MagicMock()
-    msg.text = text
-    msg.chat = MagicMock()
-    msg.reply_text = AsyncMock(return_value=MagicMock(edit_text=AsyncMock()))
-    user = MagicMock()
-    user.id = user_id
-    update = MagicMock()
-    update.effective_user = user
-    update.effective_message = msg
-    update.effective_chat = MagicMock()
-    update.effective_chat.id = 1001
-    return update
-
-
-def _make_ctx() -> MagicMock:
-    ctx = MagicMock()
-    ctx.bot = MagicMock()
-    ctx.bot.send_chat_action = AsyncMock()
-    return ctx
-
-
-def _make_deferred(iface, user_id: int = 42, text: str = "deferred task"):
-    """Store a fake deferred entry in iface and return its token."""
-    import secrets
-    from telegram_interface import _DeferredMessage
-    token = secrets.token_hex(8)
-    source_msg = MagicMock()
-    source_msg.chat = MagicMock()
-    source_msg.reply_text = AsyncMock()
-    iface._deferred_messages[token] = _DeferredMessage(
-        task_text=text,
-        images=[],
-        source_message=source_msg,
-        user_id=user_id,
-        token=token,
-    )
-    iface._current_deferred_token[user_id] = token
-    return token
+    """Real interface with one authorized sender (42)."""
+    return make_real_iface()
 
 
 # ---------------------------------------------------------------------------
@@ -114,14 +44,17 @@ def _make_deferred(iface, user_id: int = 42, text: str = "deferred task"):
 # ---------------------------------------------------------------------------
 
 class TestDeferredMessageState:
-    """Unit tests for _get_agent_lock and deferred state management."""
+    """Unit tests for shared-session admission and deferred state management."""
 
-    def test_get_agent_lock_creates_lock_per_user(self):
+    def test_session_busy_reflects_the_one_shared_gate(self):
         iface = _make_iface()
-        lock_a = iface._get_agent_lock(1)
-        lock_b = iface._get_agent_lock(2)
-        assert lock_a is not lock_b
-        assert lock_a is iface._get_agent_lock(1)  # same instance on second call
+
+        async def _run():
+            assert not iface._session_busy()
+            async with iface._session_gate:
+                assert iface._session_busy()
+
+        asyncio.run(_run())
 
     def test_deferred_messages_dict_initially_empty(self):
         iface = _make_iface()
@@ -136,7 +69,7 @@ class TestDeferredMessageState:
             ctx = _make_ctx()
 
             # Manually acquire the lock to simulate active run
-            lock = iface._get_agent_lock(42)
+            lock = iface._session_gate
             await lock.acquire()
             try:
                 await iface._run_agent_task(update, ctx, "second message")
@@ -163,7 +96,7 @@ class TestDeferredMessageState:
             update3 = _make_update(42, "third")
             ctx = _make_ctx()
 
-            lock = iface._get_agent_lock(42)
+            lock = iface._session_gate
             await lock.acquire()
             try:
                 await iface._run_agent_task(update2, ctx, "second")
@@ -188,7 +121,7 @@ class TestDeferredMessageState:
             update = _make_update(42, "normal task")
             ctx = _make_ctx()
             # Patch inner locked runner so we don't need a real agent
-            iface._run_agent_task_locked = AsyncMock()
+            iface._dispatch_admitted_turn = AsyncMock()
             await iface._run_agent_task(update, ctx, "normal task")
             assert len(iface._deferred_messages) == 0
             assert 42 not in iface._current_deferred_token
@@ -211,7 +144,7 @@ class TestDeferredMessageState:
             token = _make_deferred(iface, user_id=42, text="pending task")
 
             # Mock the locked runner so no real agent runs
-            iface._run_agent_task_locked = AsyncMock()
+            iface._dispatch_admitted_turn = AsyncMock()
             await iface._run_agent_task(update, ctx, "current task")
 
             # After task the prompt is sent but entry must STILL be in the dict
@@ -324,7 +257,7 @@ class TestDeferredMessageState:
             update = _make_update(42, "busy test")
             ctx = _make_ctx()
 
-            lock = iface._get_agent_lock(42)
+            lock = iface._session_gate
             await lock.acquire()
             try:
                 await iface._run_agent_task(update, ctx, "busy test")
@@ -349,7 +282,7 @@ class TestDeferredMessageState:
         async def _run():
             update = _make_update(42, "current task")
             ctx = _make_ctx()
-            iface._run_agent_task_locked = AsyncMock()
+            iface._dispatch_admitted_turn = AsyncMock()
             await iface._run_agent_task(update, ctx, "current task")
 
         asyncio.run(_run())
@@ -372,7 +305,7 @@ class TestDeferredMessageState:
             ctx = _make_ctx()
 
             # Hold the lock so both messages are deferred (not executed).
-            lock = iface._get_agent_lock(42)
+            lock = iface._session_gate
             await lock.acquire()
             try:
                 update_old = _make_update(42, "old task")
@@ -451,3 +384,148 @@ class TestDeferredMessageState:
         # Exactly one run, not two.
         assert run_count == ["concurrent task"]
         assert token not in iface._deferred_messages
+
+
+# ---------------------------------------------------------------------------
+# Shared session admission across aliases; sender-owned offers (2.1)
+# ---------------------------------------------------------------------------
+
+
+def _two_alias_iface():
+    iface = make_real_iface({42, 7})
+    iface.agent_handler = MagicMock(return_value="done")
+    return iface
+
+
+def _handler_texts(iface) -> list[str]:
+    return [c.args[1] for c in iface.agent_handler.call_args_list]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("images", [None, ["/tmp/upload.jpg"]], ids=["text", "captioned-media"])
+async def test_text_from_another_alias_is_deferred_while_session_busy(images):
+    iface = _two_alias_iface()
+    task, release = await start_paused_turn(iface, 42, "first")
+    other = _make_update(7, "second")
+    await iface._run_agent_task(other, _make_ctx(), "second", images=images)
+    release.set()
+    await asyncio.wait_for(task, BARRIER_TIMEOUT)
+    await drain_flush_tasks(iface)
+    assert _handler_texts(iface) == ["first"]
+    assert [(d.user_id, d.images) for d in iface._deferred_messages.values()] == [
+        (7, list(images or [])),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_resume_from_another_alias_is_refused_while_session_busy():
+    iface = _two_alias_iface()
+    iface.agent = MagicMock()
+    iface.agent.checkpoint_store.list_eligible.return_value = [{
+        "trace_id": "r-aaaa0001", "user_goal": "goal A", "step": 2, "max_steps": 8,
+        "error_info": {"type": "timeout", "retryable": True}, "created_at": "x",
+    }]
+    task, release = await start_paused_turn(iface, 42, "first")
+    other = _make_update(7)
+    await cmd_resume(iface, other, _make_ctx(["1"]))
+    release.set()
+    await asyncio.wait_for(task, BARRIER_TIMEOUT)
+    await drain_flush_tasks(iface)
+    assert [c.args[0] for c in other.effective_message.reply_text.call_args_list] == [RESUME_BUSY]
+    assert _handler_texts(iface) == ["first"]
+    assert iface._deferred_messages == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fails", [False, True])
+async def test_each_sender_gets_its_own_offer_after_the_turn(fails):
+    iface = _two_alias_iface()
+    if fails:
+        iface.agent_handler.side_effect = RuntimeError("boom")
+    task, release = await start_paused_turn(iface, 42, "first")
+    from_7 = _make_update(7, "seven")
+    from_42 = _make_update(42, "forty-two")
+    await iface._run_agent_task(from_7, _make_ctx(), "seven")
+    await iface._run_agent_task(from_42, _make_ctx(), "forty-two")
+    release.set()
+    await asyncio.wait_for(task, BARRIER_TIMEOUT)
+    await drain_flush_tasks(iface)
+
+    assert _handler_texts(iface) == ["first"]  # neither deferred prompt ran
+    tok7 = iface._current_deferred_token[7]
+    tok42 = iface._current_deferred_token[42]
+    by_token = iface._deferred_messages
+    assert offered_token(by_token[tok7].source_message) == tok7
+    assert offered_token(by_token[tok42].source_message) == tok42
+    assert by_token[tok7].source_message is from_7.effective_message
+    # Owner denial: 7 cannot redeem 42's control; single-use redemption by 42.
+    iface._run_agent_task = AsyncMock()
+    denied = deferred_callback(tok42, 7)
+    await cb_deferred(iface, denied, _make_ctx())
+    assert denied.callback_query.answer.call_args.kwargs.get("show_alert") is True
+    assert tok42 in iface._deferred_messages
+    await cb_deferred(iface, deferred_callback(tok42, 42), _make_ctx())
+    again = deferred_callback(tok42, 42)
+    await cb_deferred(iface, again, _make_ctx())
+    assert iface._run_agent_task.await_count == 1
+    assert "expired" in again.callback_query.edit_message_text.call_args.args[0]
+    assert iface._current_deferred_token == {7: tok7}
+
+
+@pytest.mark.asyncio
+async def test_deferred_run_while_busy_is_deferred_again_and_consumed():
+    iface = _two_alias_iface()
+    token = _make_deferred(iface, 7, "later")
+    iface._pending_offers.clear()  # already offered
+    task, release = await start_paused_turn(iface, 42, "first")
+    await cb_deferred(iface, deferred_callback(token, 7), _make_ctx())
+    again = deferred_callback(token, 7)
+    await cb_deferred(iface, again, _make_ctx())
+    release.set()
+    await asyncio.wait_for(task, BARRIER_TIMEOUT)
+    await drain_flush_tasks(iface)
+    assert _handler_texts(iface) == ["first"]
+    assert token not in iface._deferred_messages
+    new_token = iface._current_deferred_token[7]
+    assert iface._deferred_messages[new_token].task_text == "later"
+    assert "expired" in again.callback_query.edit_message_text.call_args.args[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sender", [42, 7])
+async def test_in_flight_offer_expires_when_newer_deferral_arrives(sender):
+    iface = _two_alias_iface()
+    task1, release1 = await start_paused_turn(iface, 42, "turn one")
+    old_update = _make_update(sender, "old")
+    await iface._run_agent_task(old_update, _make_ctx(), "old")
+    old_token = iface._current_deferred_token[sender]
+    # Hold the old offer's send in flight.
+    sending, finish_send = asyncio.Event(), asyncio.Event()
+
+    async def slow_offer(*_a, **_k):
+        sending.set()
+        await asyncio.wait_for(finish_send.wait(), BARRIER_TIMEOUT)
+
+    old_update.effective_message.reply_text = AsyncMock(side_effect=slow_offer)
+    release1.set()
+    await asyncio.wait_for(sending.wait(), BARRIER_TIMEOUT)
+
+    task2, release2 = await start_paused_turn(iface, 42, "turn two")
+    new_update = _make_update(sender, "new")
+    await iface._run_agent_task(new_update, _make_ctx(), "new")
+    new_token = iface._current_deferred_token[sender]
+    release2.set()
+    await asyncio.wait_for(task2, BARRIER_TIMEOUT)
+    finish_send.set()
+    await asyncio.wait_for(task1, BARRIER_TIMEOUT)
+    await drain_flush_tasks(iface)
+
+    assert offered_token(new_update.effective_message) == new_token
+    assert iface._current_deferred_token == {sender: new_token}
+    assert old_token not in iface._deferred_messages
+    iface._run_agent_task = AsyncMock()
+    stale = deferred_callback(old_token, sender)
+    await cb_deferred(iface, stale, _make_ctx())
+    iface._run_agent_task.assert_not_awaited()
+    assert "expired" in stale.callback_query.edit_message_text.call_args.args[0]
+    assert new_token in iface._deferred_messages

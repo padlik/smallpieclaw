@@ -170,8 +170,7 @@ def _make_registry(
 # ---------------------------------------------------------------------------
 
 def _make_iface(*, model_registry, llm_client=None):
-    from telegram_interface import TelegramInterface
-    import time
+    from tests.telegram_runner_helpers import make_real_iface
 
     config = {
         "telegram": {
@@ -180,31 +179,9 @@ def _make_iface(*, model_registry, llm_client=None):
             "allowed_user_ids": [42],
         }
     }
-    iface = TelegramInterface.__new__(TelegramInterface)
+    iface = make_real_iface()
     iface._config = config
-    iface.token = "fake:token"
-    iface.security_mode = "allowlist"
-    iface.allowed_ids = {42}
-    iface.agent_handler = MagicMock(return_value="done")
-    iface.agent_reset_fn = None
-    iface.agent_compress_fn = None
-    iface.agent = None
-    iface.scheduler = None
-    iface.tool_registry = None
     iface.llm_client = llm_client
-    iface._tool_index = None
-    iface.skill_registry = None
-    iface._usage_registry = None
-    iface.mcp_manager = None
-    iface._downloads_dir = "/tmp"
-    iface._start_time = time.time()
-    iface._pending_pairs = {}
-    iface._agent_locks = {}
-    iface._deferred_messages = {}
-    iface._current_deferred_token = {}
-    iface._verbose = False
-    iface._app = None
-    iface._loop = None
     iface.model_registry = model_registry
     from telegram_model_selection import SelectionTokenCache
 

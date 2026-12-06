@@ -372,10 +372,22 @@ both its pinned model and the current selection. Tool search and results recall
 use only the explicit `[embeddings]` settings; when those are unavailable the
 agent logs a warning and runs with degraded tool search.
 
-`/reset` and `/compress` are rejected while the agent is busy running a task —
-wait for it to finish or `/stop` it first. A message you send while one of these
-commands is running is not run automatically; it is saved and offered back with
-Run / Discard controls once the command finishes.
+The bot has one interactive session. Every authorized Telegram ID is an alias of
+the same operator, not a separate session: a task, `/resume`, `/reset` or
+`/compress` started from any authorized ID makes the agent busy for all of them,
+until the work and its cleanup finish (even if the Telegram request that started
+it was interrupted). `/stop`, tool-confirmation buttons and scheduled jobs never
+wait for the session.
+
+`/reset` and `/compress` are rejected while the agent is busy —
+"⚠️ Agent is busy. Wait for the current operation to finish." Wait for it to
+finish or `/stop` it first. A message you send while the agent is busy is not
+run automatically; it is saved and, once the session is free, offered back to
+the sender with Run / Discard controls. Each sender keeps only their latest saved
+message: a newer one makes the older one's buttons expire, even if they were
+already shown. Only the sender can use those buttons, and each works once;
+pressing Run while the agent is busy again saves the message again instead of
+running it.
 
 `/compress` admits its own summary client from the currently selected Main model
 each time it runs (it never reuses a finished run's client) and closes it
@@ -813,7 +825,9 @@ Resumes an eligible interrupted main-agent run from a saved checkpoint:
 - `/resume` — resumes the sole eligible checkpoint, or lists multiple eligible checkpoints newest first
 - `/resume N` — resumes the Nth checkpoint from that filtered, contiguously numbered list
 - No eligible checkpoints — reports "No unfinished runs to resume."
-- Agent busy — reports "⚠️ Agent is currently running. Wait for it to finish or /stop it first."
+- Agent busy (from any authorized ID) — reports "⚠️ Agent is currently running. Wait for it to finish or /stop it first." The request is not saved for later; send `/resume` again when the agent is free.
+
+The "💾 Resuming" line appears only once the session is reserved for that checkpoint; it does not yet mean the checkpoint or model was accepted. If Telegram fails to deliver that line or the "Processing" message, nothing runs and the checkpoint stays available. If the checkpoint is gone or cannot be resumed by the time it is loaded, you get the usual recovery failure message — the saved goal is never run as a new request.
 
 The controller enforces the same eligibility rule used by Telegram and startup: explicit `error_info.retryable=false` prevents resume, even for direct controller callers. Older otherwise-valid checkpoints without that flag remain eligible. Non-retryable files remain untouched on disk but are hidden from actionable lists and startup notices.
 
