@@ -43,7 +43,10 @@ def _require_auth(fn):
         iface: "TelegramInterface", update: Update, ctx: ContextTypes.DEFAULT_TYPE
     ) -> None:
         user = update.effective_user
-        if user is None or not iface._is_authorized(user.id):
+        if user is None:
+            logger.debug("Dropping %s update without effective_user", "_require_auth")
+            return
+        if not iface._is_authorized(user.id):
             await iface._send_unauthorized(update)
             return
         return await fn(iface, update, ctx)
@@ -1214,6 +1217,9 @@ async def cmd_pair(iface: "TelegramInterface", update: Update, ctx: ContextTypes
     single-use pairing token. Another user can run /pair <token> to gain access.
     """
     user = update.effective_user
+    if user is None:
+        logger.debug("Dropping %s update without effective_user", "cmd_pair")
+        return
     if iface.security_mode != "pairing":
         await update.effective_message.reply_text("Pairing mode is not enabled.")
         return
@@ -1278,7 +1284,11 @@ async def cmd_unpair(iface: "TelegramInterface", update: Update, ctx: ContextTyp
 
 
 async def cmd_myid(iface: "TelegramInterface", update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
-    uid = update.effective_user.id
+    user = update.effective_user
+    if user is None:
+        logger.debug("Dropping %s update without effective_user", "cmd_myid")
+        return
+    uid = user.id
     await update.effective_message.reply_text(f"Your Telegram user ID: <code>{uid}</code>", parse_mode=ParseMode.HTML)
 
 

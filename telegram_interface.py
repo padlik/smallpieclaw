@@ -755,6 +755,9 @@ class TelegramInterface:
         if not update.effective_message:
             return
         user = update.effective_user
+        if user is None:
+            logger.debug("Dropping %s update without effective_user", "_on_file")
+            return
         if not self._is_authorized(user.id):
             await self._send_unauthorized(update)
             return
@@ -834,6 +837,9 @@ class TelegramInterface:
         if not update.effective_message:
             return
         user = update.effective_user
+        if user is None:
+            logger.debug("Dropping %s update without effective_user", "_on_message")
+            return
         text = (update.effective_message.text or "").strip()
         if not text:
             return
@@ -1233,7 +1239,11 @@ class TelegramInterface:
         return user_id in self.allowed_ids if self.security_mode in ("allowlist", "pairing") else False
 
     async def _send_unauthorized(self, update: Update) -> None:
-        uid = update.effective_user.id
+        user = update.effective_user
+        if user is None:
+            logger.debug("Dropping %s update without effective_user", "_send_unauthorized")
+            return
+        uid = user.id
         logger.warning("Unauthorized access attempt from user %d", uid)
         if self.security_mode == "pairing":
             await update.effective_message.reply_text(
