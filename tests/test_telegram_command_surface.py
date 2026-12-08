@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
+from tests.telegram_runner_helpers import open_transport
 import pytest
 
 # Ensure project root is importable
@@ -544,8 +545,13 @@ class TestSendOauthPrompt:
         iface = TelegramInterface.__new__(TelegramInterface)
         iface._app = MagicMock()
         iface._app.bot.send_message = AsyncMock()
-        iface._loop = MagicMock()
-        iface._loop.is_running.return_value = True
+        loop = MagicMock()
+        loop.is_running.return_value = True
+        # Transport boundary: capture each accepted send coroutine as it is handed to the loop.
+        loop.call_soon_threadsafe.side_effect = (
+            lambda _start, coro, _proxy: self._captured.append((coro, loop))
+        )
+        open_transport(iface, loop)
         return iface
 
     def test_successful_delivery(self, caplog):
@@ -592,13 +598,13 @@ class TestSendOauthPrompt:
         """Without a running loop, the prompt is not sent and a warning is logged."""
         iface = self._make_iface_with_app()
         iface._loop.is_running.return_value = False
-        caplog.set_level(logging.WARNING, logger="telegram_interface")
+        caplog.set_level(logging.WARNING, logger="telegram_interface")  # transport unusable
 
         iface.send_oauth_prompt(123, "gmail", "https://auth.example.com")
 
         assert len(self._captured) == 0
         iface._app.bot.send_message.assert_not_called()
-        assert any("loop not running" in rec.message for rec in caplog.records)
+        assert any("transport unavailable" in rec.message for rec in caplog.records)
 
     def test_send_message_failure_logs_warning(self, caplog):
         """An exception from bot.send_message is caught, logged, and re-raised."""

@@ -890,22 +890,13 @@ class TestMilestoneNotify:
         panel._loop.is_running.return_value = True  # type: ignore[union-attr]
         panel._ctx.bot.send_message = MagicMock()  # type: ignore[union-attr]
 
-        original_run = asyncio.run_coroutine_threadsafe
-        captured: list[tuple[Coroutine, object]] = []
-
-        def _capture(coro, loop):
-            captured.append((coro, loop))
-            return MagicMock()
-
-        asyncio.run_coroutine_threadsafe = _capture  # type: ignore[assignment]
-        try:
-            panel.milestone_notify(30)
-        finally:
-            asyncio.run_coroutine_threadsafe = original_run  # type: ignore[assignment]
+        captured: list[Coroutine] = []
+        # The interface's tracked transport send is the boundary for panel sends.
+        panel._interface._submit_send = captured.append  # type: ignore[attr-defined]
+        panel.milestone_notify(30)
 
         assert len(captured) == 1
-        coro, loop = captured[0]
-        assert loop is panel._loop
+        coro = captured[0]
         # Drive the coroutine in a fresh event loop to inspect the sent text.
         fresh_loop = asyncio.new_event_loop()
         try:

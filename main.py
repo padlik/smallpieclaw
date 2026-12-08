@@ -21,7 +21,6 @@ import functools
 import logging
 import os
 import shutil
-import signal
 import sys
 import tempfile
 import threading
@@ -61,7 +60,9 @@ from config_schema import (  # noqa: E402
 )
 from context_monitor import ContextMonitor  # noqa: E402
 from embedding_client import EmbeddingClient  # noqa: E402
+from daemon_shutdown import DrainUnconfirmedError, OwnerDrain, ShutdownRequest  # noqa: E402
 from exceptions import ConfigError  # noqa: E402
+from execution_plan import PlanWorkTracker  # noqa: E402
 from graph_memory import (  # noqa: E402
     GraphMemoryStopError,
     GraphMemoryStore,
@@ -574,23 +575,58 @@ def main():
         downloads_dir = os.path.join(workspace_dir, "downloads")
         tmp_dir = f"/tmp/{agent_name}"
 
-        # SIGTERM → clean exit so the finally: block always runs (e.g. systemctl stop)
-        signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+        # SIGTERM/SIGINT only record one sticky graceful stop request; the
+        # daemon then drains admitted work and tears down once while the PID
+        # lock is held. A repeated signal never escalates to a forced exit.
+        shutdown = ShutdownRequest()
+        shutdown.install_signal_handlers()
 
         _run(
             cfg=cfg, app_cfg=app_cfg, paths=paths,
             downloads_dir=downloads_dir, tmp_dir=tmp_dir,
             workspace_dir=workspace_dir,
             agent_name=agent_name,
+            shutdown=shutdown,
         )
+
+
+def _flush_log_store_on_safe_error(
+    exc_type: type[BaseException] | None, exc: BaseException | None, _tb: object,
+) -> bool:
+    """Drain the SQLite log sink when the root unwinds on a safe ordinary error.
+
+    Success flushes separately after the "Agent stopped." report. Unconfirmed
+    graph stop or owner drain keeps the sink (and its writer) alive with the
+    other retained dependencies, and non-``Exception`` exits are left alone.
+    A flush fault never masks the original error (it is reported on stderr,
+    since the log sink itself is what failed). Always returns False so the
+    original exception propagates.
+    """
+    if (
+        exc is None
+        or not isinstance(exc, Exception)
+        or isinstance(exc, (GraphMemoryStopError, DrainUnconfirmedError))
+    ):
+        return False
+    try:
+        agent_logging.shutdown_log_store(timeout=None)
+    except Exception as flush_exc:  # noqa: BLE001 — must not replace the original error
+        sys.stderr.write(f"Log store flush failed during error exit: {type(flush_exc).__name__}\n")
+    return False
 
 
 def _run(
     cfg, app_cfg, paths: XDGPaths,
     downloads_dir, tmp_dir, workspace_dir,
     agent_name,
+    shutdown: ShutdownRequest | None = None,
 ):
-    """Core startup after PID lock is acquired."""
+    """Core startup after PID lock is acquired.
+
+    *shutdown* is the daemon's sticky stop request (a fresh one when omitted).
+    """
+    if shutdown is None:
+        shutdown = ShutdownRequest()
     # Re-initialise logging with the resolved XDG log paths and structlog dual sink.
     # Vault secret values are passed so they are redacted from every log record.
     # The graph-memory component log is routed explicitly (see ADR-0023).
@@ -695,6 +731,8 @@ def _run(
             root_embedding.close()
 
     with contextlib.ExitStack() as root_resources:
+        # Pushed first so it runs last, after every root client below closed.
+        root_resources.push(_flush_log_store_on_safe_error)
         root_embedding = EmbeddingClient(
             app_cfg.embeddings, vault_file=vault_file,
         )
@@ -744,11 +782,34 @@ def _run(
                 selector_redactor=selector_redactor,
                 model_registry=model_registry,
                 root_embedding=root_embedding,
+                shutdown=shutdown,
             )
         except GraphMemoryStopError:
             # Set before the ExitStack unwinds so close_root_embedding skips it.
             retain_graph_dependencies = True
             raise
+    # Successful path only, after every root client closed: report success,
+    # then drain the SQLite log sink to completion before the caller releases
+    # the PID lock (unbounded join; graph stop failure never reaches here).
+    logger.info("Agent stopped.")
+    agent_logging.shutdown_log_store(timeout=None)
+
+
+def _cancel_runs_after_stop(
+    factory: Callable[[threading.Event], object], shutdown: ShutdownRequest,
+) -> Callable[[threading.Event], object]:
+    """Wrap the run client factory so a run admitted after a stop starts cancelled.
+
+    The controller registers a run's cancel event before calling the factory,
+    and the stop request is recorded before the root cancels registered runs,
+    so a run racing the stop is cancelled by one path or the other.
+    """
+    def guarded(cancel_event: threading.Event) -> object:
+        if shutdown.requested:
+            cancel_event.set()
+        return factory(cancel_event)
+
+    return guarded
 
 
 def _refresh_model_catalog(model_registry: ModelRegistry, cache_file: Path) -> None:
@@ -786,6 +847,22 @@ def _refresh_model_catalog(model_registry: ModelRegistry, cache_file: Path) -> N
         )
 
 
+def _startup_phase(shutdown: ShutdownRequest, phase: str) -> bool:
+    """Return True when the optional startup *phase* should still run.
+
+    A stop requested during startup is sticky: later optional bootstrap phases
+    (MCP connect, tool index build, graph memory start, checkpoint scan) are
+    skipped so the daemon converges on the drain and teardown sooner. Phases
+    are checked only at their boundaries: a bootstrap call already in flight
+    when the stop arrives is not interrupted and finishes (or fails) on its
+    own before the next check.
+    """
+    if shutdown.requested:
+        logger.info("Stop requested during startup; skipping %s.", phase)
+        return False
+    return True
+
+
 def _run_with_model_services(
     *,
     cfg: dict,
@@ -805,6 +882,7 @@ def _run_with_model_services(
     selector_redactor: Callable[[str], str],
     model_registry: ModelRegistry,
     root_embedding: EmbeddingClient,
+    shutdown: ShutdownRequest,
 ) -> None:
     """Compose and serve the agent on root-owned model services.
 
@@ -849,7 +927,7 @@ def _run_with_model_services(
     # Initialise MCP servers (optional — skip if none configured)
     mcp_manager: MCPManager | None = None
     mcp_server_cfgs = cfg.get("mcp_servers", [])
-    if mcp_server_cfgs:
+    if mcp_server_cfgs and _startup_phase(shutdown, "MCP connect"):
         logger.info("Initialising %d MCP server(s)...", len(mcp_server_cfgs))
         mcp_manager = MCPManager(mcp_server_cfgs, mcp_tokens_dir=paths.mcp_tokens_dir)
         try:
@@ -891,7 +969,9 @@ def _run_with_model_services(
         agent_cfg=app_cfg.agent,
         paths=executor_paths,
         llm=None,
-        run_client_factory=_make_run_client_factory(model_registry, app_cfg.agent, root_embedding),
+        run_client_factory=_cancel_runs_after_stop(
+            _make_run_client_factory(model_registry, app_cfg.agent, root_embedding), shutdown,
+        ),
         model_catalog_view_provider=model_registry.view,
         tool_index=index,
         memory=memory,
@@ -925,12 +1005,17 @@ def _run_with_model_services(
     agent.path_policy = path_policy  # type: ignore[attr-defined]
     # Let reset_task() save/rotate the conversation id.
     agent._conversation_state_dir = nsjail_state_dir  # type: ignore[attr-defined]
+    # One daemon-owned plan-work tracker: plan step/diagnostic work of the main
+    # agent and of every sub-agent is admitted on it so shutdown can drain it.
+    plan_work_tracker = PlanWorkTracker()
+    agent.plan_work_tracker = plan_work_tracker  # type: ignore[attr-defined]
 
-    logger.info("Building semantic tool index...")
-    try:
-        index.build()
-    except Exception as exc:
-        logger.warning("Tool index build failed (check embeddings API config): %s", exc)
+    if _startup_phase(shutdown, "tool index build"):
+        logger.info("Building semantic tool index...")
+        try:
+            index.build()
+        except Exception as exc:
+            logger.warning("Tool index build failed (check embeddings API config): %s", exc)
 
     def agent_handler(
         user_id, text, progress_cb, images=None, *, prompt_id=None, trace_id=None, resume_from=None,
@@ -981,6 +1066,7 @@ def _run_with_model_services(
         notify_fn=notify,
         data_dir=data_dir,
         scheduled_max_iterations=scheduled_max_iter,
+        plan_work_tracker=plan_work_tracker,
     )
 
     # Wire the sole sub-agent factory into the builtin executor: one admission
@@ -994,6 +1080,7 @@ def _run_with_model_services(
         scheduler_config_path=str(paths.scheduler_config),
         builtin_executor=builtin,
         selector_redactor=selector_redactor,
+        stop_requested=lambda: shutdown.requested,
     )
     builtin.scheduler = scheduler  # wire scheduler into built-in tool
     # Scheduled job history is not operator context (isolate-job-execution,
@@ -1003,8 +1090,10 @@ def _run_with_model_services(
     # Graph extraction uses only its own explicit [graph_memory] route (ADR-0042);
     # it consults neither the model catalog nor Main.
     _embedder_fn = _build_embedder(root_embedding)
-    graph_memory_store, graph_memory_writer = _build_graph_memory(
-        app_cfg, paths, agent, builtin, vault_file, _embedder_fn,
+    graph_memory_store, graph_memory_writer = (
+        _build_graph_memory(app_cfg, paths, agent, builtin, vault_file, _embedder_fn)
+        if _startup_phase(shutdown, "graph memory start")
+        else (None, None)
     )
 
     logger.info("Starting Telegram bot...")
@@ -1020,6 +1109,7 @@ def _run_with_model_services(
         downloads_dir=downloads_dir,
         mcp_manager=mcp_manager,
         model_registry=model_registry,
+        shutdown=shutdown,
     )
     tg.agent = agent  # type: ignore[attr-defined]  # wire agent for confirm/resume and /models
     tg._graph_memory_store = graph_memory_store  # type: ignore[attr-defined]
@@ -1027,12 +1117,13 @@ def _run_with_model_services(
     tg._prompt_registry = prompt_registry  # type: ignore[attr-defined]  # wire prompt registry for /prompts and lifecycle
 
     # Startup checkpoint scan — notify operator of recoverable runs.
-    try:
-        startup_notice = startup_checkpoint_notice(checkpoint_store)
-        if startup_notice is not None:
-            notify(startup_notice)
-    except Exception as exc:
-        logger.warning("Startup checkpoint scan failed: %s", exc)
+    if _startup_phase(shutdown, "checkpoint scan"):
+        try:
+            startup_notice = startup_checkpoint_notice(checkpoint_store)
+            if startup_notice is not None:
+                notify(startup_notice)
+        except Exception as exc:
+            logger.warning("Startup checkpoint scan failed: %s", exc)
 
     # Wire the Telegram interface into the MCP manager so OAuth redirect URLs
     # can be posted to the operator as inline buttons during the auth flow.
@@ -1044,15 +1135,50 @@ def _run_with_model_services(
     # operator for approval via inline buttons before executing.
     builtin._subagent_confirm_prompt_fn = tg.send_subagent_confirmation_prompt
 
-    scheduler.start()
+    # Daemon drain (drain-workers-before-teardown): close every owner's
+    # admission before waiting on any, then wait for each owner's admitted
+    # work through its cleanup. Telegram drives it off its event loop after
+    # ingress stops; the finally below drives it when Telegram never ran.
+    supervisor = builtin._supervisor
+    owner_drain = OwnerDrain(
+        # Required, non-blocking admission closures.
+        close=(
+            scheduler.close_admission,
+            supervisor.close_admission,
+            plan_work_tracker.close_admission,
+        ),
+        # Best-effort cancellation and queue terminalization, started off the
+        # loop before any handler or owner barrier is awaited.
+        cancel=(builtin.shutdown,),
+        # Best-effort bounded join of the scheduler poller.
+        best_effort=(scheduler.stop,),
+        # Required completion proofs.
+        wait=(
+            scheduler.wait_drained,
+            supervisor.wait_drained,
+            plan_work_tracker.wait_drained,
+        ),
+    )
+    shutdown.start_overdue_watch()
     try:
-        tg.run()
-    except KeyboardInterrupt:
-        logger.info("Shutdown requested.")
+        # A stop requested during startup is sticky: never start dispatching. A
+        # request racing this check is covered by the scheduler's stop predicate
+        # and the drain's admission closure. Inside the try so a startup
+        # failure still drains admitted work and takes the cleanup path below.
+        if not shutdown.requested:
+            scheduler.start()
+        tg.run(drain=owner_drain)
     finally:
-        scheduler.stop()
-        # Read the current conversation_id at shutdown — it may have been rotated
-        # by /reset during the session, so we cannot use the startup variable.
+        # Converge every exit (stop request, polling exit, startup failure) on
+        # one drain; dependent teardown and PID lock release wait for it. An
+        # unproven drain never tears down: it holds here until ended externally.
+        shutdown.request()
+        try:
+            owner_drain.wait_drained()
+        except DrainUnconfirmedError:
+            shutdown.hold_unconfirmed()
+            raise
+        shutdown.mark_drained()
         current_conv_id = getattr(builtin, "conversation_id", "") or conversation_id
         if current_conv_id:
             try:
@@ -1062,7 +1188,6 @@ def _run_with_model_services(
                 )
             except Exception:  # noqa: BLE001
                 logger.warning("Failed to save conversation on shutdown", exc_info=True)
-        builtin.shutdown()
         # Clean up per-session nsjail temp dir
         try:
             shutil.rmtree(nsjail_session_tmpdir, ignore_errors=True)
@@ -1088,8 +1213,6 @@ def _run_with_model_services(
         if mcp_manager:
             mcp_manager.close_all()
             logger.info("MCP servers closed.")
-        logger.info("Agent stopped.")
-        agent_logging.shutdown_log_store()
 
 
 if __name__ == "__main__":

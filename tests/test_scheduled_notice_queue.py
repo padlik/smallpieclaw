@@ -20,6 +20,7 @@ from telegram.constants import ParseMode
 
 from model_registry import ModelRegistry
 from tests.model_stores import ModelStores
+from tests.telegram_runner_helpers import open_transport
 from telegram_formatter import ResultNotice, details_callback_data, format_result_notice
 from telegram_interface import TelegramInterface
 
@@ -42,7 +43,7 @@ def _make_iface(scheduler=None) -> TelegramInterface:
     """Real interface (no bot built) with a recording send_message."""
     iface = TelegramInterface(_CONFIG, MagicMock(return_value="done"), scheduler=scheduler, model_registry=_empty_registry())
     iface._app = SimpleNamespace(bot=SimpleNamespace(send_message=AsyncMock()))
-    iface._loop = asyncio.get_running_loop()
+    open_transport(iface, asyncio.get_running_loop())
     return iface
 
 

@@ -283,6 +283,9 @@ class RootHarness:
         self.tmp_dir = tmp_path / "agent-tmp"
         self.paths = xdg_paths(AGENT_NAME)
         self.hold: Callable[[RootHarness], None] | None = None
+        # Optional daemon stop request handed to ``main._run`` (shutdown tests).
+        self.shutdown: Any = None
+        self.telegram_run_kwargs: dict[str, Any] = {}
         self.events: list[str] = []
         self.requests: list[httpx.Request] = []
         self.unexpected: list[str] = []
@@ -363,6 +366,16 @@ class RootHarness:
                 """Record stop."""
                 harness.events.append("scheduler:stop")
 
+            def close_admission(self) -> None:
+                """Record admission closure."""
+                harness.events.append("scheduler:close_admission")
+
+            def wait_drained(self, timeout: float | None = None) -> bool:
+                """Record the drain wait; the fake has no work."""
+                del timeout
+                harness.events.append("scheduler:wait_drained")
+                return True
+
         class FakeTelegram:
             """Polling boundary: ``run()`` executes the hold with startup complete."""
 
@@ -372,13 +385,15 @@ class RootHarness:
                 harness.telegram = self
                 harness.events.append("telegram:init")
 
-            def run(self) -> None:
+            def run(self, **kwargs: object) -> None:
                 """Snapshot startup products, then execute the test hold."""
                 harness.events.append("telegram:run")
+                harness.telegram_run_kwargs = dict(kwargs)
                 harness.llm_clients_at_hold = len(harness.llm_clients)
                 harness.embedding_clients_at_hold = list(harness.embedding_clients)
                 if harness.hold is not None:
                     harness.hold(harness)
+                harness.events.append("telegram:run:returned")
 
             def send_message_to_users(self, message: str) -> None:
                 """Record an operator notice instead of sending it."""
@@ -449,7 +464,7 @@ class RootHarness:
             self._install_real_logging()
         else:
             mp.setattr(agent_logging, "setup_logging", setup_logging)
-            mp.setattr(agent_logging, "shutdown_log_store", lambda: None)
+            mp.setattr(agent_logging, "shutdown_log_store", lambda **_kwargs: None)
         mp.setattr(main_mod, "_bootstrap_dot_home", bootstrap_dot_home)
         if self.real_scheduler:
             self._install_real_scheduler()
@@ -862,10 +877,11 @@ class RootHarness:
         self.app_cfg = app_cfg
         assert app_cfg.graph_memory.enabled is graph_enabled
         try:
+            extra = {} if self.shutdown is None else {"shutdown": self.shutdown}
             main_mod._run(
                 cfg=cfg, app_cfg=app_cfg, paths=self.paths,
                 downloads_dir=str(self.workspace / "downloads"), tmp_dir=str(self.tmp_dir),
-                workspace_dir=str(self.workspace), agent_name=AGENT_NAME,
+                workspace_dir=str(self.workspace), agent_name=AGENT_NAME, **extra,
             )
         finally:
             self.open_clients_at_exit = [c for c in self.http_clients if not c.is_closed]

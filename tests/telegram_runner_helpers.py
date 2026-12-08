@@ -8,10 +8,12 @@ helper is bounded so a regression fails instead of hanging.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import secrets
+import threading
 import time
 from collections import deque
-from typing import Any, Optional
+from typing import Any, Iterator, Optional
 from unittest.mock import AsyncMock, MagicMock
 
 BARRIER_TIMEOUT = 2.0
@@ -171,3 +173,41 @@ def bind_session_admission(iface: Any) -> asyncio.Lock:
     for name in ("_session_busy", "_admitted_session", "_detach_pending_offers", "_deliver_deferred_offers"):
         setattr(iface, name, getattr(TelegramInterface, name).__get__(iface))
     return iface._session_gate
+
+
+def open_transport(iface: Any, loop: Any) -> None:
+    """Put *iface*'s Telegram transport in the open state on *loop* (as ``run()`` does)."""
+    import telegram_interface
+
+    if not hasattr(iface, "_transport_lock"):
+        iface._transport_lock = threading.Lock()
+    for name, value in (
+        ("_accepted_sends", 0), ("_send_tasks", set()), ("_sends_changed", None),
+        ("_update_tasks", set()),
+    ):
+        if not hasattr(iface, name):
+            setattr(iface, name, value)
+    iface._loop = loop
+    iface._transport_state = telegram_interface._TRANSPORT_OPEN
+
+
+@contextlib.contextmanager
+def background_loop() -> Iterator[asyncio.AbstractEventLoop]:
+    """Run an event loop on a helper thread for thread-safe send tests."""
+    loop = asyncio.new_event_loop()
+    ready = threading.Event()
+
+    def serve() -> None:
+        asyncio.set_event_loop(loop)
+        loop.call_soon(ready.set)
+        loop.run_forever()
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    assert ready.wait(BARRIER_TIMEOUT), "background loop never started"
+    try:
+        yield loop
+    finally:
+        loop.call_soon_threadsafe(loop.stop)
+        thread.join(BARRIER_TIMEOUT)
+        loop.close()

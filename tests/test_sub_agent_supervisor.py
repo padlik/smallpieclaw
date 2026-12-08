@@ -1243,7 +1243,7 @@ class TestStoppingRefusalAtSpawnBoundary:
         assert "shutting down" in res["error"]
         assert "restart" in res["suggestion"].lower()
         assert read_execution(res) == "refused"
-        assert runner.closed is True
+        assert runner.closed is False  # admission closed: never constructed
         assert finish_calls == []
 
     @pytest.mark.parametrize("error", [
@@ -1876,7 +1876,7 @@ class TestShutdownHandoff:
             h.supervisor.submit(h.request(h.queued, scheduled=True), h.options())
 
         self._rejected(h, h.queued)
-        assert h.queued.close.call_count == 1
+        assert h.queued.close.call_count == 0  # never constructed
         h.finish_cb.assert_not_called()
         assert h.supervisor._entries == {}
 
@@ -1891,7 +1891,7 @@ class TestShutdownHandoff:
 
         assert isinstance(caught.value, RuntimeError)
         self._rejected(h, h.queued)
-        assert h.queued.close.call_count == 1
+        assert h.queued.close.call_count == 0  # never constructed
         h.finish_cb.assert_not_called()
         assert h.supervisor._entries == {}
 
@@ -1932,7 +1932,7 @@ class TestShutdownHandoff:
             assert not t.is_alive()
 
             self._rejected(h, h.queued)
-            assert h.queued.close.call_count == 1
+            assert h.queued.close.call_count == 0  # never constructed
             assert h.supervisor._entries.get("sa-queued") is None
         finally:
             resume.set()
@@ -2030,7 +2030,7 @@ class TestShutdownEdges:
 
             assert len(outcome) == 1
             assert reentrant.run_calls == 0
-            assert reentrant.close.call_count == 1
+            assert reentrant.close.call_count == 0  # never constructed
             assert get_registry().get("sa-reentrant") is None
             assert h.queued.close.call_count == 1
         finally:

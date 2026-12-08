@@ -165,6 +165,13 @@ def _result_is_failure(result: object) -> bool:
 
 
 @dataclass
+class _Handoff:
+    """Records whether a submission's in-flight count moved to an accepted entry."""
+
+    transferred: bool = False
+
+
+@dataclass
 class _AcceptedEntry:
     """An accepted submission that has not yet completed terminal cleanup."""
 
@@ -191,6 +198,42 @@ class SubAgentSupervisor:
         self._submit_lock = threading.RLock()
         self._entries: dict[str, _AcceptedEntry] = {}
         self._stopping = False
+        # Daemon drain accounting (guarded by ``_submit_lock`` via the
+        # condition): submissions still constructing/rolling back, plus
+        # accepted agent ids whose outermost cleanup has not finished. Only
+        # ``_retire_entry`` or a rejected submission's rollback retires work;
+        # bounded shutdown and per-turn drain windows never do.
+        self._drain_cond = threading.Condition(self._submit_lock)
+        self._inflight_submits = 0
+        self._undrained_ids: set[str] = set()
+
+    def close_admission(self) -> None:
+        """Refuse new submissions; idempotent and thread-safe.
+
+        A submission already past entry is either rejected at its final
+        handoff with full rollback or was accepted and stays tracked.
+        """
+        with self._submit_lock:
+            self._stopping = True
+
+    def active_work_count(self) -> int:
+        """Return in-flight submissions plus accepted entries not yet cleaned up."""
+        with self._submit_lock:
+            return self._inflight_submits + len(self._undrained_ids)
+
+    def wait_drained(self, timeout: Optional[float] = None) -> bool:
+        """Block until all tracked work has finished cleanup; False on timeout."""
+        with self._drain_cond:
+            return self._drain_cond.wait_for(
+                lambda: self._inflight_submits == 0 and not self._undrained_ids,
+                timeout=timeout,
+            )
+
+    def _end_inflight_submit(self) -> None:
+        """Retire one submission that ended without being accepted."""
+        with self._drain_cond:
+            self._inflight_submits -= 1
+            self._drain_cond.notify_all()
 
     def register_active_turn(self, turn_id: str) -> None:
         """Mark *turn_id* as an operator turn whose confirmation channel is live."""
@@ -390,6 +433,30 @@ class SubAgentSupervisor:
         runs reach ``submit``. No background task and no ``finish_cb`` fire on
         synchronous admission failure.
         """
+        # Admission gate and in-flight count are one atomic step: after
+        # close_admission() a fresh submission never constructs a runner or
+        # touches shared dependencies. Admitted construction is counted so
+        # drain observes it and any rejection rollback; acceptance transfers
+        # the count to the entry.
+        with self._drain_cond:
+            if self._stopping:
+                raise SupervisorStoppingError("sub-agent supervisor is shutting down")
+            self._inflight_submits += 1
+        # Set by _submit_counted under _submit_lock at the moment accounting
+        # moves to the entry (and cleared again if launch fails), so ownership
+        # never depends on the shape of the returned dict.
+        handoff = _Handoff()
+        try:
+            return self._submit_counted(request, options, handoff)
+        finally:
+            if not handoff.transferred:
+                self._end_inflight_submit()
+
+    def _submit_counted(
+        self, request: SubmissionRequest, options: SupervisionOptions, handoff: "_Handoff",
+    ) -> dict:
+        """Body of :meth:`submit`; the caller owns in-flight accounting until
+        *handoff* records the transfer to an accepted entry."""
         from sub_agent_registry import register_run
 
         factory_kwargs = request.factory_kwargs
@@ -464,12 +531,20 @@ class SubAgentSupervisor:
                 if self._stopping:
                     raise SupervisorStoppingError("sub-agent supervisor is shutting down")
                 self._entries[runner.agent_id] = entry
+                # Transfer drain accounting to the entry before launch so an
+                # inline worker can retire it; reverted if launch fails.
+                self._inflight_submits -= 1
+                self._undrained_ids.add(runner.agent_id)
+                handoff.transferred = True
                 try:
                     entry.future = self._pool.submit(
                         lambda: self._run_and_notify(request, options, runner, record)
                     )
                 except BaseException:
                     self._entries.pop(runner.agent_id, None)
+                    self._undrained_ids.discard(runner.agent_id)
+                    self._inflight_submits += 1
+                    handoff.transferred = False
                     raise
         except BaseException:
             # Pre-acceptance failure (including cancellation): independently
@@ -809,8 +884,10 @@ class SubAgentSupervisor:
 
     def _retire_entry(self, agent_id: str) -> None:
         """Forget an accepted entry once its outermost cleanup has finished."""
-        with self._submit_lock:
+        with self._drain_cond:
             self._entries.pop(agent_id, None)
+            self._undrained_ids.discard(agent_id)
+            self._drain_cond.notify_all()
 
     def _finalize_cancelled_entry(self, entry: "_AcceptedEntry") -> None:
         """Run cancellation-only terminal effects for work that never started.
@@ -1019,8 +1096,8 @@ class SubAgentSupervisor:
         """
         from sub_agent_registry import get_registry
 
+        self.close_admission()
         with self._submit_lock:
-            self._stopping = True
             accepted = list(self._entries.values())
         for entry in accepted:
             entry.record.cancel()

@@ -494,6 +494,68 @@ def _attempt_observer(sink: Optional[list[str]]) -> Callable[[Any], None]:
     return _observe
 
 
+def _once(fn: Callable[[], None]) -> Callable[[], None]:
+    """Return a thread-safe wrapper that invokes *fn* at most once."""
+    lock = threading.Lock()
+    done = [False]
+
+    def _call() -> None:
+        with lock:
+            if done[0]:
+                return
+            done[0] = True
+        fn()
+
+    return _call
+
+
+class PlanWorkTracker:
+    """Daemon-owned, thread-safe accounting of plan step and diagnostic work.
+
+    One tracker is shared by every :class:`PlanExecutor` in the daemon. A unit
+    is admitted before its future is submitted and released only when the
+    worker thread has finished its own cleanup, so work detached by a parent
+    timeout or cancellation still counts until it actually ends.
+    """
+
+    def __init__(self) -> None:
+        self._cond = threading.Condition()
+        self._active = 0
+        self._closed = False
+
+    def try_admit(self) -> bool:
+        """Atomically admit one unit of work; return False once closed."""
+        with self._cond:
+            if self._closed:
+                return False
+            self._active += 1
+            self._cond.notify_all()
+            return True
+
+    def release(self) -> None:
+        """Mark one admitted unit as fully finished and wake drain waiters."""
+        with self._cond:
+            self._active -= 1
+            if self._active <= 0:
+                self._active = 0
+                self._cond.notify_all()
+
+    def close_admission(self) -> None:
+        """Refuse all later admissions. Idempotent and thread-safe."""
+        with self._cond:
+            self._closed = True
+
+    def wait_drained(self, timeout: float | None = None) -> bool:
+        """Block until no admitted work remains; return False on timeout."""
+        with self._cond:
+            return self._cond.wait_for(lambda: self._active == 0, timeout=timeout)
+
+    def active_work_count(self) -> int:
+        """Return the number of admitted units that have not finished."""
+        with self._cond:
+            return self._active
+
+
 class PlanExecutor:
     """Execute an :class:`ExecutionPlan` by running each step in a sub-agent.
 
@@ -506,15 +568,21 @@ class PlanExecutor:
         sub_agent_factory: Optional callable used to create a :class:`SubAgentRunner`
             for each step. If not provided, the executor attempts to use the
             built-in executor available on the :class:`ReactContext`.
+        work_tracker: Optional daemon-owned :class:`PlanWorkTracker`. When set,
+            each step future is admitted through it and released only after
+            the step (including diagnostics) finishes its cleanup; ``None``
+            keeps the untracked behaviour.
     """
 
     def __init__(
         self,
         max_concurrent: int = 6,
         sub_agent_factory: Optional[Callable] = None,
+        work_tracker: Optional[PlanWorkTracker] = None,
     ):
         self.max_concurrent = max(1, max_concurrent)
         self._sub_agent_factory = sub_agent_factory
+        self._work_tracker = work_tracker
         self._error_registry = ErrorTypeRegistry()
         self._active_runners: dict[str, Any] = {}  # step_id -> runner
         self._active_lock = threading.Lock()
@@ -625,6 +693,25 @@ class PlanExecutor:
             f"Analyze why plan step '{step.id}' using tool '{tool}' failed with "
             f"error_type '{error_type}': {error}. Suggest an alternative approach."
         )
+        tracker = self._work_tracker
+        if tracker is None:
+            return self._run_diagnostic(step, task, ctx, factory, cancel_event)
+        if not tracker.try_admit():
+            return "Diagnostic analysis unavailable: daemon is shutting down"
+        try:
+            return self._run_diagnostic(step, task, ctx, factory, cancel_event)
+        finally:
+            tracker.release()
+
+    def _run_diagnostic(
+        self,
+        step: PlanStep,
+        task: str,
+        ctx: ReactContext,
+        factory: Callable,
+        cancel_event: threading.Event,
+    ) -> str:
+        """Build, run and clean up one diagnostic sub-agent for *step*."""
         try:
             runner = factory(
                 model=None,
@@ -832,12 +919,51 @@ class PlanExecutor:
             if cancel_event.is_set() or time.monotonic() >= deadline:
                 cancel_event.set()
                 break
-            future = pool.submit(
-                self._execute_step_with_recovery,
-                step, ctx, factory, cancel_event,
-            )
+            tracker = self._work_tracker
+            if tracker is None:
+                future = pool.submit(
+                    self._execute_step_with_recovery,
+                    step, ctx, factory, cancel_event,
+                )
+            elif not tracker.try_admit():
+                # Daemon is draining: refuse with the existing skip shape.
+                future = Future()
+                future.set_result(self._skip_step(step, "daemon is shutting down"))
+            else:
+                retire = _once(tracker.release)
+                try:
+                    future = pool.submit(
+                        self._tracked_step, retire, step, ctx, factory, cancel_event,
+                    )
+                except BaseException:
+                    retire()  # launch failed: roll back admission
+                    raise
+                # A queued future cancelled before its worker starts never
+                # runs _tracked_step, so retire it from the cancellation.
+                future.add_done_callback(
+                    lambda f, r=retire: r() if f.cancelled() else None
+                )
             futures[future] = step.id
         return pool, futures
+
+    def _tracked_step(
+        self,
+        retire: Callable[[], None],
+        step: PlanStep,
+        ctx: ReactContext,
+        factory: Callable,
+        cancel_event: threading.Event,
+    ) -> dict:
+        """Run a step (and any diagnostic) and retire its admission afterwards.
+
+        The release happens on the worker thread only after the step's own
+        runner and diagnostic cleanup have returned, so parent timeout or
+        cancellation never retires the work early.
+        """
+        try:
+            return self._execute_step_with_recovery(step, ctx, factory, cancel_event)
+        finally:
+            retire()
 
     def _drain_pending(
         self,

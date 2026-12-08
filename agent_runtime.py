@@ -217,7 +217,11 @@ class AgentRuntime:
         notify_fn: object = None,
         data_dir: str = "data",
         scheduled_max_iterations: int = 100,
+        plan_work_tracker: object = None,
     ) -> None:
+        # Daemon-owned Optional[PlanWorkTracker], carried into every sub-agent
+        # controller so plans run by sub-agents are counted by daemon drain.
+        self._plan_work_tracker = plan_work_tracker
         # Typed agent config, embedding dependency + runtime path bundle;
         # validated by create() before any allocation.
         self._agent_cfg = agent_cfg
@@ -295,6 +299,8 @@ class AgentRuntime:
         # PARENT CONTEXT section and select the sub-agent prompt variant.
         ctx._context_payload = controller._context_payload
         ctx._prompt_variant = controller._prompt_variant
+        # Daemon plan-work accounting (set on root and sub-agent controllers).
+        ctx.plan_work_tracker = getattr(controller, "plan_work_tracker", None)
         return ctx
 
     def create(
@@ -419,4 +425,5 @@ class AgentRuntime:
             context_payload=options.context_payload,
             prompt_variant=options.prompt_variant,
         )
+        runner._agent.plan_work_tracker = self._plan_work_tracker  # type: ignore[attr-defined]
         return runner

@@ -305,6 +305,10 @@ class ReactContext:
     # Strategy memory — Optional[StrategyMemory]; None when disabled/unconfigured
     strategy_memory: Optional[object] = None
 
+    # Daemon-owned Optional[PlanWorkTracker]; plan step/diagnostic work is
+    # admitted on it so shutdown waits for that work's cleanup. None = untracked.
+    plan_work_tracker: Optional[object] = None
+
 
 
     # Creativity mode for prompt assembly — passed through to prompt_loader
@@ -1999,7 +2003,9 @@ def _run_plan(
             steps=steps,
             timeout=plan_data.get("timeout", 300),
         )
-        executor = PlanExecutor(max_concurrent=ctx.max_subagents)
+        executor = PlanExecutor(
+            max_concurrent=ctx.max_subagents, work_tracker=ctx.plan_work_tracker,
+        )
         plan_result, plan_disposition = consume_execution(
             executor.execute(plan, ctx, progress_cb=progress)
         )

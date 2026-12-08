@@ -355,10 +355,8 @@ def test_scheduled_launch_against_stopping_supervisor_is_generic_failure_release
          patch("sub_agent_registry.get_registry", return_value=_registry()):
         sched._run_job(_JOB_TAG)
 
-    assert len(factory.calls) == 1  # runner was built, then rolled back
-    (runner,) = factory.runners
-    runner.close.assert_called_once_with()  # rollback closed the returned runner
-    runner.run.assert_not_called()  # never executed
+    assert len(factory.calls) == 0  # admission closed: no runner is constructed
+    assert factory.runners == []
     assert release.call_count == 1  # scheduler release only; no accepted-task finish
     (alert,) = [c.args[0] for c in sched.notify.call_args_list]
     assert "failed to spawn" in alert

@@ -776,6 +776,8 @@ Sub-agents cannot spawn further sub-agents (max depth: 1).
 
 During shutdown, queued sub-agents are cancelled and cleaned up before the normal bounded wait for running work. Running clients remain open until their execution unwinds; this does not add a time limit to synchronous cleanup callbacks. New spawn requests are refused while the supervisor is stopping, with guidance to restart the agent before retrying. Scheduled launch failures retain their existing reporting.
 
+Ctrl-C or SIGTERM starts a graceful shutdown: the daemon stops accepting new work and waits for admitted work and its cleanup to finish. `Shutdown is overdue` means the daemon is still waiting, with shared services open and the PID lock held. It does not mean `Agent stopped.` Pressing Ctrl-C again does not force an exit. If a hard stop is required, the service manager enforces it; a forced stop does not guarantee cleanup or that the current conversation was saved.
+
 ### LLM providers & resilience
 
 | `type` value | Provider | Notes |

@@ -10,7 +10,25 @@ so the outgoing message is always valid Telegram HTML.
 from __future__ import annotations
 
 import time
+from collections.abc import Iterator
 from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+
+from tests.telegram_runner_helpers import background_loop, open_transport
+
+_LOOP: list = []
+
+
+@pytest.fixture(autouse=True)
+def _transport_loop() -> Iterator[None]:
+    """Serve the open Telegram transport on a background loop for each test."""
+    with background_loop() as loop:
+        _LOOP.append(loop)
+        try:
+            yield
+        finally:
+            _LOOP.clear()
 
 
 def _make_iface(allowed_id: int = 42):
@@ -28,8 +46,15 @@ def _make_iface(allowed_id: int = 42):
     app = MagicMock()
     app.bot = bot
     iface._app = app
-    iface._loop = None  # forces the asyncio.run(_send()) fallback path
+    open_transport(iface, _LOOP[0])
     return iface, bot
+
+
+def _deliver(iface, *args, **kwargs) -> None:
+    """Send the prompt and wait for its accepted delivery to finish."""
+    future = iface.send_subagent_confirmation_prompt(*args, **kwargs)
+    assert future is not None
+    future.result(5)
 
 
 def _sent_text(bot) -> str:
@@ -49,7 +74,7 @@ class TestSubagentPromptEscaping:
             "  + <setting name=\"debug\">true</setting>\n"
             "📦 Scope: Confirm grants <code>/srv/app</code> (all files under it) for this prompt; Till /reset grants it for the whole session"
         )
-        iface.send_subagent_confirmation_prompt("tok123", "file_patch", description)
+        _deliver(iface, "tok123", "file_patch", description)
 
         text = _sent_text(bot)
         # Raw, unescaped angle-bracket diff content must NOT appear (would break Telegram HTML).
@@ -63,7 +88,7 @@ class TestSubagentPromptEscaping:
             "Read file: <code>/data/a&b&c.txt</code>\n"
             "📦 Scope: Confirm grants <code>/data</code> (all files under it) for this prompt; Till /reset grants it for the whole session"
         )
-        iface.send_subagent_confirmation_prompt("tok", "file_read", description)
+        _deliver(iface, "tok", "file_read", description)
         text = _sent_text(bot)
         # A bare & would be rejected by Telegram's HTML parser.
         assert "a&b&c" not in text
@@ -71,21 +96,21 @@ class TestSubagentPromptEscaping:
 
     def test_tool_name_is_escaped(self):
         iface, bot = _make_iface()
-        iface.send_subagent_confirmation_prompt("tok", "file<>_write", "desc")
+        _deliver(iface, "tok", "file<>_write", "desc")
         text = _sent_text(bot)
         assert "file<>_write" not in text
         assert "file&lt;&gt;_write" in text
 
     def test_caller_tag_is_escaped(self):
         iface, bot = _make_iface()
-        iface.send_subagent_confirmation_prompt("tok", "file_write", "desc", caller_tag="sa<x>")
+        _deliver(iface, "tok", "file_write", "desc", caller_tag="sa<x>")
         text = _sent_text(bot)
         assert "sa<x>" not in text
         assert "sa&lt;x&gt;" in text
 
     def test_buttons_carry_token(self):
         iface, bot = _make_iface()
-        iface.send_subagent_confirmation_prompt("abc999", "file_write", "desc")
+        _deliver(iface, "abc999", "file_write", "desc")
         _, kwargs = bot.send_message.await_args
         markup = kwargs["reply_markup"]
         callbacks = [btn.callback_data for row in markup.inline_keyboard for btn in row]

@@ -211,8 +211,42 @@ class ConfirmationManager:
         self._headless_lock = threading.RLock()
         self.default_headless_timeout: int = 120
 
+        # --- Daemon shutdown (sticky, fail-closed) ---
+        # Guards registration of operator waits against the shutdown denial so
+        # a request can never register after the denial swept pending waits.
+        self._shutdown_lock = threading.Lock()
+        self._shutting_down = False
+
         # --- Grant ledger (depth-0 owned single ledger) ---
         self.grant_ledger = GrantLedger()
+
+    def deny_pending_for_shutdown(self) -> None:
+        """Deny every pending and future operator confirmation/extension (daemon shutdown only).
+
+        Fail-closed and sticky: pending tool confirmations resolve as denied,
+        pending extension prompts as ``'no'``, and later requests return the
+        same answer without prompting. Denied tokens are unregistered, so a
+        late operator approval cannot flip them. Ordinary turn cancellation
+        never calls this. Headless (sub-agent) confirmations are not touched:
+        they already end through their run's cancel event.
+        """
+        with self._shutdown_lock:
+            self._shutting_down = True
+            confirms = [(t, self._confirm_events.pop(t, None)) for t in list(self._confirm_events)]
+            extends = [(t, self._extend_events.pop(t, None)) for t in list(self._extend_events)]
+            for token, event in confirms:
+                self._confirm_results[token] = False
+                if event is not None:
+                    event.set()
+            for token, event in extends:
+                self._extend_results[token] = "no"
+                if event is not None:
+                    event.set()
+        if confirms or extends:
+            logger.info(
+                "Shutdown denied %d pending confirmation(s) and %d extension prompt(s)",
+                len(confirms), len(extends),
+            )
 
     # ------------------------------------------------------------------
     # Grant ledger convenience helpers
@@ -256,8 +290,11 @@ class ConfirmationManager:
         Returns True if the operator confirmed, False if denied/timed-out.
         """
         event = threading.Event()
-        self._confirm_events[token] = event
-        self._confirm_results[token] = False
+        with self._shutdown_lock:
+            if self._shutting_down:
+                return False  # daemon shutdown: deny without prompting
+            self._confirm_events[token] = event
+            self._confirm_results[token] = False
         try:
             progress_cb(f"{CONFIRM_PREFIX}:{token}:{tool_name}:{description}")
         except Exception:
@@ -300,8 +337,11 @@ class ConfirmationManager:
         """
         token = secrets.token_hex(4)
         event = threading.Event()
-        self._extend_events[token] = event
-        self._extend_results[token] = "no"
+        with self._shutdown_lock:
+            if self._shutting_down:
+                return "no"  # daemon shutdown: decline without prompting
+            self._extend_events[token] = event
+            self._extend_results[token] = "no"
         try:
             progress_cb(f"{EXTEND_PREFIX}:{token}:{max_steps}")
         except Exception:

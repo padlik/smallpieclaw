@@ -952,6 +952,7 @@ class Scheduler:
         scheduler_config_path: str = "scheduler.toml",
         builtin_executor=None,
         selector_redactor: Optional[Callable[[str], str]] = None,
+        stop_requested: Optional[Callable[[], bool]] = None,
     ):
         sched_cfg = config.get("scheduler", {})
         agent_cfg = config.get("agent", {})
@@ -991,6 +992,16 @@ class Scheduler:
         self._run_history: dict = {}  # tag → {last_run, last_error} — persisted forever
         self._thread: Optional[threading.Thread] = None
         self._stop_event = threading.Event()
+        # Drain accounting (daemon shutdown): a leaf Condition guarding only the
+        # admission flag and the count of admitted dispatch paths (poller,
+        # cron/once/manual dispatchers). Never held while joining, doing I/O
+        # or running callbacks.
+        self._drain_cond = threading.Condition(threading.Lock())
+        self._admission_closed = False
+        self._active_work = 0
+        # Optional root sticky stop predicate: a pure flag read (no locks, no
+        # I/O), consulted at every admission and by the poller loop.
+        self._stop_requested = stop_requested
 
         # Overlap detection: tracks tags of currently executing jobs
         self._running_jobs: set = set()
@@ -1066,8 +1077,65 @@ class Scheduler:
             count = len(self._jobs_meta)
         logger.info("Scheduler started with %d jobs.", count)
 
-    def stop(self) -> None:
+    def close_admission(self) -> None:
+        """Refuse every later dispatch and ask the poller to exit (idempotent).
+
+        Dispatches admitted before this call stay tracked until they return;
+        use :meth:`wait_drained` to wait for them.
+        """
+        with self._drain_cond:
+            self._admission_closed = True
         self._stop_event.set()
+
+    def wait_drained(self, timeout: Optional[float] = None) -> bool:
+        """Block until every admitted dispatch path has returned.
+
+        Returns True when drained, False if *timeout* seconds elapsed first.
+        """
+        with self._drain_cond:
+            return self._drain_cond.wait_for(lambda: self._active_work == 0, timeout)
+
+    def active_work_count(self) -> int:
+        """Return the number of admitted dispatch paths still running (diagnostics)."""
+        with self._drain_cond:
+            return self._active_work
+
+    def _try_admit(self) -> bool:
+        """Atomically admit one dispatch path unless admission is closed."""
+        with self._drain_cond:
+            if self._admission_closed or self._stop_is_requested():
+                return False
+            self._active_work += 1
+            return True
+
+    def _stop_is_requested(self) -> bool:
+        """Return True when the root's sticky stop predicate reports a stop."""
+        return self._stop_requested is not None and bool(self._stop_requested())
+
+    def _work_done(self) -> None:
+        """Retire one admitted dispatch path and wake drain waiters."""
+        with self._drain_cond:
+            self._active_work -= 1
+            if self._active_work == 0:
+                self._drain_cond.notify_all()
+
+    def _launch_dispatch(self, tag: str, manual: bool) -> bool:
+        """Admit and start a dispatcher thread; roll back if it cannot start."""
+        if not self._try_admit():
+            return False
+        try:
+            threading.Thread(
+                target=self._run_job,
+                kwargs={"tag": tag, "manual": manual, "admitted": True},
+                daemon=True,
+            ).start()
+        except BaseException:
+            self._work_done()
+            raise
+        return True
+
+    def stop(self) -> None:
+        self.close_admission()
         if self._thread:
             self._thread.join(timeout=5)
         # The loop is joined outside every lock; clearing the triggers and
@@ -1483,9 +1551,19 @@ class Scheduler:
                     "then reload the scheduler."
                 ),
             }
-        threading.Thread(
-            target=self._run_job, kwargs={"tag": resolved, "manual": True}, daemon=True
-        ).start()
+        try:
+            launched = self._launch_dispatch(resolved, manual=True)
+        except RuntimeError:
+            logger.error("Job '%s' could not start its run thread", resolved)
+            return {
+                "success": False,
+                "error": f"Job '{resolved}' could not be started: no run thread available. Retry later.",
+            }
+        if not launched:
+            return {
+                "success": False,
+                "error": f"Job '{resolved}' not started: the scheduler is stopping.",
+            }
         logger.info("Job '%s' triggered manually (run_now)", resolved)
         return {"success": True}
 
@@ -1933,7 +2011,24 @@ class Scheduler:
                     self._config_generation += 1
         self._save_state()
 
-    def _run_job(self, tag: str, manual: bool = False) -> None:
+    def _run_job(self, tag: str, manual: bool = False, admitted: bool = False) -> None:
+        """Dispatch one job under drain accounting.
+
+        ``admitted`` is True when the launcher already admitted this path
+        (poller cron and ``run_now`` threads); otherwise (the schedule-library
+        once trigger, direct calls) it is admitted here and refused once
+        admission has closed. The path stays tracked until it returns,
+        including state writes and once-job removal after child handoff.
+        """
+        if not admitted and not self._try_admit():
+            logger.info("Job %s not started: the scheduler is stopping.", tag)
+            return
+        try:
+            self._dispatch_job(tag, manual)
+        finally:
+            self._work_done()
+
+    def _dispatch_job(self, tag: str, manual: bool = False) -> None:
         """Dispatch a scheduled job execution.
 
         Thin dispatcher: overlap check → route to the appropriate strategy.
@@ -3275,7 +3370,18 @@ class Scheduler:
 
     def _run_loop(self) -> None:
         """Poll every 30 seconds. Fire cron jobs whose next_run has passed; run once-jobs via schedule lib."""
-        while not self._stop_event.is_set():
+        # The poller admits itself: after admission closes it exits at once,
+        # otherwise it stays tracked until its loop returns.
+        if not self._try_admit():
+            return
+        try:
+            self._poll_until_stopped()
+        finally:
+            self._work_done()
+
+    def _poll_until_stopped(self) -> None:
+        """Run poller iterations until the stop event is set."""
+        while not self._stop_event.is_set() and not self._stop_is_requested():
             try:
                 self._process_pending_commands()
                 # Cron job check (local time)
@@ -3295,7 +3401,12 @@ class Scheduler:
                         continue
                     if now_local >= next_run:
                         # Fire in background thread
-                        threading.Thread(target=self._run_job, kwargs={"tag": tag}, daemon=True).start()
+                        if not self._launch_dispatch(tag, manual=False):
+                            logger.info("Job %s not started: the scheduler is stopping.", tag)
+                            # Admission refused (closed or root stop requested):
+                            # end the poller without waiting for its next tick.
+                            self._stop_event.set()
+                            break
                         # Schedule next occurrence using the natural (un-jittered) fire time as
                         # the croniter base. Using now_local would return the same tick when the
                         # job fired early due to negative startup jitter (double-execution bug).

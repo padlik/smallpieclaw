@@ -853,6 +853,10 @@ class AgentController:
             self._cancel_event.set()
         logger.info("Cancel requested by operator label=%s", self.label)
 
+    def deny_confirmations_for_shutdown(self) -> None:
+        """Daemon shutdown only: deny pending and future root operator confirmations."""
+        self._confirmation.deny_pending_for_shutdown()
+
     def resume(self, token: str, confirmed: bool) -> None:
         """Called by TelegramInterface when user responds to a file_write/shell confirmation."""
         self._confirmation.signal_confirmation(token, confirmed)

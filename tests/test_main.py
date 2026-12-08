@@ -1770,7 +1770,8 @@ class TestRootGraphShutdown:
             events = root.events
             ordered = [events.index(name) for name in (
                 "graph:extraction_client:close", "graph:writer:stop:returned",
-                "graph:store:close", "log_store:shutdown", "embedding:close:root",
+                # The SQLite log sink drains last, after the root's own clients close.
+                "graph:store:close", "embedding:close:root", "log_store:shutdown",
             )]
             assert ordered == sorted(ordered), events
             assert events.count("graph:store:close") == events.count("embedding:close:root") == 1

@@ -194,7 +194,7 @@ def pytest_report_header(config: pytest.Config) -> list[str]:
     return ["nsjail VM tests: Lima detected — VM fixture will provision nsjail"]
 
 
-def pytest_terminal_summary(terminalreporter, exitstatus, config) -> None:
+def pytest_terminal_summary(terminalreporter, config) -> None:
     """Print a prominent notice when nsjail tests were skipped.
 
     This appears at the end of the test run so the user sees it even if the

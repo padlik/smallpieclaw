@@ -18,15 +18,17 @@ import logging
 import os
 import re
 import secrets
+import threading
 import time
 from collections import deque
 from dataclasses import dataclass
 from functools import partial
-from concurrent.futures import Future
-from typing import AsyncIterator, Callable, Optional
+from concurrent.futures import Future, InvalidStateError
+from typing import AsyncIterator, Callable, Coroutine, Optional, Protocol
 
 import httpx
 
+from daemon_shutdown import UNCONFIRMED_ERROR, DrainUnconfirmedError, ShutdownRequest
 from model_registry import ModelRegistryError
 from trace_context import new_trace_id
 from turn_completion import await_to_completion
@@ -35,10 +37,12 @@ from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Upd
 from telegram.constants import ChatAction, ParseMode
 from telegram.ext import (
     Application,
+    ApplicationHandlerStop,
     CallbackQueryHandler,
     CommandHandler,
     ContextTypes,
     MessageHandler,
+    TypeHandler,
     filters,
 )
 
@@ -88,6 +92,43 @@ def _task_text_with_artifact(
         f"- path: {dest}\n"
         f"- size: {size_str}"
     )
+
+
+# Name python-telegram-bot gives its updater polling task; watched so an
+# unexpected polling exit converges on the same graceful drain.
+_PTB_POLLING_TASK_NAME = "Updater:start_polling:polling_task"
+
+# Callback answers that only resolve already-admitted work stay accepted
+# while quiescing; every other update is refused once a stop is requested.
+_DRAIN_ACCEPTED_CALLBACKS = ("confirm_", "subconfirm_")
+
+# Transport states: sends are accepted only while OPEN.
+_TRANSPORT_NEW = "new"
+_TRANSPORT_OPEN = "open"
+_TRANSPORT_CLOSED = "closed"
+
+# Result of a root turn whose worker starts after a stop request.
+_CANCELLED_RESULT = "[Cancelled]"
+_SHUTTING_DOWN_TEXT = "🛑 The agent is shutting down; this request was not started."
+
+
+class DrainHooks(Protocol):
+    """Daemon owner drain driven by the Telegram lifecycle."""
+
+    def close_admission(self) -> None:
+        """Close every owner's admission (non-blocking, idempotent)."""
+
+    def begin_cancellation(self) -> bool:
+        """Start owner cancellation off the calling thread; False if it could not start."""
+
+    def wait_drained(self) -> None:
+        """Block until all owners' work has finished; raise DrainUnconfirmedError if unproven."""
+
+
+def _stop_requested(iface: object) -> bool:
+    """True once *iface*'s daemon stop request has been made."""
+    shutdown = getattr(iface, "_shutdown", None)
+    return isinstance(shutdown, ShutdownRequest) and shutdown.requested
 
 
 def _classify_final_status(result: str) -> str:
@@ -283,19 +324,16 @@ class _ProgressPanel:
         if not force and now - self._last_edit_ts < self._MIN_EDIT_INTERVAL:
             return
         self._last_edit_ts = now
-        asyncio.run_coroutine_threadsafe(
-            self._interface._safe_edit_html(
+        self._interface._submit_send(self._interface._safe_edit_html(
                 self._status_message, self.build_panel()
-            ),
-            self._loop,
-        )
+            ))
 
     def milestone_notify(self, step: int) -> None:
         """Send a non-blocking Telegram milestone notification.
 
-        Dispatched from the react loop worker thread onto the bot's asyncio
-        event loop via ``run_coroutine_threadsafe``. The returned Future is
-        discarded (fire-and-forget) so the agent never waits for delivery.
+        Dispatched from the react loop worker thread as a tracked Telegram
+        send (see ``TelegramInterface._submit_send``); the agent never waits
+        for delivery.
         """
         loop = self._loop
         if loop is None or not loop.is_running():
@@ -314,7 +352,7 @@ class _ProgressPanel:
                 pass
 
         try:
-            asyncio.run_coroutine_threadsafe(_send(), loop)
+            self._interface._submit_send(_send())
         except Exception:
             pass
 
@@ -329,15 +367,14 @@ class _ProgressPanel:
             getattr(self._interface, "agent", None), "builtin_executor", None
         )
         zone_path = builtin._zone_paths.get(token, "") if builtin is not None else ""
-        asyncio.run_coroutine_threadsafe(
+        self._interface._submit_send(
             self._interface._send_confirmation_prompt(
                 self._update.effective_message,
                 token,
                 tool_name,
                 description,
                 zone_path=zone_path,
-            ),
-            self._loop,
+            )
         )
 
     def _handle_file_progress(self, msg: str) -> None:
@@ -349,12 +386,9 @@ class _ProgressPanel:
         except Exception:
             file_path, caption = "", ""
         if file_path:
-            asyncio.run_coroutine_threadsafe(
-                self._interface._send_file_to_chat(
+            self._interface._submit_send(self._interface._send_file_to_chat(
                     self._update.effective_message, file_path, caption
-                ),
-                self._loop,
-            )
+                ))
 
     def _handle_tool_end_progress(self, msg: str) -> None:
         """Handle ``__TOOL_END__:{ok|fail}:{tool_name}`` signals."""
@@ -381,12 +415,9 @@ class _ProgressPanel:
             )
         # If verbose, send the verbose payload as a separate event
         if self._interface._verbose and verbose_payload:
-            asyncio.run_coroutine_threadsafe(
-                self._interface._send_verbose_event(
+            self._interface._submit_send(self._interface._send_verbose_event(
                     self._ctx.bot, self._chat_id, verbose_payload
-                ),
-                self._loop,
-            )
+                ))
         self.flush_panel()
 
     def _handle_drain_progress(self, msg: str) -> None:
@@ -411,12 +442,9 @@ class _ProgressPanel:
 
     def _handle_verbose_event(self, msg: str) -> None:
         """Forward verbose progress prefixes as separate events."""
-        asyncio.run_coroutine_threadsafe(
-            self._interface._send_verbose_event(
+        self._interface._submit_send(self._interface._send_verbose_event(
                 self._ctx.bot, self._chat_id, msg
-            ),
-            self._loop,
-        )
+            ))
 
     def _handle_normal_progress(self, msg: str) -> None:
         """Append a regular progress message to the step log and flush."""
@@ -472,8 +500,19 @@ class TelegramInterface:
         *,
         model_registry,               # ModelRegistry — required: /models is registry-only
         model_selection_tokens=None,  # Optional[SelectionTokenCache] — /models selection (task 8.2)
+        shutdown: Optional[ShutdownRequest] = None,
     ):
         tg_cfg = config["telegram"]
+        # Daemon stop request; a standalone interface gets its own.
+        self._shutdown = shutdown if shutdown is not None else ShutdownRequest()
+        self._transport_state = _TRANSPORT_NEW
+        self._transport_lock = threading.Lock()
+        # Accepted sends counted until their loop task (including cleanup) ends.
+        self._accepted_sends = 0
+        self._send_tasks: set[asyncio.Task] = set()
+        self._sends_changed: Optional[asyncio.Event] = None
+        # Update-processing tasks admitted by the gate: the handler barrier.
+        self._update_tasks: set[asyncio.Task] = set()
         self._config = config
         self.token: str = tg_cfg["bot_token"]
         self.security_mode: str = tg_cfg.get("security_mode", "allowlist")
@@ -555,6 +594,8 @@ class TelegramInterface:
             .build()
         )
         self._register_handlers()
+        # Admission gate ahead of every handler group (see _refuse_after_stop).
+        self._app.add_handler(TypeHandler(object, self._refuse_after_stop), group=-1)
         logger.info(
             "Telegram bot built. Security mode: %s. Allowed IDs: %s",
             self.security_mode,
@@ -568,7 +609,7 @@ class TelegramInterface:
         """Send an OAuth authorize/cancel prompt to the operator.
 
         Thread-safe — marshals onto the Telegram event loop via
-        ``run_coroutine_threadsafe``.  Safe to call from the MCP event loop
+        a tracked transport send.  Safe to call from the MCP event loop
         thread or any other thread.
 
         Args:
@@ -628,27 +669,303 @@ class TelegramInterface:
                 )
                 raise
 
-        loop = self._loop
-        if loop and loop.is_running():
-            return asyncio.run_coroutine_threadsafe(_send(), loop)
+        future = self._submit_send(_send())
+        if future is not None:
+            return future
         else:
             logger.warning(
-                "send_oauth_prompt: Telegram loop not running; cannot send "
+                "send_oauth_prompt: Telegram transport unavailable; cannot send "
                 "auth URL for MCP [%s]: %s",
                 server_name,
                 auth_url,
             )
             return None
 
-    def run(self) -> None:
-        """Start polling (blocking)."""
+    def run(self, drain: Optional[DrainHooks] = None) -> None:
+        """Serve Telegram until a stop is requested, then quiesce (blocking).
+
+        Uses PTB's explicit application/updater lifecycle instead of
+        ``run_polling`` so PTB installs no stop-signal handlers and stopping
+        ingress does not close the bot or the loop. After a stop request (or
+        an unexpected polling exit) only the stages that started are unwound,
+        in order: close admission, stop the updater, drain admitted handlers,
+        wait for *drain*'s owners off the loop, close the transport, await
+        accepted sends, shut the application down.
+        """
         app = self.build()
-        logger.info("Starting Telegram bot polling…")
-        # Save the event loop before run_polling takes over — needed for
-        # send_message_to_users() which is called from the scheduler thread.
-        self._loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(self._loop)
-        app.run_polling(allowed_updates=Update.ALL_TYPES)
+        loop = asyncio.new_event_loop()
+        # Saved for thread-safe delivery from scheduler/supervisor threads.
+        self._loop = loop
+        asyncio.set_event_loop(loop)
+        try:
+            loop.run_until_complete(self._serve(app, drain))
+        finally:
+            self._close_transport()
+            try:
+                loop.run_until_complete(loop.shutdown_asyncgens())
+            finally:
+                asyncio.set_event_loop(None)
+                loop.close()
+
+    async def _serve(self, app: Application, drain: Optional[DrainHooks]) -> None:
+        """Start the started-stage set, wait for a stop, then quiesce."""
+        loop = asyncio.get_running_loop()
+        stop = self._shutdown
+        wake = asyncio.Event()
+        stop.add_waker(lambda: loop.call_soon_threadsafe(wake.set))
+        started: set[str] = set()
+        before_polling: set[asyncio.Task] = set()
+        try:
+            if await self._start_stages(app, started, before_polling):
+                watched = self._polling_tasks(before_polling)
+                if watched:
+                    remaining = set(watched)
+
+                    def ended(task: asyncio.Task) -> None:
+                        remaining.discard(task)
+                        self._polling_ended(task, wake if not remaining else None)
+
+                    for task in watched:
+                        task.add_done_callback(ended)
+                    await wake.wait()
+                if not stop.requested:
+                    logger.error("Telegram polling stopped unexpectedly; shutting down gracefully.")
+        finally:
+            stop.request()  # every exit path converges on the same drain
+            await self._quiesce(app, started, drain)
+
+    def _polling_tasks(self, before: set[asyncio.Task]) -> list[asyncio.Task]:
+        """Return the pending task(s) that represent updater polling.
+
+        PTB exposes no public signal for a polling exit, so polling is
+        observed through its task. The known (private) task name is preferred.
+        If no task carries it, the tasks ``start_polling`` created are watched
+        instead, and polling counts as ended only when all of them have ended,
+        so a renamed task never shuts down a healthy updater. ``all_tasks()``
+        lists only pending tasks: an empty result means polling already ended.
+        """
+        pending = asyncio.all_tasks()
+        named = [t for t in pending if t.get_name() == _PTB_POLLING_TASK_NAME]
+        if named:
+            return named
+        own = (
+            set(getattr(self, "_send_tasks", ()))
+            | set(getattr(self, "_update_tasks", ()))
+            | {asyncio.current_task()}
+        )
+        created = [t for t in pending - before if t not in own and not t.done()]
+        if created:
+            logger.warning(
+                "Telegram polling task %r not found; watching %d task(s) started by "
+                "start_polling instead (python-telegram-bot internals may have changed).",
+                _PTB_POLLING_TASK_NAME, len(created),
+            )
+        return created
+
+    @staticmethod
+    def _polling_ended(task: asyncio.Task, wake: Optional[asyncio.Event]) -> None:
+        """Record why a polling task ended (consuming its exception); wake the serve
+        loop when *wake* is given (the last watched task ended)."""
+        if not task.cancelled() and task.exception() is not None:
+            logger.error("Telegram polling task failed", exc_info=task.exception())
+        if wake is not None:
+            wake.set()
+
+    async def _start_stages(
+        self, app: Application, started: set[str], before_polling: set[asyncio.Task],
+    ) -> bool:
+        """Start initialize/start/polling, re-checking the stop request between stages.
+
+        Returns True when polling is running; *started* records each stage
+        that started so quiesce unwinds exactly those. *before_polling* receives
+        the pending tasks that existed just before ``start_polling``.
+        """
+        if _stop_requested(self):
+            return False
+        await app.initialize()
+        started.add("initialized")
+        if _stop_requested(self):
+            return False
+        await app.start()
+        started.add("started")
+        with self._transport_lock:
+            self._transport_state = _TRANSPORT_OPEN
+        await self._post_init(app)
+        if _stop_requested(self):
+            return False
+        before_polling.update(asyncio.all_tasks())
+        await app.updater.start_polling(allowed_updates=Update.ALL_TYPES, bootstrap_retries=0)
+        started.add("polling")
+        return True
+
+    async def _quiesce(
+        self, app: Application, started: set[str], drain: Optional[DrainHooks],
+    ) -> None:
+        """Close admission, request cancellation, prove completion, retire the transport once.
+
+        ``app.stop()`` is only best effort; the handler barrier is the set of
+        update tasks the gate admitted. If the owner drain cannot be proven the
+        loop and transport stay live and nothing is retired.
+        """
+        loop = asyncio.get_running_loop()
+        if drain is not None:
+            drain.close_admission()
+        if self.agent is not None:
+            self.agent.cancel()  # admitted root turns observe cancellation
+            # Admitted root confirmation waits do not observe cancellation; wake
+            # them fail-closed (denied) so the handler barrier is not held.
+            deny = getattr(self.agent, "deny_confirmations_for_shutdown", None)
+            if callable(deny):
+                deny()
+        owner_wait: Optional[asyncio.Future] = None
+        if drain is not None:
+            # Supervisor cancellation and queue terminalization start now, off
+            # the loop, so a handler waiting for a child cannot deadlock. If the
+            # cancellation thread could not start, start the owner drain now:
+            # it runs the cancellation itself before any handler barrier.
+            if not drain.begin_cancellation():
+                try:
+                    owner_wait = loop.run_in_executor(None, drain.wait_drained)
+                except Exception:  # noqa: BLE001 — retried below; that failure is held
+                    logger.warning("Could not start the owner drain early; retrying after ingress stops")
+        if "polling" in started and app.updater.running:
+            await self._quiesce_step("updater stop", app.updater.stop())
+        if "started" in started and app.running:
+            await self._quiesce_step("application stop", app.stop())
+        await self._await_admitted_updates()
+        if drain is not None:
+            try:
+                # Owner waits are synchronous: keep them off the event loop so
+                # completion sends from those owners can still be delivered.
+                if owner_wait is None:
+                    owner_wait = loop.run_in_executor(None, drain.wait_drained)
+                await owner_wait
+            except Exception as exc:  # noqa: BLE001 — any unproven drain is held, never retired
+                await loop.run_in_executor(None, self._shutdown.hold_unconfirmed)
+                if isinstance(exc, DrainUnconfirmedError):
+                    raise
+                raise DrainUnconfirmedError(UNCONFIRMED_ERROR) from exc
+        self._close_transport()
+        await self._await_accepted_sends()
+        if self._flush_tasks:
+            await asyncio.gather(*list(self._flush_tasks), return_exceptions=True)
+        if "initialized" in started:
+            await self._quiesce_step("application shutdown", app.shutdown())
+
+    async def _await_admitted_updates(self) -> None:
+        """Wait until every update task the gate admitted has finished."""
+        current = asyncio.current_task()
+        while True:
+            tasks = [t for t in self._update_tasks if t is not current and not t.done()]
+            if not tasks:
+                return
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def _await_accepted_sends(self) -> None:
+        """Wait until every accepted send's loop task, including cleanup, has ended."""
+        while True:
+            changed = asyncio.Event()
+            self._sends_changed = changed
+            with self._transport_lock:
+                outstanding = self._accepted_sends
+            if outstanding == 0:
+                return
+            await changed.wait()
+
+    @staticmethod
+    async def _quiesce_step(name: str, step: Coroutine) -> None:
+        """Await one ingress/transport step; a failure is logged, never skips the drain."""
+        try:
+            await step
+        except Exception:  # noqa: BLE001 — later drain steps must still run
+            logger.warning("Telegram %s failed during shutdown", name, exc_info=True)
+
+    def _close_transport(self) -> None:
+        """Refuse every later send (idempotent)."""
+        with self._transport_lock:
+            self._transport_state = _TRANSPORT_CLOSED
+
+    def _submit_send(self, coro: Coroutine) -> Optional[Future]:
+        """Accept *coro* for delivery on the open transport, or refuse at once.
+
+        Refused (coroutine closed, ``None``) unless the transport is open on a
+        running loop; never waits on an unavailable loop. An accepted send is
+        counted until its own loop task has finished, cleanup included; the
+        returned proxy only reports the outcome, and cancelling it cancels
+        the task without ending the accounting early.
+        """
+        lock = getattr(self, "_transport_lock", None)
+        proxy: Optional[Future] = None
+        if lock is not None:
+            with lock:
+                loop = self._loop
+                if (
+                    self._transport_state == _TRANSPORT_OPEN
+                    and loop is not None and loop.is_running()
+                ):
+                    proxy = Future()
+                    self._accepted_sends += 1
+                    loop.call_soon_threadsafe(self._start_send, coro, proxy)
+        if proxy is None:
+            coro.close()
+        return proxy
+
+    def _start_send(self, coro: Coroutine, proxy: Future) -> None:
+        """On the loop: run an accepted send as a tracked task linked to *proxy*."""
+        if proxy.cancelled():
+            coro.close()  # never started: nothing to clean up
+            self._send_finished()
+            return
+        loop = asyncio.get_running_loop()
+        task = loop.create_task(coro)
+        self._send_tasks.add(task)
+
+        def caller_cancelled(future: Future) -> None:
+            if future.cancelled():
+                loop.call_soon_threadsafe(task.cancel)
+
+        def finished(done: asyncio.Task) -> None:
+            self._send_tasks.discard(done)
+            try:
+                if done.cancelled():
+                    proxy.cancel()
+                elif done.exception() is not None:
+                    proxy.set_exception(done.exception())
+                else:
+                    proxy.set_result(done.result())
+            except InvalidStateError:
+                pass  # the caller already cancelled its proxy
+            self._send_finished()
+
+        proxy.add_done_callback(caller_cancelled)
+        task.add_done_callback(finished)
+
+    def _send_finished(self) -> None:
+        """On the loop: retire one accepted send and wake the send barrier."""
+        with self._transport_lock:
+            self._accepted_sends -= 1
+        changed = self._sends_changed
+        if changed is not None:
+            changed.set()
+
+    async def _refuse_after_stop(self, update: object, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+        """Group -1 gate: once stop is requested, refuse updates that start new work."""
+        del ctx
+        if not _stop_requested(self):
+            return self._admit_update()
+        query = getattr(update, "callback_query", None)
+        data = getattr(query, "data", None) or ""
+        if query is not None and data.startswith(_DRAIN_ACCEPTED_CALLBACKS):
+            return self._admit_update()
+        logger.info("Refusing Telegram update received after shutdown began")
+        raise ApplicationHandlerStop
+
+    def _admit_update(self) -> None:
+        """Track the current update-processing task as admitted handler work."""
+        task = asyncio.current_task()
+        if task is not None:
+            self._update_tasks.add(task)
+            task.add_done_callback(self._update_tasks.discard)
 
     # ------------------------------------------------------------------
     # Post-init (register bot commands)
@@ -913,6 +1230,9 @@ class TelegramInterface:
         """
         user = update.effective_user
         user_id = user.id if user else 0
+        if _stop_requested(self):
+            await self._safe_reply(update.effective_message, _SHUTTING_DOWN_TEXT)
+            return
         busy = self._session_busy()
 
         # Never wait for admission: a busy session refuses /resume and defers
@@ -1030,16 +1350,19 @@ class TelegramInterface:
 
         final_status = "failed"
         try:
-            result = await loop.run_in_executor(
-                None,
-                lambda: self.agent_handler(
+            def work() -> str:
+                # A turn handed over before a stop but not yet started never runs.
+                if _stop_requested(self):
+                    return _CANCELLED_RESULT
+                return self.agent_handler(
                     user.id, task_text, panel.dispatch_progress, images=images,
                     prompt_id=prompt_record.prompt_id if prompt_record is not None else None,
                     trace_id=trace_id,
                     resume_from=resume_from,
                     milestone_notify_fn=panel.milestone_notify,
-                ),
-            )
+                )
+
+            result = await loop.run_in_executor(None, work)
             await self._safe_edit_html(status_msg, panel.build_panel())
             final_status = _classify_final_status(result)
             status_label = "❌ Failed" if final_status == "failed" else "✅ Done"
@@ -1273,11 +1596,8 @@ class TelegramInterface:
         operator turn is active; it is never persisted, so a restart drops it.
         """
         self._notice_queue.append(notice)
-        loop = self._loop
-        if loop is not None and loop.is_running():
-            asyncio.run_coroutine_threadsafe(self._flush_scheduled_notices(), loop)
-        else:
-            logger.info("Scheduled notice queued; no running event loop to flush it yet")
+        if self._submit_send(self._flush_scheduled_notices()) is None:
+            logger.info("Scheduled notice queued; Telegram transport is not available to flush it")
 
     async def _begin_turn(self) -> None:
         """Mark an operator turn active, serialized against in-flight notice sends."""
@@ -1329,15 +1649,15 @@ class TelegramInterface:
             except Exception as exc:  # noqa: BLE001 - best-effort delivery; history is authoritative
                 logger.warning("Could not send scheduled notice to %d: %s", uid, exc)
 
-    def send_message_to_users(self, text: str) -> None:
+    def send_message_to_users(self, text: str) -> Optional[Future]:
         """
         Send a message to all authorized users (used by the scheduler / built-in tools).
-        Safe to call from any thread — uses run_coroutine_threadsafe to post onto the
-        bot's event loop.
+        Safe to call from any thread. Returns the accepted, tracked send future,
+        or ``None`` when the transport is unavailable (refused without waiting).
         """
         if not self._app:
             logger.warning("send_message_to_users: app not built yet, dropping message")
-            return
+            return None
 
         async def _send():
             bot = self._app.bot
@@ -1353,28 +1673,24 @@ class TelegramInterface:
             if delivered:
                 logger.info("Message delivered to %d user(s) (%d chars)", delivered, len(html_text))
 
-        loop = self._loop
-        if loop and loop.is_running():
-            asyncio.run_coroutine_threadsafe(_send(), loop)
-        else:
-            # Fallback for edge cases (e.g. called before run() or in tests)
-            try:
-                asyncio.run(_send())
-            except Exception as exc:
-                logger.error("send_message_to_users fallback failed: %s", exc)
+        future = self._submit_send(_send())
+        if future is None:
+            logger.warning("send_message_to_users: Telegram transport unavailable; message refused")
+        return future
 
-    def send_html_to_users(self, html_text: str) -> None:
+    def send_html_to_users(self, html_text: str) -> Optional[Future]:
         """
         Send pre-formatted Telegram HTML to all authorised users.
 
         Unlike ``send_message_to_users``, this method skips Markdown conversion —
         the caller is responsible for providing valid Telegram HTML.  Use this when
         the message already contains HTML tags (e.g. ``<blockquote expandable>``).
-        Safe to call from any thread.
+        Safe to call from any thread. Returns the accepted, tracked send future,
+        or ``None`` when the transport is unavailable (refused without waiting).
         """
         if not self._app:
             logger.warning("send_html_to_users: app not built yet, dropping message")
-            return
+            return None
 
         async def _send():
             bot = self._app.bot
@@ -1389,18 +1705,18 @@ class TelegramInterface:
             if delivered:
                 logger.info("HTML message delivered to %d user(s) (%d chars)", delivered, len(html_text))
 
-        loop = self._loop
-        if loop and loop.is_running():
-            asyncio.run_coroutine_threadsafe(_send(), loop)
-        else:
-            try:
-                asyncio.run(_send())
-            except Exception as exc:
-                logger.error("send_html_to_users fallback failed: %s", exc)
+        future = self._submit_send(_send())
+        if future is None:
+            logger.warning("send_html_to_users: Telegram transport unavailable; message refused")
+        return future
+
     def send_subagent_confirmation_prompt(
         self, token: str, tool_name: str, description: str, caller_tag: str = ""
-    ) -> None:
+    ) -> Future:
         """Send an inline-button confirmation prompt for a headless sub-agent sensitive action.
+
+        Returns the accepted, tracked send future; raises ``RuntimeError`` when
+        the transport is unavailable.
 
         Safe to call from any thread. Sends to all authorized users because this is a
         personal single-operator assistant — the operator is reachable on any connected client.
@@ -1449,14 +1765,12 @@ class TelegramInterface:
                 except Exception as exc:
                     logger.warning("Could not send sub-agent confirm prompt to %d: %s", uid, exc)
 
-        loop = self._loop
-        if loop and loop.is_running():
-            asyncio.run_coroutine_threadsafe(_send(), loop)
-        else:
-            try:
-                asyncio.run(_send())
-            except Exception as exc:
-                raise RuntimeError(f"send_subagent_confirmation_prompt failed: {exc}") from exc
+        future = self._submit_send(_send())
+        if future is None:
+            raise RuntimeError(
+                "send_subagent_confirmation_prompt failed: Telegram transport unavailable"
+            )
+        return future
 
 
 
