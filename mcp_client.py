@@ -53,10 +53,10 @@ import concurrent.futures
 import logging
 import re
 import threading
+import time
 import uuid
-from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from mcp import ClientSession
 from mcp.client.stdio import (
@@ -70,7 +70,8 @@ from mcp.types import CallToolResult
 
 import mcp_oauth
 import httpx
-from outcome_utils import with_execution
+from mcp_uncertainty import McpUncertainty
+from outcome_utils import MCP_MAY_HAVE_RUN_TEXT, with_execution
 from tool_registry import Tool
 
 logger = logging.getLogger(__name__)
@@ -283,11 +284,160 @@ async def _cancel_and_wait(tasks: list) -> None:
 # ---------------------------------------------------------------------------
 
 
-@dataclass
+# Internal per-server cap on locally outstanding tool calls (posted callbacks,
+# queued requests and the active SDK await). Not a configuration key.
+_MAX_PENDING_TOOL_CALLS = 8
+# How often a caller waiting with a cancellation signal re-checks it.
+_CANCEL_POLL_SECONDS = 0.05
+
+_PHASE_PENDING = "pending"
+_PHASE_DISPATCHED = "dispatched"
+_PHASE_WITHDRAWN = "withdrawn"
+
+
+def _not_dispatched_outcome(server: str, reason: str) -> dict:
+    """Failure outcome for a request withdrawn before SDK handoff."""
+    return _refused_outcome(error=f"MCP server '{server}' call not dispatched: {reason}")
+
+
+def _may_have_run_outcome(server: str, reason: str, needs_auth: bool) -> dict:
+    """Failure outcome for a request handed to the SDK without a definitive reply.
+
+    The outcome is deliberately unstamped (no local execution proof) and never
+    contains tool arguments.
+    """
+    error = f"MCP server '{server}': {reason}. {MCP_MAY_HAVE_RUN_TEXT}"
+    if needs_auth:
+        error += f" MCP server '{server}' needs authorization. Run /mcp auth {server}."
+    outcome = _tool_outcome(error=error, success=False)
+    outcome["error_type"] = "mcp_may_have_run"
+    outcome["recoverable"] = False
+    return outcome
+
+
 class _ToolRequest:
-    name: str
-    args: dict
-    future: concurrent.futures.Future = field(default_factory=concurrent.futures.Future)
+    """One application-managed MCP tool call and its single local settlement.
+
+    The request is either withdrawn before SDK handoff (not dispatched) or
+    committed to the SDK, never both; it settles exactly once and retires its
+    reservation exactly once.
+    """
+
+    def __init__(
+        self,
+        name: str,
+        args: dict,
+        future: Optional[concurrent.futures.Future] = None,
+        *,
+        server: str = "",
+        deadline: float = float("inf"),
+        cancel_event: Optional[threading.Event] = None,
+        owner: Optional[McpUncertainty] = None,
+        on_retire: Optional[Callable[[], None]] = None,
+        needs_auth: Optional[Callable[[], bool]] = None,
+    ) -> None:
+        self.name = name
+        self.args = args
+        self.future: concurrent.futures.Future = (
+            future if future is not None else concurrent.futures.Future()
+        )
+        self.deadline = deadline
+        self.cancel_event = cancel_event
+        self._owner = owner
+        self._server = server
+        self._on_retire = on_retire
+        self._needs_auth = needs_auth
+        self._lock = threading.Lock()
+        self._phase = _PHASE_PENDING
+        self._retired = False
+
+    def remaining(self) -> float:
+        """Return the seconds left in this request's monotonic budget."""
+        return self.deadline - time.monotonic()
+
+    def _cancelled(self) -> bool:
+        return self.cancel_event is not None and self.cancel_event.is_set()
+
+    def _settle_locked(self, outcome: dict) -> None:
+        if not self.future.done():
+            self.future.set_result(outcome)
+
+    def _withdraw_locked(self, reason: str) -> None:
+        self._phase = _PHASE_WITHDRAWN
+        self._settle_locked(_not_dispatched_outcome(self._server, reason))
+
+    def _uncertain_locked(self, reason: str) -> None:
+        needs_auth = bool(self._needs_auth()) if self._needs_auth is not None else False
+        if self._owner is not None and not self.future.done():
+            # Stamp the workflow owner synchronously, before any caller wakes.
+            self._owner._latch_from_settlement()
+        self._settle_locked(_may_have_run_outcome(self._server, reason, needs_auth))
+
+    def try_commit_handoff(self, admission_open: Callable[[], bool]) -> bool:
+        """Atomically commit SDK handoff, or withdraw the request instead.
+
+        *admission_open* is evaluated inside the decision so a closure that
+        lands before the commit always wins.
+        """
+        with self._lock:
+            if self._phase != _PHASE_PENDING:
+                return False
+            if not admission_open():
+                self._withdraw_locked("server is closing")
+            elif self._needs_auth is not None and self._needs_auth():
+                self._phase = _PHASE_WITHDRAWN
+                self._settle_locked(_refused_outcome(
+                    error=(
+                        f"MCP server '{self._server}' needs authorization. "
+                        f"Run /mcp auth {self._server}."
+                    ),
+                ))
+            elif self._cancelled():
+                self._withdraw_locked("cancelled")
+            elif self.remaining() <= 0:
+                self._withdraw_locked("deadline expired")
+            else:
+                self._phase = _PHASE_DISPATCHED
+                return True
+            return False
+
+    def withdraw_if_pending(self, reason: str) -> None:
+        """Withdraw a not-yet-dispatched request; never touches a dispatched one."""
+        with self._lock:
+            if self._phase == _PHASE_PENDING:
+                self._withdraw_locked(reason)
+
+    def abandon(self, reason: str) -> None:
+        """Resolve an unsettled request: withdraw if unsent, else may have run."""
+        with self._lock:
+            if self.future.done():
+                return
+            if self._phase == _PHASE_PENDING:
+                self._withdraw_locked(reason)
+            else:
+                self._uncertain_locked(reason)
+
+    def settle_reply(self, outcome: dict) -> None:
+        """Settle with a definitive SDK reply unless already settled."""
+        with self._lock:
+            self._settle_locked(outcome)
+
+    def settle_uncertain(self, reason: str) -> None:
+        """Settle a dispatched request without a definitive reply as may have run."""
+        with self._lock:
+            if self._phase == _PHASE_DISPATCHED:
+                self._uncertain_locked(reason)
+
+    def retire(self) -> None:
+        """Return this request's reservation exactly once."""
+        with self._lock:
+            if self._retired:
+                return
+            self._retired = True
+        if self._on_retire is not None:
+            self._on_retire()
+        if self._owner is not None:
+            self._owner.unregister(self)
 
 
 class _SdkClientWrapper:
@@ -301,11 +451,21 @@ class _SdkClientWrapper:
     call per server at a time.
     """
 
-    def __init__(self, cfg: dict, loop: asyncio.AbstractEventLoop) -> None:
+    def __init__(
+        self,
+        cfg: dict,
+        loop: asyncio.AbstractEventLoop,
+        *,
+        max_pending: int = _MAX_PENDING_TOOL_CALLS,
+    ) -> None:
         self.name: str = cfg["name"]
         self._cfg = cfg
         self._loop = loop
-        self._timeout: int = int(cfg.get("timeout", 30))
+        self._timeout: float = int(cfg.get("timeout", 30))
+        self._max_pending = max_pending
+        self._admission_lock = threading.Lock()
+        self._reserved = 0
+        self._admission_closed = False
         self._ready_future: concurrent.futures.Future = concurrent.futures.Future()
         self._task: Optional[asyncio.Task] = None
         self._queue: Optional[asyncio.Queue] = None
@@ -421,45 +581,125 @@ class _SdkClientWrapper:
             logger.error("MCP [%s] connect failed: %s", self.name, exc)
             return []
 
-    def call_tool(self, tool_name: str, args: dict) -> dict:
-        """Enqueue a tool call request; block until result or timeout."""
+    @property
+    def pending_requests(self) -> int:
+        """Return the number of locally unretired tool-call reservations."""
+        with self._admission_lock:
+            return self._reserved
+
+    def _release_reservation(self) -> None:
+        with self._admission_lock:
+            self._reserved -= 1
+
+    def _close_admission(self) -> None:
+        with self._admission_lock:
+            self._admission_closed = True
+
+    def _admission_open(self) -> bool:
+        with self._admission_lock:
+            return not self._admission_closed
+
+    def call_tool(
+        self,
+        tool_name: str,
+        args: dict,
+        *,
+        owner: Optional[McpUncertainty] = None,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> dict:
+        """Reserve, enqueue and wait for one tool call within one local budget.
+
+        Returns a not-dispatched refusal (capacity, closing, expiry,
+        cancellation, authorization), the definitive SDK reply, or a
+        may-have-run failure when the SDK was entered without a reply.
+        """
         if self.needs_auth:
             return _refused_outcome(
                 error=f"MCP server '{self.name}' needs authorization. Run /mcp auth {self.name}.",
             )
         if not self.connected or self._queue is None:
             return _refused_outcome(error=f"MCP server '{self.name}' not connected")
-        req = _ToolRequest(name=tool_name, args=args)
+        with self._admission_lock:
+            if self._admission_closed:
+                return _refused_outcome(error=f"MCP server '{self.name}' is closing")
+            if self._reserved >= self._max_pending:
+                return _not_dispatched_outcome(
+                    self.name,
+                    f"at capacity ({self._max_pending} pending calls); try again later",
+                )
+            self._reserved += 1
+        req = _ToolRequest(
+            tool_name,
+            args,
+            server=self.name,
+            deadline=time.monotonic() + self._timeout,
+            cancel_event=cancel_event,
+            owner=owner,
+            on_retire=self._release_reservation,
+            needs_auth=lambda: self.needs_auth,
+        )
+        if owner is not None:
+            owner.register(req)
         try:
-            self._loop.call_soon_threadsafe(self._queue.put_nowait, req)
+            self._loop.call_soon_threadsafe(self._enqueue, req)
         except RuntimeError:
+            req.withdraw_if_pending("server is closing")
+            req.retire()
             return _refused_outcome(error=f"MCP server '{self.name}' is closing")
         logger.debug("MCP [%s] calling tool '%s'", self.name, tool_name)
-        try:
-            return req.future.result(timeout=self._timeout)
-        except concurrent.futures.TimeoutError:
-            self.last_error = f"MCP [{self.name}] tool '{tool_name}' timeout"
+        return self._await_outcome(req)
+
+    def _await_outcome(self, req: _ToolRequest) -> dict:
+        """Wait for settlement within the request budget; resolve it on expiry/cancel."""
+        reason = "timeout"
+        while not req.future.done():
+            remaining = req.remaining()
+            if remaining <= 0:
+                reason = f"tool '{req.name}' timeout"
+                break
+            if req.cancel_event is not None:
+                if req.cancel_event.is_set():
+                    reason = f"tool '{req.name}' cancelled"
+                    break
+                remaining = min(remaining, _CANCEL_POLL_SECONDS)
+            try:
+                return req.future.result(timeout=remaining)
+            except concurrent.futures.TimeoutError:
+                continue
+        if not req.future.done():
+            self.last_error = f"MCP [{self.name}] {reason}"
             logger.error(
-                "MCP [%s] tool '%s' timed out after %ds (connected=%s)",
+                "MCP [%s] %s after local budget (connected=%s)",
                 self.name,
-                tool_name,
-                self._timeout,
+                reason,
                 self.connected,
             )
-            return _tool_outcome(error=self.last_error, success=False)
+            req.abandon(reason)
+        return req.future.result()
+
+    def _enqueue(self, req: _ToolRequest) -> None:
+        """Loop-thread callback: queue *req* or retire it when admission closed."""
+        if not self._admission_open() or self._queue is None:
+            req.withdraw_if_pending("server is closing")
+            req.retire()
+            return
+        self._queue.put_nowait(req)
 
     def close(self) -> None:
-        """Send shutdown sentinel and cancel the session-runner task."""
+        """Close admission, retire queued requests and cancel the session runner."""
         self.connected = False
-        if self._queue is not None:
-            # put_nowait is synchronous; call_soon_threadsafe avoids creating an
-            # unawaited coroutine when the loop may already be stopping.
-            self._loop.call_soon_threadsafe(self._queue.put_nowait, None)
-        if self._task is not None:
-            self._loop.call_soon_threadsafe(self._task.cancel)
+        self._close_admission()
+        try:
+            self._loop.call_soon_threadsafe(
+                self._drain_queue, f"MCP server '{self.name}' closing"
+            )
+            if self._task is not None:
+                self._loop.call_soon_threadsafe(self._task.cancel)
+        except RuntimeError:
+            logger.debug("MCP [%s] close: event loop already closed", self.name)
 
     def _drain_queue(self, error_msg: str) -> None:
-        """Resolve all pending queued requests so callers do not hang."""
+        """Withdraw and retire every queued request so callers do not hang."""
         if self._queue is None:
             return
         while True:
@@ -467,8 +707,10 @@ class _SdkClientWrapper:
                 req = self._queue.get_nowait()
             except asyncio.QueueEmpty:
                 break
-            if req is not None and not req.future.done():
-                req.future.set_result(_refused_outcome(error=error_msg))
+            if req is None:
+                continue
+            req.withdraw_if_pending(error_msg)
+            req.retire()
 
     async def _session_runner(self) -> None:
         """Long-lived coroutine — owns the transport + ClientSession for this server."""
@@ -619,31 +861,38 @@ class _SdkClientWrapper:
                 while True:
                     req = await self._queue.get()  # type: ignore[union-attr]
                     if req is None:
-                        break
+                        continue
+                    if not req.try_commit_handoff(self._admission_open):
+                        req.retire()
+                        continue
                     try:
-                        result = await session.call_tool(req.name, req.args)
-                        if not req.future.done():
-                            # Received SDK result: the call really ran on the server.
-                            # The marker is stamped locally; nothing in the remote
-                            # payload is ever read as a disposition.
-                            req.future.set_result(
-                                with_execution(_sdk_result_to_outcome(result), "executed")
-                            )
+                        # The local SDK await is bounded by the remaining budget;
+                        # the slot stays held until this await actually retires.
+                        result = await asyncio.wait_for(
+                            session.call_tool(req.name, req.args),
+                            timeout=max(req.remaining(), 0.0),
+                        )
+                    except TimeoutError:
+                        req.settle_uncertain(f"tool '{req.name}' timeout")
                     except asyncio.CancelledError:
-                        if not req.future.done():
-                            req.future.set_result(
-                                _refused_outcome(error=f"MCP server '{self.name}' closing")
-                            )
+                        req.settle_uncertain("session closing")
                         raise
                     except Exception as exc:
                         self.connected = False
                         self.last_error = str(exc)
-                        if not req.future.done():
-                            req.future.set_result(
-                                _tool_outcome(error=str(exc), success=False)
-                            )
+                        req.settle_uncertain(str(exc))
+                    else:
+                        # Received SDK result: the call really ran on the server.
+                        # The marker is stamped locally; nothing in the remote
+                        # payload is ever read as a disposition.
+                        req.settle_reply(
+                            with_execution(_sdk_result_to_outcome(result), "executed")
+                        )
+                    finally:
+                        req.retire()
             finally:
                 self._session = None
+                self._close_admission()
                 self._drain_queue(f"MCP server '{self.name}' session ended")
 
 
@@ -919,9 +1168,9 @@ class MCPManager:
             for name, wrapper in list(self._wrappers.items()):
                 try:
                     wrapper.connected = False
-                    queue = wrapper.queue
-                    if self._loop is not None and queue is not None:
-                        self._loop.call_soon_threadsafe(queue.put_nowait, None)
+                    # Close admission and retire queued work; no sentinel is
+                    # inserted into the data queue.
+                    wrapper.close()
                     task = wrapper.drain_task()
                     if task is not None:
                         tasks.append(task)
@@ -943,7 +1192,19 @@ class MCPManager:
         with self._lock:
             return tool_name in self._tool_to_server
 
-    def call_tool(self, tool_name: str, args: dict) -> dict:
+    def call_tool(
+        self,
+        tool_name: str,
+        args: dict,
+        *,
+        owner: Optional[McpUncertainty] = None,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> dict:
+        """Route a tool call to its server wrapper under one workflow owner.
+
+        *owner* is the calling workflow's MCP uncertainty handle and
+        *cancel_event* its cancellation signal; both are forwarded unchanged.
+        """
         if self._loop is None or not self._loop.is_running():
             return _refused_outcome(error="MCP event loop not running")
         with self._lock:
@@ -953,7 +1214,9 @@ class MCPManager:
             wrapper = self._wrappers.get(server_name)
         if not wrapper:
             return _refused_outcome(error=f"MCP server '{server_name}' not connected")
-        return wrapper.call_tool(tool_name, args)
+        return wrapper.call_tool(
+            tool_name, args, owner=owner, cancel_event=cancel_event,
+        )
 
     # ------------------------------------------------------------------
     # MCP Resources / Prompts

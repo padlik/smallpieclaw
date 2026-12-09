@@ -181,7 +181,9 @@ def _assert_single_teardown(root: RootHarness) -> None:
     assert _competing_lock_refused(root) is False  # lock released after teardown
 
 
-def _submit_cleanup_held_worker(root: RootHarness) -> SimpleNamespace:
+def _submit_cleanup_held_worker(
+    root: RootHarness, ownership: Any = None,
+) -> SimpleNamespace:
     """Accept one sub-agent whose run returns at once but whose close is held."""
     held = SimpleNamespace(
         run_returned=threading.Event(), close_entered=threading.Event(), release=threading.Event(),
@@ -204,7 +206,7 @@ def _submit_cleanup_held_worker(root: RootHarness) -> SimpleNamespace:
     request = SubmissionRequest(
         task="t", response_format="text", label="probe", context_key=None,
         factory=lambda **_k: runner, factory_kwargs={}, data_dir=str(root.tmp_path),
-        ownership=ExecutionOwnership(ORIGIN_ON_DEMAND),
+        ownership=ownership or ExecutionOwnership(ORIGIN_ON_DEMAND),
     )
     root.builtin._supervisor.submit(request, SupervisionOptions())
     return held
@@ -611,3 +613,44 @@ def test_stop_before_startup_skips_bootstrap_phases_and_still_drains(
     finally:
         root.shutdown.mark_drained()
         root.release_leftovers()
+
+
+# ---------------------------------------------------------------------------
+# bound-mcp-tool-requests 5.2 — drain/shutdown accounting with a turn handle
+# ---------------------------------------------------------------------------
+
+def test_teardown_accounting_unchanged_with_turn_owned_child_and_handle(
+    root: RootHarness, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A turn-owned child carrying the turn's MCP handle drains identically."""
+    from mcp_client import _ToolRequest
+    from mcp_uncertainty import McpUncertainty
+
+    drain_entered = _drain_entered(monkeypatch)
+    held: list[SimpleNamespace] = []
+
+    def hold(started: RootHarness) -> None:
+        handle = McpUncertainty()
+        req = _ToolRequest("mcp_tool", {}, server="srv", owner=handle)
+        assert req.try_commit_handoff(lambda: True) is True
+        handle.register(req)
+        held.append(_submit_cleanup_held_worker(
+            started,
+            ownership=ExecutionOwnership(
+                ORIGIN_ON_DEMAND, owner_turn_id="r-rooturn", mcp_uncertainty=handle,
+            ),
+        ))
+        assert held[0].close_entered.wait(_WAIT), "worker never reached cleanup"
+        assert held[0].run_returned.is_set()
+        started.shutdown.request()
+
+    runner = _RootThread(root, hold=hold, scheduler_toml=scheduled_job_toml(None)).start()
+    try:
+        assert drain_entered.wait(_WAIT)
+        assert root.builtin._supervisor.active_work_count() == 1
+        _assert_held_state(root)
+    finally:
+        if held:
+            held[0].release.set()
+    runner.join()
+    _assert_single_teardown(root)

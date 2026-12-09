@@ -22,6 +22,40 @@ _VETO_ERROR_TYPES = frozenset(
 
 RUNTIME_FAILURE_PREFIX = "❌"
 
+# Fixed operator guidance for a may-have-run MCP outcome. Never includes tool
+# arguments or credentials.
+MCP_MAY_HAVE_RUN_TEXT = (
+    "The MCP call may have run. Verify external state before trying again."
+)
+
+
+class McpUncertainResult(str):
+    """Type-safe internal workflow result marker for MCP may-have-run uncertainty.
+
+    Decision (bound-mcp-tool-requests 3.5): this is a new type, not an
+    extension of the private :data:`ExecutionDisposition` stamp. The stamp
+    describes one tool outcome dict and feeds consent/plan evidence; this
+    marker describes a whole workflow result (a ReAct, child, plan or
+    scheduled run result string). It is a ``str`` so existing string result
+    paths carry it unchanged, while identity is the type, never the text: the
+    same text as a plain ``str`` (a model reply or tool body) is not the
+    marker. It is distinct from the ``❌`` runtime failure prefix and the
+    supervisor's ``CANCELLED_SENTINEL``, and never appears in tool output.
+    Build it only with :func:`mcp_uncertain_result` from latched owner state.
+    """
+
+    __slots__ = ()
+
+
+def mcp_uncertain_result() -> McpUncertainResult:
+    """Return the workflow result marker carrying the fixed operator guidance."""
+    return McpUncertainResult(MCP_MAY_HAVE_RUN_TEXT)
+
+
+def is_mcp_uncertain(result: object) -> bool:
+    """Return whether *result* is the internal MCP uncertainty result marker."""
+    return isinstance(result, McpUncertainResult)
+
 
 def is_runtime_failure_text(result: object) -> bool:
     """Return whether *result* is an unstructured runtime terminal failure.

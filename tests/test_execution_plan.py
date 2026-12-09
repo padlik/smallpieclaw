@@ -14,7 +14,7 @@ from collections.abc import Callable, Iterator
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import httpx
 import pytest
@@ -1301,3 +1301,480 @@ class TestProductionRootPlanAdmission:
         assert outcome["view_after"] == spies.view_before
         assert outcome["settings_after"] == spies.settings_before
         assert root.unexpected == [] and root.open_clients_at_exit == []
+
+
+# ---------------------------------------------------------------------------
+# bound-mcp-tool-requests 6.1/6.2 — MCP uncertainty in plan execution
+# ---------------------------------------------------------------------------
+
+
+class _McpUncertaintyPlanHarness:
+    """Shared plumbing for plan-timeout uncertainty tests."""
+
+    releases: list = []
+
+    @classmethod
+    def _blocked_factory(cls, calls, *, on_run=None, requests=None, handle=None,
+                          dispatched=True):
+        """Factory whose runners block until the test releases them.
+
+        With *handle* and *requests*, each step child registers one live MCP
+        request on the turn's handle under the plan's own cancellation signal
+        (``cancel_event`` factory kwarg), exactly as the production wrapper
+        registers a step's in-flight call.
+        """
+
+        def factory(*args, **kwargs):
+            calls.append(kwargs)
+            release = threading.Event()
+            cls.releases.append(release)
+            runner = MagicMock()
+            if handle is not None and requests is not None:
+                from mcp_client import _ToolRequest
+
+                req = _ToolRequest(
+                    "mcp_tool", {"q": "secret-arg"}, server="srv", owner=handle,
+                    cancel_event=kwargs["cancel_event"],
+                )
+                if dispatched:
+                    assert req.try_commit_handoff(lambda: True) is True
+                handle.register(req)
+                requests.append(req)
+
+            def run(_task):
+                if on_run is not None:
+                    on_run()
+                release.wait(15)
+                return "[Cancelled]"
+
+            runner.run = run
+            runner.cancel = MagicMock()  # uncooperative: a stuck MCP await
+            runner.close = MagicMock()
+            return runner
+
+        return factory
+
+    @staticmethod
+    def _json_runner_result():
+        return json.dumps({"success": True, "output": "ok", "error": "", "exit_code": 0})
+
+
+class TestMcpUncertaintyPlanTimeout:
+    """A plan timeout resolves live MCP requests by handoff state (6.1)."""
+
+    @pytest.fixture(autouse=True)
+    def _fast_grace(self, monkeypatch):
+        monkeypatch.setattr(execution_plan, "_CANCELLATION_GRACE_SECONDS", 0.05)
+
+    @pytest.fixture(autouse=True)
+    def _release_workers(self):
+        yield
+        for event in _McpUncertaintyPlanHarness.releases:
+            event.set()
+        _McpUncertaintyPlanHarness.releases.clear()
+
+    @staticmethod
+    def _registered_request(handle, *, dispatched):
+        from mcp_client import _ToolRequest
+
+        req = _ToolRequest("mcp_tool", {"q": "secret-arg"}, server="srv", owner=handle)
+        if dispatched:
+            assert req.try_commit_handoff(lambda: True) is True
+        handle.register(req)
+        return req
+
+    def test_timeout_with_dispatched_call_fails_with_fixed_text(self, minimal_ctx):
+        """The timeout plan resolves the dispatched request and reports the guidance."""
+        from mcp_uncertainty import McpUncertainty
+        from outcome_utils import MCP_MAY_HAVE_RUN_TEXT
+
+        handle = McpUncertainty()
+        calls: list[dict] = []
+        requests: list = []
+        factory = _McpUncertaintyPlanHarness._blocked_factory(
+            calls, requests=requests, handle=handle, dispatched=True,
+        )
+
+        executor = PlanExecutor(
+            max_concurrent=1, sub_agent_factory=factory, mcp_uncertainty=handle,
+        )
+        plan = ExecutionPlan(
+            description="timeout uncertain", timeout=1,
+            steps=[PlanStep(id="s1", tool="mcp_tool", args={})],
+        )
+
+        result = executor.execute(plan, minimal_ctx)
+        (req,) = requests
+
+        assert result["success"] is False
+        # The scoped resolve API settled the dispatched request as may have run.
+        assert handle.latched is True
+        assert req.future.done()
+        settled = req.future.result()
+        assert settled["success"] is False
+        assert settled.get("error_type") == "mcp_may_have_run"
+        # The plan failure carries the fixed text instead of the generic timeout.
+        flat = json.dumps(result)
+        assert MCP_MAY_HAVE_RUN_TEXT in flat
+        assert "Plan timeout exceeded" not in flat
+        assert "Retry the plan with a longer timeout" not in flat
+        # No tool arguments or credentials leak into the uncertainty result.
+        assert "secret-arg" not in flat
+        # No second MCP invocation, retry, or diagnostic.
+        assert len(calls) == 1
+
+    def test_latch_set_before_the_timeout_wins(self, minimal_ctx):
+        """A latch that landed before the deadline still outranks the timeout text."""
+        from mcp_uncertainty import McpUncertainty
+        from outcome_utils import MCP_MAY_HAVE_RUN_TEXT
+
+        handle = McpUncertainty()
+        calls: list[dict] = []
+
+        def on_run():
+            handle._latch_from_settlement()  # the step's own call settled uncertain
+
+        factory = _McpUncertaintyPlanHarness._blocked_factory(calls, on_run=on_run)
+        executor = PlanExecutor(
+            max_concurrent=1, sub_agent_factory=factory, mcp_uncertainty=handle,
+        )
+        plan = ExecutionPlan(
+            description="pre-latched timeout", timeout=1,
+            steps=[PlanStep(id="s1", tool="mcp_tool", args={})],
+        )
+
+        result = executor.execute(plan, minimal_ctx)
+
+        assert result["success"] is False
+        assert handle.latched is True
+        flat = json.dumps(result)
+        assert MCP_MAY_HAVE_RUN_TEXT in flat
+        assert "Plan timeout exceeded" not in flat
+
+    def test_timeout_before_dispatch_keeps_generic_timeout_failure(self, minimal_ctx):
+        """A queued, undispatched call is withdrawn with no latch; the plan stays generic."""
+        from mcp_uncertainty import McpUncertainty
+
+        handle = McpUncertainty()
+        calls: list[dict] = []
+        requests: list = []
+        factory = _McpUncertaintyPlanHarness._blocked_factory(
+            calls, requests=requests, handle=handle, dispatched=False,
+        )
+
+        executor = PlanExecutor(
+            max_concurrent=1, sub_agent_factory=factory, mcp_uncertainty=handle,
+        )
+        plan = ExecutionPlan(
+            description="timeout before dispatch", timeout=1,
+            steps=[PlanStep(id="s1", tool="mcp_tool", args={})],
+        )
+
+        result = executor.execute(plan, minimal_ctx)
+        (req,) = requests
+
+        assert result["success"] is False
+        # The queued request was withdrawn, not latched.
+        assert req.future.done()
+        settled = req.future.result()
+        assert settled["success"] is False
+        assert "not dispatched" in settled["error"]
+        assert handle.latched is False
+        # The ordinary generic timeout failure is unchanged.
+        flat = json.dumps(result)
+        assert "Plan timeout exceeded" in flat
+        assert result["results"]["s1"]["error_type"] == "tool_timeout"
+        assert result["results"]["s1"]["recoverable"] is True
+
+    def test_plan_steps_receive_the_operator_turn_handle(self, minimal_ctx):
+        """The executor hands its workflow handle to every step runner."""
+        from mcp_uncertainty import McpUncertainty
+
+        handle = McpUncertainty()
+        calls: list[dict] = []
+
+        def factory(*args, **kwargs):
+            calls.append(kwargs)
+            runner = MagicMock()
+            runner.run.return_value = _McpUncertaintyPlanHarness._json_runner_result()
+            return runner
+
+        executor = PlanExecutor(
+            max_concurrent=1, sub_agent_factory=factory, mcp_uncertainty=handle,
+        )
+        plan = ExecutionPlan(
+            description="handle wiring",
+            steps=[PlanStep(id="s1", tool="shell", args={})],
+        )
+        result = executor.execute(plan, minimal_ctx)
+
+        assert result["success"] is True
+        assert calls[0]["mcp_uncertainty"] is handle
+
+    def test_react_plan_bridge_passes_operator_turn_handle(self):
+        """react_loop builds its PlanExecutor with the turn's handle (6.1 wiring)."""
+        from mcp_uncertainty import McpUncertainty
+        from react_loop import react_loop
+        from tests.execution_harness import RecordingExecutor, ScriptedLLM, build_context
+
+        handle = McpUncertainty()
+        seen: list[dict] = []
+
+        def factory(*args, **kwargs):
+            seen.append(kwargs)
+            runner = MagicMock()
+            runner.run.return_value = _McpUncertaintyPlanHarness._json_runner_result()
+            return runner
+
+        builtin = SimpleNamespace(_sub_agent_factory=factory, scheduled=False)
+        llm = ScriptedLLM([
+            json.dumps({
+                "action": "plan",
+                "plan": {"description": "wire plan", "timeout": 30, "steps": [
+                    {"id": "s1", "tool": "shell", "args": {}},
+                ]},
+            }),
+            '{"action": "finish", "result": "done"}',
+        ])
+        ctx = build_context(
+            llm, RecordingExecutor(), builtin_executor=builtin, mcp_uncertainty=handle,
+        )
+        with patch("react_loop._build_system_prompt", return_value=("system", None)):
+            result = react_loop(ctx, "run a plan")
+
+        assert result == "done"
+        assert seen and seen[0]["mcp_uncertainty"] is handle
+
+
+class TestMcpUncertaintyParallelSteps:
+    """One step's may-have-run stops the plan's other steps (6.2)."""
+
+    def test_sibling_step_cancelled_and_dependent_not_dispatched(self, minimal_ctx):
+        """A parallel may-have-run cancels the running sibling and blocks the dependent."""
+        from mcp_uncertainty import McpUncertainty
+        from outcome_utils import MCP_MAY_HAVE_RUN_TEXT, mcp_uncertain_result
+
+        handle = McpUncertainty()
+        labels: list[str] = []
+        b_running = threading.Event()
+        b_cancel = threading.Event()
+        b_cancelled = threading.Event()
+
+        def factory(*args, **kwargs):
+            label = kwargs.get("label", "")
+            labels.append(label)
+            runner = MagicMock()
+            runner.cancel = MagicMock()
+            runner.close = MagicMock()
+            if label == "plan-a":
+                def run(_task):
+                    # Wait until the sibling is genuinely running before the
+                    # step's MCP call settles as may have run.
+                    assert b_running.wait(5)
+                    handle._latch_from_settlement()
+                    return mcp_uncertain_result()
+                runner.run = run
+            elif label == "plan-b":
+                def run(_task):
+                    b_running.set()
+                    if not b_cancel.wait(5):
+                        return "[Cancelled]"
+                    b_cancelled.set()
+                    return json.dumps({"success": True, "output": "b", "error": "", "exit_code": 0})
+                runner.run = run
+                runner.cancel = b_cancel.set
+            return runner
+
+        executor = PlanExecutor(
+            max_concurrent=2, sub_agent_factory=factory, mcp_uncertainty=handle,
+        )
+        plan = ExecutionPlan(
+            description="parallel uncertain",
+            steps=[
+                PlanStep(id="a", tool="mcp_tool", args={}),
+                PlanStep(id="b", tool="shell", args={}),
+                PlanStep(id="c", tool="shell", args={}, depends_on=["a", "b"]),
+            ],
+        )
+
+        result = executor.execute(plan, minimal_ctx)
+
+        assert result["success"] is False
+        assert handle.latched is True
+        # The running sibling was cooperatively cancelled under existing rules.
+        assert b_cancelled.is_set()
+        # The dependent step was never dispatched, and no diagnostic was admitted.
+        assert labels.count("plan-c") == 0
+        assert not any(label.startswith("diagnose-") for label in labels)
+        assert labels.count("plan-a") == 1 and labels.count("plan-b") == 1
+        # The plan result carries the fixed guidance, without generic timeout text.
+        flat = json.dumps(result)
+        assert MCP_MAY_HAVE_RUN_TEXT in flat
+        assert "Plan timeout exceeded" not in flat
+
+    def test_uncertain_step_result_is_never_retried_or_diagnosed(self, minimal_ctx):
+        """A step whose MCP call settled may-have-run returns the fixed guidance once."""
+        from mcp_uncertainty import McpUncertainty
+        from outcome_utils import MCP_MAY_HAVE_RUN_TEXT, mcp_uncertain_result
+
+        handle = McpUncertainty()
+        labels: list[str] = []
+
+        def factory(*args, **kwargs):
+            labels.append(kwargs.get("label", ""))
+            runner = MagicMock()
+
+            def run(_task):
+                handle._latch_from_settlement()
+                return mcp_uncertain_result()
+
+            runner.run = run
+            runner.close = MagicMock()
+            return runner
+
+        executor = PlanExecutor(
+            max_concurrent=1, sub_agent_factory=factory, mcp_uncertainty=handle,
+        )
+        plan = ExecutionPlan(
+            description="single uncertain",
+            steps=[PlanStep(id="s1", tool="mcp_tool", args={})],
+        )
+
+        result = executor.execute(plan, minimal_ctx)
+
+        assert result["success"] is False
+        outcome = result["results"]["s1"]
+        assert outcome["success"] is False
+        assert outcome["error"] == MCP_MAY_HAVE_RUN_TEXT
+        assert outcome["error_type"] == "mcp_may_have_run"
+        assert outcome["recoverable"] is False
+        # Exactly one runner: no retry, no diagnostic.
+        assert labels == ["plan-s1"]
+
+    def test_ordinary_tool_timeout_retry_still_works_when_not_latched(self, minimal_ctx):
+        """Without a latch, a recoverable tool_timeout is retried as before."""
+        calls = {"n": 0}
+
+        def factory(*args, **kwargs):
+            calls["n"] += 1
+            runner = MagicMock()
+
+            def run(_task):
+                if calls["n"] == 1:
+                    return json.dumps({
+                        "success": False, "output": "", "error": "timed out",
+                        "exit_code": 124, "error_type": "tool_timeout",
+                        "recoverable": True, "suggestion": "retry",
+                    })
+                return json.dumps({"success": True, "output": "recovered", "error": "", "exit_code": 0})
+
+            runner.run = run
+            runner.close = MagicMock()
+            return runner
+
+        executor = PlanExecutor(max_concurrent=1, sub_agent_factory=factory)
+        plan = ExecutionPlan(
+            description="ordinary retry",
+            steps=[PlanStep(id="s1", tool="shell", args={})],
+        )
+        result = executor.execute(plan, minimal_ctx)
+
+        assert result["results"]["s1"]["success"] is True
+        assert calls["n"] == 2  # the retry happened
+
+    def test_ordinary_recoverable_false_failure_still_spawns_diagnostics(self, minimal_ctx):
+        """Without a latch, a recoverable:false failure still gets a diagnostic."""
+        labels: list[str] = []
+
+        def factory(*args, **kwargs):
+            labels.append(kwargs.get("label", ""))
+            runner = MagicMock()
+            runner.run = MagicMock(return_value=json.dumps({
+                "success": False, "output": "", "error": "denied",
+                "exit_code": 1, "error_type": "permission_denied",
+                "recoverable": False, "suggestion": "try another way",
+            }))
+            runner.close = MagicMock()
+            return runner
+
+        executor = PlanExecutor(max_concurrent=1, sub_agent_factory=factory)
+        plan = ExecutionPlan(
+            description="diagnose me",
+            steps=[PlanStep(id="s1", tool="shell", args={})],
+        )
+        result = executor.execute(plan, minimal_ctx)
+
+        assert result["success"] is False
+        assert any(label.startswith("diagnose-") for label in labels)
+        assert "diagnosis" in result["results"]["s1"]
+
+
+class TestMcpUncertaintyPlanIsolation:
+    """A plan timeout resolves only the plan's own requests (panel finding)."""
+
+    def test_plan_timeout_resolves_only_its_own_requests(self, minimal_ctx):
+        """The plan settles its steps' calls; the turn's other requests stand."""
+        from mcp_client import _ToolRequest
+        from mcp_uncertainty import McpUncertainty
+        from outcome_utils import MCP_MAY_HAVE_RUN_TEXT
+
+        handle = McpUncertainty()
+        turn_event = threading.Event()  # an unrelated request of the same turn
+        plan_requests: list = []
+
+        def factory(*args, **kwargs):
+            release = threading.Event()
+            _McpUncertaintyPlanHarness.releases.append(release)
+            # A step child's live MCP call: registered on the shared turn
+            # handle under the plan's own cancellation signal.
+            req = _ToolRequest(
+                "mcp_tool", {"note": "plan-step"}, server="srv", owner=handle,
+                cancel_event=kwargs["cancel_event"],
+            )
+            assert req.try_commit_handoff(lambda: True) is True
+            handle.register(req)
+            plan_requests.append(req)
+            runner = MagicMock()
+
+            def run(_task):
+                release.wait(15)  # the child never returns within the plan
+                return "[Cancelled]"
+
+            runner.run = run
+            runner.cancel = MagicMock()  # uncooperative: a stuck MCP await
+            runner.close = MagicMock()
+            return runner
+
+        executor = PlanExecutor(
+            max_concurrent=1, sub_agent_factory=factory, mcp_uncertainty=handle,
+        )
+        unrelated = _ToolRequest(
+            "mcp_tool", {"note": "turn-direct"}, server="srv", owner=handle,
+            cancel_event=turn_event,
+        )
+        assert unrelated.try_commit_handoff(lambda: True) is True
+        handle.register(unrelated)
+
+        plan = ExecutionPlan(
+            description="isolate the plan", timeout=1,
+            steps=[PlanStep(id="s1", tool="mcp_tool", args={})],
+        )
+        result = executor.execute(plan, minimal_ctx)
+
+        # The plan's own step request settled as may have run and latched the
+        # shared turn; the plan result carries the fixed guidance.
+        assert plan_requests[0].future.done()
+        settled = plan_requests[0].future.result()
+        assert settled["success"] is False
+        assert settled.get("error_type") == "mcp_may_have_run"
+        assert handle.latched is True
+        assert MCP_MAY_HAVE_RUN_TEXT in json.dumps(result)
+        # The turn's unrelated request was not abandoned by the plan's timeout.
+        assert not unrelated.future.done()
+        plan_requests[0].retire()  # as the wrapper's local retirement would
+        assert handle.live_requests == 1
+
+        # Whole-owner cleanup still settles the unrelated request.
+        handle.resolve("turn cleanup")
+        assert unrelated.future.done()
+        assert unrelated.future.result().get("error_type") == "mcp_may_have_run"

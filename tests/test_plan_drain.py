@@ -258,3 +258,50 @@ class TestPlanDrain:
         runner.run.return_value = "hello"
         result = PlanExecutor(sub_agent_factory=lambda **_k: runner).execute(_plan(), _ctx())
         assert result["success"] is True
+
+
+# ---------------------------------------------------------------------------
+# bound-mcp-tool-requests 6.3 — drain accounting with latched uncertainty
+# ---------------------------------------------------------------------------
+
+class TestUncertainPlanDrain:
+    def test_uncertain_step_drain_accounting_unchanged(self) -> None:
+        """A latched step keeps exactly-once tracker retirement through its cleanup."""
+        import json
+
+        from mcp_uncertainty import McpUncertainty
+        from outcome_utils import MCP_MAY_HAVE_RUN_TEXT, mcp_uncertain_result
+
+        handle = McpUncertainty()
+        close_release = threading.Event()
+        started = threading.Event()
+        tracker = _CountingTracker()
+
+        class _LatchedRunner(_Runner):
+            def run(self, _task: str) -> str:
+                self._started.set()
+                handle._latch_from_settlement()
+                return mcp_uncertain_result()
+
+        runner = _LatchedRunner("plan-s1", threading.Event(), close_release, started)
+        executor = PlanExecutor(
+            sub_agent_factory=lambda **_k: runner,
+            work_tracker=tracker,
+            mcp_uncertainty=handle,
+        )
+
+        out: dict = {}
+        thread = threading.Thread(target=lambda: out.update(executor.execute(_plan(), _ctx())))
+        thread.start()
+        assert started.wait(10)
+        thread.join(10)
+        assert not thread.is_alive()  # the plan returned while cleanup is held
+        assert out["success"] is False
+        assert handle.latched is True
+        assert MCP_MAY_HAVE_RUN_TEXT in json.dumps(out)
+        # Accounting unchanged: the worker is still held in its own cleanup.
+        assert tracker.active_work_count() == 1
+        assert tracker.wait_drained(timeout=0.05) is False
+        close_release.set()
+        assert tracker.wait_drained(timeout=10) is True
+        assert tracker.releases == 1

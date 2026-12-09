@@ -43,7 +43,7 @@ import schedule
 from croniter import croniter, CroniterBadCronError
 
 from model_registry import bounded_selector_evidence
-from outcome_utils import read_execution
+from outcome_utils import is_mcp_uncertain, read_execution
 from providers._errors import LLMCancelledError
 from sub_agent_registry import SOURCE_SCHEDULED
 from sub_agent_supervisor import CANCELLED_SENTINEL, RunCompletion, SupervisionOptions
@@ -60,6 +60,8 @@ logger = logging.getLogger(__name__)
 
 # Sentinel prefix used by legacy agent_fn to signal execution failure.
 _ERROR_SENTINEL = "❌"
+# Record error type for a run ended by the internal MCP may-have-run marker.
+_MCP_MAY_HAVE_RUN_ERROR_TYPE = "mcp_may_have_run"
 
 
 def _local_int_setting(section_cfg: dict, section: str, key: str, default: int) -> int:
@@ -146,6 +148,9 @@ def _classify_outcome(result: str, success: bool, meta: dict) -> tuple[str, str,
     unsuccessful result is classified as if it carried the sentinel. Failures
     carry the error type and next scheduled run; success and cancellation do not.
     """
+    if is_mcp_uncertain(result):
+        # Decided by the internal marker type, never by its text or prefix.
+        return "failed", _MCP_MAY_HAVE_RUN_ERROR_TYPE, _next_run_label(meta)
     text = result or ""
     if success and not text.startswith(_ERROR_SENTINEL):
         return "done", "", ""

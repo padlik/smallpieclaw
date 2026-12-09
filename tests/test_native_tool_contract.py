@@ -669,3 +669,190 @@ class TestMalformedHistoryRealClient:
             assert state.messages == before
         finally:
             client.close()
+
+
+# ---------------------------------------------------------------------------
+# MCP uncertainty stop: native pairing, trace and working-memory preservation
+# (bound-mcp-tool-requests 4.2)
+# ---------------------------------------------------------------------------
+
+class _MessageCaptureLLM(NativeScriptedLLM):
+    """Native scripted LLM that keeps a by-reference handle on the loop's messages.
+
+    react_loop passes the same ``state.messages`` list object on every native
+    turn, so the captured reference exposes the final (post-stop) history.
+    """
+
+    def __init__(self, responses):
+        super().__init__(responses)
+        self.message_list: list[dict] | None = None
+
+    def chat_with_tools(self, messages, tools, system=None, progress_cb=None):
+        self.message_list = messages
+        return super().chat_with_tools(messages, tools, system, progress_cb)
+
+
+class _LatchSettlingMcp:
+    """MCP boundary double: one tool, optionally latching like real settlement."""
+
+    def __init__(self, outcome: dict, *, latch: bool = False):
+        self._outcome = outcome
+        self._latch = latch
+        self.calls: list[dict] = []
+
+    def has_tool(self, name: str) -> bool:
+        return name == "mcp_tool"
+
+    def server_name_for_tool(self, name: str) -> str:
+        return "srv" if name == "mcp_tool" else ""
+
+    def server_has_oauth(self, server: str) -> bool:
+        return False
+
+    def get_tools(self) -> list:
+        return []
+
+    def list_servers(self) -> list:
+        return [{"name": "srv"}]
+
+    def call_tool(self, name, args, *, owner=None, cancel_event=None) -> dict:
+        self.calls.append({"tool": name, "args": dict(args), "owner": owner})
+        if self._latch and owner is not None:
+            owner._latch_from_settlement()
+        return dict(self._outcome)
+
+
+_MCP_MAY_HAVE_RUN = {
+    "success": False,
+    "output": "",
+    "error": (
+        "MCP server 'srv': tool 'mcp_tool' timeout. "
+        "The MCP call may have run. Verify external state before trying again."
+    ),
+    "exit_code": -1,
+    "error_type": "mcp_may_have_run",
+    "recoverable": False,
+}
+
+
+class TestMcpUncertaintyNativeBookkeeping:
+    """Native call/result pairing, traces and working memory survive the stop."""
+
+    @staticmethod
+    def _run(llm, mcp, **overrides):
+        from memory_store import WorkingMemory
+        from react_loop import react_loop
+        from unittest.mock import patch
+
+        traces: list = []
+        working = WorkingMemory()
+        ctx = build_context(
+            llm, RecordingExecutor(),
+            builtin_executor=None, mcp_manager=mcp,
+            working=working, on_tool_trace=traces.append, **overrides,
+        )
+        with patch("react_loop._build_system_prompt", return_value=("system", None)):
+            result = react_loop(ctx, "use the mcp tool")
+        return result, ctx, traces, working
+
+    def test_stop_after_handoff_keeps_native_pair_trace_and_working_memory(self):
+        """A dispatched call that settles uncertain still gets its result message."""
+        from context_manager import validate_native_history
+        from outcome_utils import MCP_MAY_HAVE_RUN_TEXT, is_mcp_uncertain
+
+        llm = _MessageCaptureLLM([
+            ChatResponse(tool_calls=[ToolCall("call-1", "mcp_tool", {"q": "a"})]),
+            ChatResponse(text=_FINISH_TEXT),
+        ])
+        mcp = _LatchSettlingMcp(dict(_MCP_MAY_HAVE_RUN), latch=True)
+
+        result, _ctx, traces, working = self._run(llm, mcp)
+
+        assert is_mcp_uncertain(result)
+        assert result == MCP_MAY_HAVE_RUN_TEXT
+        assert len(llm.tool_calls_seen) == 1  # no further model call
+        messages = llm.message_list
+        validate_native_history(messages)
+        native = [m for m in messages if m.get("tool_calls") or m.get("role") == "tool"]
+        assert [m["role"] for m in native] == ["assistant", "tool"]
+        assert native[0]["tool_calls"][0]["id"] == "call-1"
+        assert native[1]["tool_call_id"] == "call-1"
+        assert native[1]["content"].startswith("Tool 'mcp_tool' failed")
+        assert [t.tool_name for t in traces] == ["mcp_tool"]
+        assert traces[0].success is False
+        assert working._steps and working._steps[0]["action"] == "tool"
+        assert working._steps[0]["details"]["tool"] == "mcp_tool"
+
+    def test_discarded_inflight_native_action_keeps_call_result_pair(self):
+        """A native action arriving after the latch is sunk, never dispatched."""
+        from context_manager import validate_native_history
+        from mcp_uncertainty import McpUncertainty
+        from outcome_utils import MCP_MAY_HAVE_RUN_TEXT, is_mcp_uncertain
+
+        handle = McpUncertainty()
+
+        class LatchingNativeLLM(_MessageCaptureLLM):
+            def chat_with_tools(self, messages, tools, system=None, progress_cb=None):
+                response = super().chat_with_tools(messages, tools, system, progress_cb)
+                if len(self.tool_calls_seen) >= 2:
+                    handle._latch_from_settlement()
+                return response
+
+        llm = LatchingNativeLLM([
+            ChatResponse(tool_calls=[ToolCall("call-1", "mcp_tool", {"q": "a"})]),
+            ChatResponse(tool_calls=[ToolCall("call-2", "mcp_tool", {"q": "b"})]),
+            ChatResponse(text=_FINISH_TEXT),
+        ])
+        mcp = _LatchSettlingMcp({
+            "success": True, "output": "ok", "error": "", "exit_code": 0,
+        })
+
+        result, _ctx, traces, _working = self._run(llm, mcp, mcp_uncertainty=handle)
+
+        assert is_mcp_uncertain(result)
+        assert result == MCP_MAY_HAVE_RUN_TEXT
+        assert [c["tool"] for c in mcp.calls] == ["mcp_tool"]  # only the first ran
+        messages = llm.message_list
+        validate_native_history(messages)
+        pairs = [(m.get("role"), m) for m in messages if m.get("tool_calls") or m.get("role") == "tool"]
+        assert [role for role, _m in pairs] == ["assistant", "tool", "assistant", "tool"]
+        discarded_assistant = pairs[2][1]
+        assert discarded_assistant["tool_calls"][0]["id"] == "call-2"
+        discarded_result = pairs[3][1]
+        assert discarded_result["tool_call_id"] == "call-2"
+        assert discarded_result["content"] == MCP_MAY_HAVE_RUN_TEXT
+        # The discarded action never dispatched, so no trace or tool step exists.
+        assert [t.tool_name for t in traces] == ["mcp_tool"]
+        assert traces[0].success is True
+
+    def test_json_mode_tool_result_message_is_recorded_before_stop(self):
+        """JSON mode: the sunk tool result stays in the history at the stop."""
+        from outcome_utils import MCP_MAY_HAVE_RUN_TEXT, is_mcp_uncertain
+        from tests.execution_harness import ScriptedLLM
+
+        class _MessageCaptureJsonLLM(ScriptedLLM):
+            def __init__(self, responses):
+                super().__init__(responses)
+                self.message_list: list[dict] | None = None
+
+            def chat(self, messages, system=None, progress_cb=None, json_mode=False):
+                if json_mode:
+                    self.message_list = messages
+                return super().chat(messages, system, progress_cb, json_mode)
+
+        llm = _MessageCaptureJsonLLM([
+            '{"action": "tool", "tool": "mcp_tool", "args": {"q": "x"}}',
+            '{"action": "finish", "result": "continued"}',
+        ])
+        mcp = _LatchSettlingMcp(dict(_MCP_MAY_HAVE_RUN), latch=True)
+
+        result, ctx, _traces, _working = self._run(llm, mcp)
+
+        assert is_mcp_uncertain(result)
+        assert result == MCP_MAY_HAVE_RUN_TEXT
+        assert len(llm.calls) == 1
+        last = llm.message_list[-1]
+        assert last["role"] == "user"
+        assert last["content"].startswith("Tool 'mcp_tool' failed")
+        assert "mcp_may_have_run" in last["content"]
+        assert ctx.mcp_uncertainty.latched is True

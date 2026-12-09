@@ -401,6 +401,102 @@ class TestReactLoopErrorRecovery:
 
 
 # ---------------------------------------------------------------------------
+# MCP uncertainty vs LLM recovery precedence
+# ---------------------------------------------------------------------------
+
+
+class TestMcpUncertaintyOverridesRecovery:
+    """Latched MCP may-have-run outranks the LLM retry loop and timeout text."""
+
+    @staticmethod
+    def _run(llm, executor, *, max_retries=0, retry_wait=None,
+             mcp_uncertainty=None):
+        ctx = ReactContext(
+            llm=llm,
+            tool_index=_NullToolIndex(),
+            memory=_NullMemory(),
+            builtin_executor=_StubBuiltinExecutor(executor),
+            mcp_manager=None,
+            skill_registry=None,
+            trace_id="r-uncertain",
+            max_retries=max_retries,
+            retry_wait=retry_wait or (lambda event, seconds: event.is_set()),
+        )
+        if mcp_uncertainty is not None:
+            ctx.mcp_uncertainty = mcp_uncertainty
+        progress: list[str] = []
+        with patch("react_loop._build_system_prompt", return_value=("system", None)):
+            result = react_loop(ctx, "do the thing", progress_callback=progress.append)
+        return result, ctx, progress
+
+    def test_latch_during_retry_wait_stops_the_model_retry(self, tmp_path):
+        """A retryable LLM failure never retries once uncertainty is latched."""
+        del tmp_path
+        from mcp_uncertainty import McpUncertainty
+        from outcome_utils import MCP_MAY_HAVE_RUN_TEXT, is_mcp_uncertain
+
+        handle = McpUncertainty()
+
+        def retry_wait(event, seconds):
+            handle._latch_from_settlement()
+            return False  # not cancelled: the loop would retry without the gate
+
+        llm = ErrorThenSuccessLLM(
+            httpx.TimeoutException("timed out"),
+            '{"action": "finish", "result": "recovered"}',
+        )
+        result, _ctx, _progress = self._run(
+            llm, RecordingExecutor(), max_retries=1, retry_wait=retry_wait,
+            mcp_uncertainty=handle,
+        )
+
+        assert is_mcp_uncertain(result)
+        assert result == MCP_MAY_HAVE_RUN_TEXT
+        assert llm._call_count == 1  # the scripted retry never happened
+
+    def test_latch_before_timeout_error_wins_over_generic_timeout_text(self):
+        """The fixed guidance replaces the generic LLM timeout guidance."""
+        from mcp_uncertainty import McpUncertainty
+        from outcome_utils import MCP_MAY_HAVE_RUN_TEXT, is_mcp_uncertain
+
+        handle = McpUncertainty()
+
+        class TimeoutWhileLatchedLLM(_AttemptBoundFake):
+            """Fails with a retryable timeout after an owned branch latched."""
+
+            def __init__(self, latch):
+                super().__init__()
+                self._latch = latch
+                self._call_count = 0
+
+            @property
+            def llm_cfg(self) -> dict:
+                return {"model": "test-model"}
+
+            def set_trace_id(self, trace_id: str) -> None:
+                pass
+
+            def chat(self, messages, system=None, progress_cb=None,
+                     json_mode: bool = False):
+                if not json_mode:
+                    return "compaction summary"
+                self._record_send()
+                self._call_count += 1
+                self._latch._latch_from_settlement()
+                raise httpx.TimeoutException("timed out")
+
+        llm = TimeoutWhileLatchedLLM(handle)
+        result, _ctx, _progress = self._run(
+            llm, RecordingExecutor(), mcp_uncertainty=handle,
+        )
+
+        assert is_mcp_uncertain(result)
+        assert result == MCP_MAY_HAVE_RUN_TEXT
+        assert "Request timed out" not in result
+        assert llm._call_count == 1
+
+
+# ---------------------------------------------------------------------------
 # initial_state / resume tests
 # ---------------------------------------------------------------------------
 

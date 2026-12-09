@@ -34,7 +34,7 @@ The executor SHALL enforce a configurable timeout per plan execution (default 30
 #### Scenario: Plan times out
 - **GIVEN** the owning workflow has no latched MCP uncertainty
 - **WHEN** a plan exceeds the configured timeout
-- **THEN** all running sub-agents are cancelled and the executor returns `{"success": False, "error": "Plan execution timed out after 300s"}`
+- **THEN** all running sub-agents are cancelled and the executor returns `success: false` and an `errors` list containing `Plan timeout exceeded (300s).`
 
 ### Requirement: Plan completion feeds back into conversation
 After plan execution completes (success or failure), the results SHALL be appended to the ReAct conversation history as a single user message, enabling the LLM to continue or finish. When the owning workflow's MCP uncertainty is latched, the results SHALL still be recorded but the ReAct loop SHALL NOT make another model call and SHALL end with the fixed verify-before-retrying guidance.

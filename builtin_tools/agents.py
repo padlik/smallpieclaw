@@ -281,6 +281,7 @@ class AgentTools:
         self._owner._wire_grant_scope_expiry(options)
         explicit_prompt_id = args.pop("_operator_prompt_id", None)
         explicit_turn_id = args.pop("_operator_turn_id", None)
+        explicit_turn_uncertainty = args.pop("_operator_mcp_uncertainty", None)
         if options.source == SOURCE_SCHEDULED:
             options.prompt_id = None
         elif explicit_prompt_id is not None:
@@ -330,6 +331,14 @@ class AgentTools:
                 else str(explicit_turn_id or trace_id)
             ),
             prompt_id=options.prompt_id,
+            # The operator turn's MCP uncertainty state (ADR-0054). A scheduled
+            # launch always constructs its own: the handle is never shared
+            # across the scheduled boundary, whatever the caller injected.
+            mcp_uncertainty=(
+                None
+                if options.source == SOURCE_SCHEDULED
+                else explicit_turn_uncertainty
+            ),
         )
 
         factory_kwargs = dict(
@@ -341,6 +350,10 @@ class AgentTools:
             context_payload=context_payload,
             runtime_profile=runtime_profile,
         )
+        if ownership.mcp_uncertainty is not None:
+            # Only a turn-owned child receives its turn's handle; any other
+            # launch keeps the prior factory call shape and gets its own state.
+            factory_kwargs["mcp_uncertainty"] = ownership.mcp_uncertainty
         request = SubmissionRequest(
             task=task,
             response_format=response_format,

@@ -672,6 +672,198 @@ class TestMcpToolSpan:
         assert "needs authorization" in outcome["error"]
 
 
+class _FakeMcpManager:
+    """MCP manager double: one server, one tool, scripted settlement.
+
+    Stands in for the MCP transport boundary (ADR-0054): ``call_tool`` latches
+    the calling workflow's uncertainty handle exactly as real may-have-run
+    settlement does, and records the owner/cancel plumbing react_loop passes.
+    """
+
+    def __init__(self, outcome: dict | None = None, *, latch: bool = False,
+                 set_cancel: bool = False):
+        self._outcome = outcome if outcome is not None else {
+            "success": True, "output": "ok", "error": "", "exit_code": 0,
+        }
+        self._latch = latch
+        self._set_cancel = set_cancel
+        self.calls: list[dict] = []
+
+    def has_tool(self, tool_name: str) -> bool:
+        return tool_name == "mcp_tool"
+
+    def server_name_for_tool(self, tool_name: str) -> str:
+        return "srv" if tool_name == "mcp_tool" else ""
+
+    def server_has_oauth(self, server_name: str) -> bool:
+        return False
+
+    def get_tools(self) -> list:
+        return []
+
+    def list_servers(self) -> list[dict]:
+        return [{"name": "srv"}]
+
+    def call_tool(self, tool_name, args, *, owner=None, cancel_event=None) -> dict:
+        self.calls.append({
+            "tool": tool_name, "args": dict(args),
+            "owner": owner, "cancel_event": cancel_event,
+        })
+        if self._set_cancel and cancel_event is not None:
+            cancel_event.set()
+        if self._latch and owner is not None:
+            owner._latch_from_settlement()
+        return dict(self._outcome)
+
+
+class TestMcpUncertaintyStop:
+    """A latched MCP may-have-run outcome ends the turn with the fixed guidance."""
+
+    MAY_HAVE_RUN_OUTCOME = {
+        "success": False,
+        "output": "",
+        "error": (
+            "MCP server 'srv': tool 'mcp_tool' timeout. "
+            "The MCP call may have run. Verify external state before trying again."
+        ),
+        "exit_code": -1,
+        "error_type": "mcp_may_have_run",
+        "recoverable": False,
+    }
+
+    @staticmethod
+    def _run(llm, mcp, **overrides):
+        from react_loop import react_loop
+        from tests.execution_harness import RecordingExecutor, build_context
+
+        ctx = build_context(
+            llm, RecordingExecutor(),
+            builtin_executor=None, mcp_manager=mcp, **overrides,
+        )
+        progress: list[str] = []
+        with patch("react_loop._build_system_prompt", return_value=("system", None)):
+            result = react_loop(
+                ctx, "use the mcp tool", progress_callback=progress.append,
+            )
+        return result, ctx, progress
+
+    def test_may_have_run_ends_loop_without_further_model_call(self):
+        from outcome_utils import MCP_MAY_HAVE_RUN_TEXT, is_mcp_uncertain
+        from tests.execution_harness import ScriptedLLM
+
+        llm = ScriptedLLM([
+            '{"action": "tool", "tool": "mcp_tool", "args": {"q": "x"}}',
+            '{"action": "finish", "result": "continued"}',
+        ])
+        mcp = _FakeMcpManager(dict(self.MAY_HAVE_RUN_OUTCOME), latch=True)
+
+        result, ctx, _progress = self._run(llm, mcp)
+
+        assert is_mcp_uncertain(result)
+        assert result == MCP_MAY_HAVE_RUN_TEXT
+        assert len(llm.calls) == 1
+        assert mcp.calls[0]["owner"] is ctx.mcp_uncertainty
+        assert mcp.calls[0]["cancel_event"] is ctx.cancel_event
+
+    def test_recoverable_tool_timeout_label_cannot_override_stop(self):
+        """A co-occurring ``recoverable``/``tool_timeout`` label cannot retry."""
+        from outcome_utils import MCP_MAY_HAVE_RUN_TEXT, is_mcp_uncertain
+        from tests.execution_harness import ScriptedLLM
+
+        llm = ScriptedLLM([
+            '{"action": "tool", "tool": "mcp_tool", "args": {"q": "x"}}',
+            '{"action": "tool", "tool": "mcp_tool", "args": {"q": "x"}}',
+            '{"action": "finish", "result": "done"}',
+        ])
+        mcp = _FakeMcpManager({
+            **self.MAY_HAVE_RUN_OUTCOME,
+            "error_type": "tool_timeout",
+            "recoverable": True,
+        }, latch=True)
+
+        result, _ctx, _progress = self._run(llm, mcp)
+
+        assert is_mcp_uncertain(result)
+        assert result == MCP_MAY_HAVE_RUN_TEXT
+        assert len(llm.calls) == 1
+        assert len(mcp.calls) == 1
+
+    def test_inflight_model_action_is_discarded_when_latched(self):
+        """An action from a response already in flight is never dispatched."""
+        from mcp_uncertainty import McpUncertainty
+        from outcome_utils import MCP_MAY_HAVE_RUN_TEXT, is_mcp_uncertain
+        from tests.execution_harness import RecordingExecutor, ScriptedLLM, build_context
+
+        handle = McpUncertainty()
+
+        class LatchingLLM(ScriptedLLM):
+            """Latches uncertainty mid-call, as an owned branch would."""
+
+            def chat(self, messages, system=None, progress_cb=None, json_mode=False):
+                response = super().chat(messages, system, progress_cb, json_mode)
+                if json_mode and len(self.calls) >= 2:
+                    handle._latch_from_settlement()
+                return response
+
+        llm = LatchingLLM([
+            '{"action": "tool", "tool": "shell", "args": {"command": "echo hi"}}',
+            '{"action": "tool", "tool": "shell", "args": {"command": "echo more"}}',
+            '{"action": "finish", "result": "kept going"}',
+        ])
+        executor = RecordingExecutor()
+        ctx = build_context(llm, executor, mcp_uncertainty=handle)
+        with patch("react_loop._build_system_prompt", return_value=("system", None)):
+            from react_loop import react_loop
+
+            result = react_loop(ctx, "delegate work")
+
+        assert is_mcp_uncertain(result)
+        assert result == MCP_MAY_HAVE_RUN_TEXT
+        assert executor.tool_order == ["shell"]
+        assert len(llm.calls) == 2
+
+    def test_not_dispatched_failure_keeps_ordinary_recovery(self):
+        from tests.execution_harness import ScriptedLLM
+
+        llm = ScriptedLLM([
+            '{"action": "tool", "tool": "mcp_tool", "args": {"q": "x"}}',
+            '{"action": "finish", "result": "recovered"}',
+        ])
+        mcp = _FakeMcpManager({
+            "success": False,
+            "output": "",
+            "error": (
+                "MCP server 'srv' call not dispatched: at capacity "
+                "(8 pending calls); try again later"
+            ),
+            "exit_code": -1,
+        })
+
+        result, ctx, _progress = self._run(llm, mcp)
+
+        assert result == "recovered"
+        assert len(llm.calls) == 2
+        assert ctx.mcp_uncertainty.latched is False
+
+    def test_operator_cancel_mid_call_delivers_uncertainty_not_cancel_text(self):
+        """A cancel arriving mid-dispatch latches; the fixed guidance wins."""
+        from outcome_utils import MCP_MAY_HAVE_RUN_TEXT, is_mcp_uncertain
+        from tests.execution_harness import ScriptedLLM
+
+        llm = ScriptedLLM([
+            '{"action": "tool", "tool": "mcp_tool", "args": {"q": "x"}}',
+            '{"action": "finish", "result": "continued"}',
+        ])
+        mcp = _FakeMcpManager(dict(self.MAY_HAVE_RUN_OUTCOME), latch=True,
+                              set_cancel=True)
+
+        result, _ctx, _progress = self._run(llm, mcp)
+
+        assert is_mcp_uncertain(result)
+        assert result == MCP_MAY_HAVE_RUN_TEXT
+        assert "stopped by operator" not in result
+
+
 class TestCancelEventOwnership:
     """Verify react_loop only clears cancel events it owns (fix: a shared
     stop signal forwarded to a sub-agent must not be erased when the sub-agent starts)."""
@@ -1522,7 +1714,9 @@ class TestScheduledMcpDispatch:
             ctx, {"tool": "mcp_tool", "args": {}}, lambda _m: None,
         )
 
-        mcp.call_tool.assert_called_once_with("mcp_tool", {})
+        mcp.call_tool.assert_called_once_with(
+            "mcp_tool", {}, owner=ctx.mcp_uncertainty, cancel_event=ctx.cancel_event,
+        )
         assert outcome["success"] is True
         assert confirmation.method_calls == []
         shared._requires_confirmation.assert_not_called()
@@ -1622,3 +1816,156 @@ class TestScheduledPlanRefused:
 
         plan_executor.return_value.execute.assert_called_once()
         assert sunk[0].startswith("Plan execution results:")
+
+
+class TestMcpUncertaintyTerminalOrdering:
+    """Drain-discovered uncertainty and the latch outrank generic cancellation."""
+
+    @staticmethod
+    def _finish_llm():
+        from tests.execution_harness import ScriptedLLM
+
+        return ScriptedLLM(['{"action": "finish", "result": "done"}'])
+
+    def test_latched_uncertainty_beats_cancel_gates_at_run_start(self):
+        """A pre-latched handle beats the stopped-by-operator text."""
+        from mcp_uncertainty import McpUncertainty
+        from outcome_utils import MCP_MAY_HAVE_RUN_TEXT, is_mcp_uncertain
+        from react_loop import react_loop
+        from tests.execution_harness import RecordingExecutor, build_context
+
+        handle = McpUncertainty()
+        handle._latch_from_settlement()
+        ctx = build_context(
+            self._finish_llm(), RecordingExecutor(),
+            mcp_uncertainty=handle, owns_cancel_event=False,
+        )
+        ctx.cancel_event.set()  # cancelled before the request, and latched
+
+        with patch("react_loop._build_system_prompt", return_value=("system", None)):
+            result = react_loop(ctx, "stop me")
+
+        assert is_mcp_uncertain(result)
+        assert result == MCP_MAY_HAVE_RUN_TEXT
+
+    def test_latched_uncertainty_beats_cancelled_step_gate(self):
+        """The step gate reports the marker once latched, not ``[Cancelled]``."""
+        from mcp_uncertainty import McpUncertainty
+        from outcome_utils import MCP_MAY_HAVE_RUN_TEXT, is_mcp_uncertain
+        from react_loop import _LoopState, _run_single_step
+        from tests.execution_harness import RecordingExecutor, build_context
+
+        handle = McpUncertainty()
+        handle._latch_from_settlement()
+        ctx = build_context(self._finish_llm(), RecordingExecutor())
+        ctx.mcp_uncertainty = handle
+        ctx.cancel_event.set()
+        state = _LoopState(
+            messages=[{"role": "user", "content": "goal"}], goal_idx=0, max_steps=3,
+        )
+
+        step = _run_single_step(
+            ctx, state, "system", "goal", 0.0, lambda _m: None,
+            supports_native=False,
+        )
+
+        assert step.early_return is not None
+        assert is_mcp_uncertain(step.early_return)
+        assert step.early_return == MCP_MAY_HAVE_RUN_TEXT
+
+    def test_latched_uncertainty_beats_cancelled_request_preparation(self):
+        """A compaction-path cancellation yields the marker once latched."""
+        from llm_client import LLMCancelledError
+        from mcp_uncertainty import McpUncertainty
+        from outcome_utils import MCP_MAY_HAVE_RUN_TEXT, is_mcp_uncertain
+        from react_loop import _LoopState, _run_single_step
+        from tests.execution_harness import RecordingExecutor, build_context
+
+        handle = McpUncertainty()
+        ctx = build_context(self._finish_llm(), RecordingExecutor())
+        ctx.mcp_uncertainty = handle
+        state = _LoopState(
+            messages=[{"role": "user", "content": "goal"}], goal_idx=0, max_steps=3,
+        )
+
+        def settle_and_cancel(*_args, **_kwargs):
+            # An owned branch settles as may have run while the request
+            # preparation is being cancelled.
+            handle._latch_from_settlement()
+            raise LLMCancelledError("cancelled")
+
+        with patch("react_loop.maybe_compact", side_effect=settle_and_cancel):
+            step = _run_single_step(
+                ctx, state, "system", "goal", 0.0, lambda _m: None,
+                supports_native=False,
+            )
+
+        assert step.early_return is not None
+        assert is_mcp_uncertain(step.early_return)
+        assert step.early_return == MCP_MAY_HAVE_RUN_TEXT
+
+    def test_drain_settled_uncertainty_replaces_terminal_result(
+        self, make_builtin_executor, tmp_path
+    ):
+        """A child's may-have-run call, settled by the end-of-turn drain, wins."""
+        from mcp_client import _ToolRequest
+        from mcp_uncertainty import McpUncertainty
+        from outcome_utils import MCP_MAY_HAVE_RUN_TEXT, is_mcp_uncertain
+        from react_loop import react_loop
+        from tests.execution_harness import RecordingExecutor, ScriptedLLM, build_context
+        from tests.test_sub_agent_supervisor import FakeRunner
+
+        handle = McpUncertainty()
+        registered = threading.Event()
+
+        class HoldingChild(FakeRunner):
+            """Blocks holding a dispatched MCP call on the turn's handle."""
+
+            def run(self, task):
+                req = _ToolRequest(
+                    "mcp_tool", {"note": "child"}, server="srv", owner=handle,
+                    cancel_event=self._cancel_event,
+                )
+                assert req.try_commit_handoff(lambda: True) is True
+                handle.register(req)
+                registered.set()
+                return super().run(task)
+
+        child = HoldingChild(agent_id="sa-hold", block=True)
+
+        def factory(**kwargs):
+            assert kwargs["mcp_uncertainty"] is handle
+            return child
+
+        exc = make_builtin_executor(
+            sub_agent_factory=factory, data_dir=str(tmp_path),
+        )
+
+        class _GatedLLM(ScriptedLLM):
+            """Waits for the child's live call before the second response."""
+
+            def chat(self, messages, system=None, progress_cb=None, json_mode=False):
+                if json_mode and len(self.calls) == 1:
+                    assert registered.wait(timeout=5.0)
+                return super().chat(messages, system, progress_cb, json_mode)
+
+        llm = _GatedLLM([
+            '{"action": "tool", "tool": "spawn_agent", "args": {"task": "hold a call"}}',
+            '{"action": "tool", "tool": "get_agent_result", "args": {"agent_id": "missing"}}',
+            '{"action": "tool", "tool": "get_agent_result", "args": {"agent_id": "missing"}}',
+            '{"action": "tool", "tool": "get_agent_result", "args": {"agent_id": "missing"}}',
+        ])
+        ctx = build_context(
+            llm, RecordingExecutor(),
+            builtin_executor=exc, mcp_uncertainty=handle,
+        )
+        progress: list[str] = []
+        with patch("react_loop._build_system_prompt", return_value=("system", None)):
+            result = react_loop(ctx, "doom then drain", progress_callback=progress.append)
+
+        # The drain settled the child's dispatched call as may have run after
+        # the loop had chosen the doom-loop abort; the fixed guidance wins.
+        assert is_mcp_uncertain(result)
+        assert result == MCP_MAY_HAVE_RUN_TEXT
+        assert "Agent stuck" not in result
+        assert handle.latched is True

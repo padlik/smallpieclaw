@@ -14,6 +14,7 @@ Covers OpenSpec change ``extract-sub-agent-supervisor`` tasks 1.1-1.6:
 from __future__ import annotations
 
 import contextlib
+import re
 import threading
 from contextlib import ExitStack
 from dataclasses import FrozenInstanceError
@@ -36,6 +37,7 @@ from sub_agent_supervisor import (
     SupervisionOptions,
 )
 from tests.inline_futures import run_inline_future
+from tests.execution_harness import ScriptedLLM
 
 
 # ---------------------------------------------------------------------------
@@ -2700,3 +2702,412 @@ class TestQueueFirstShutdown:
             assert h.completion_cb.call_count == 1
         finally:
             h.release()
+
+
+# ---------------------------------------------------------------------------
+# Turn-owned child MCP uncertainty (bound-mcp-tool-requests 5.1)
+# ---------------------------------------------------------------------------
+
+class _ChildRequestFactory:
+    """Factory capturing its kwargs and yielding prebuilt runners."""
+
+    def __init__(self, runners):
+        self._runners = list(runners)
+        self.seen_kwargs: list[dict] = []
+
+    def __call__(self, **kwargs):
+        self.seen_kwargs.append(kwargs)
+        return self._runners.pop(0)
+
+
+class _LatchingChildRunner(FakeRunner):
+    """Child runner that settles its MCP call as may have run mid-run."""
+
+    def __init__(self, handle, **kwargs):
+        super().__init__(**kwargs)
+        self._handle = handle
+
+    def run(self, task):
+        self._handle._latch_from_settlement()  # as the child's settlement would
+        return "child outcome"
+
+
+class _SpawnRetrieveLLM(ScriptedLLM):
+    """Scripts spawn, then retrieves whatever child id the spawn produced."""
+
+    def chat(self, messages, system=None, progress_cb=None, json_mode=False):
+        if json_mode and self._idx == 1 and messages:
+            match = re.search(r"id: (sa-[A-Za-z0-9_-]+)", messages[-1]["content"])
+            if match:
+                self._responses[1] = (
+                    '{"action": "tool", "tool": "get_agent_result", '
+                    f'"args": {{"agent_id": "{match.group(1)}", "timeout": 0}}}}'
+                )
+        return super().chat(messages, system, progress_cb, json_mode)
+
+
+class TestTurnOwnedMcpUncertainty:
+    """Turn-owned children share the operator turn's MCP uncertainty handle."""
+
+    @staticmethod
+    def _registered_request(handle, *, dispatched: bool, cancel_event=None):
+        """Register a live child MCP request on the turn's handle."""
+        from mcp_client import _ToolRequest
+
+        req = _ToolRequest(
+            "mcp_tool", {"note": "child-request"}, server="srv", owner=handle,
+            cancel_event=cancel_event,
+        )
+        if dispatched:
+            assert req.try_commit_handoff(lambda: True) is True
+        handle.register(req)
+        return req
+
+    @staticmethod
+    def _spawn_blocking(make_builtin_executor, tmp_path, agent_id, *, handle=None):
+        """Spawn a blocked turn-owned child; return (executor, runner, record, handle)."""
+        from mcp_uncertainty import McpUncertainty
+
+        handle = handle or McpUncertainty()
+        runner = FakeRunner(agent_id=agent_id, block=True)
+        factory = _ChildRequestFactory([runner])
+        exc = make_builtin_executor(
+            sub_agent_factory=factory, data_dir=str(tmp_path),
+        )
+        args = {"task": "long task", "_operator_turn_id": "r-owner",
+                "_operator_mcp_uncertainty": handle}
+        res = exc._exec_spawn_agent(args, caller_depth=0, trace_id="r-owner")
+        assert res["success"] is True
+        record = get_registry().get(res["agent_id"])
+        assert record is not None
+        return exc, runner, record, handle
+
+    @staticmethod
+    def _run_loop(llm, exc, handle, goal="delegate mcp work"):
+        from react_loop import react_loop
+        from tests.execution_harness import RecordingExecutor, build_context
+
+        ctx = build_context(
+            llm, RecordingExecutor(),
+            builtin_executor=exc, mcp_uncertainty=handle,
+        )
+        progress: list[str] = []
+        with patch("react_loop._build_system_prompt", return_value=("system", None)):
+            result = react_loop(ctx, goal, progress_callback=progress.append)
+        return result, ctx
+
+    def test_spawn_passes_turn_handle_through_production_path(
+        self, make_builtin_executor, tmp_path
+    ):
+        """The turn's handle travels loop → shim → supervisor → factory kwargs."""
+        from mcp_uncertainty import McpUncertainty
+
+        handle = McpUncertainty()
+        factory = _ChildRequestFactory([FakeRunner(agent_id="sa-wire")])
+        exc = make_builtin_executor(
+            sub_agent_factory=factory, data_dir=str(tmp_path),
+        )
+        res = exc._exec_spawn_agent(
+            {"task": "wire check", "_operator_turn_id": "r-turn",
+             "_operator_mcp_uncertainty": handle},
+            caller_depth=0, trace_id="r-owner",
+        )
+        assert res["success"] is True
+        assert factory.seen_kwargs[0].get("mcp_uncertainty") is handle
+
+    def test_scheduled_spawn_never_receives_a_turn_handle(
+        self, make_builtin_executor, tmp_path
+    ):
+        """A scheduled launch constructs its own handle; none is forwarded."""
+        from sub_agent_registry import SOURCE_SCHEDULED
+
+        factory = _ChildRequestFactory([FakeRunner(agent_id="sa-sched")])
+        exc = make_builtin_executor(
+            sub_agent_factory=factory, data_dir=str(tmp_path),
+        )
+        options = SupervisionOptions(
+            source=SOURCE_SCHEDULED, job_tag="job-wire", notify=False,
+        )
+        res = exc._exec_spawn_agent(
+            {"task": "job work", "_operator_mcp_uncertainty": "must-not-travel"},
+            caller_depth=0, trace_id="r-owner", options=options,
+        )
+        assert res["success"] is True
+        assert factory.seen_kwargs[0].get("mcp_uncertainty") is None
+
+    def test_child_may_have_run_stops_its_turn_with_fixed_text(
+        self, make_builtin_executor, tmp_path
+    ):
+        """A turn-owned child's latch ends the turn; no further model call."""
+        from mcp_uncertainty import McpUncertainty
+        from outcome_utils import MCP_MAY_HAVE_RUN_TEXT, is_mcp_uncertain
+
+        handle = McpUncertainty()
+        child = _LatchingChildRunner(handle, agent_id="sa-child")
+        factory = _ChildRequestFactory([child])
+        exc = make_builtin_executor(
+            sub_agent_factory=factory, data_dir=str(tmp_path),
+        )
+        llm = ScriptedLLM([
+            '{"action": "tool", "tool": "spawn_agent", '
+            '"args": {"task": "child work sk-canary-no-vault"}}',
+            '{"action": "finish", "result": "kept going"}',
+        ])
+        # Inline pool: the child settles its call during the spawn tool call,
+        # so the turn observes the latch at the next gate, deterministically.
+        with patch.object(exc._supervisor._pool, "submit",
+                          side_effect=run_inline_future):
+            result, _ctx = self._run_loop(llm, exc, handle)
+
+        assert is_mcp_uncertain(result)
+        assert result == MCP_MAY_HAVE_RUN_TEXT
+        assert "sk-canary-no-vault" not in result  # no task text or credentials
+        assert len(llm.calls) == 1  # spawn only; no further model call
+        assert factory.seen_kwargs[0]["mcp_uncertainty"] is handle
+
+    def test_child_latch_reaches_turn_before_result_publication(
+        self, make_builtin_executor, tmp_path
+    ):
+        """The child's latch lands on the turn's handle before its result is read."""
+        from mcp_uncertainty import McpUncertainty
+
+        handle = McpUncertainty()
+        child = _LatchingChildRunner(handle, agent_id="sa-reach")
+        factory = _ChildRequestFactory([child])
+        exc = make_builtin_executor(
+            sub_agent_factory=factory, data_dir=str(tmp_path),
+        )
+        res = exc._exec_spawn_agent(
+            {"task": "child work", "_operator_turn_id": "r-owner",
+             "_operator_mcp_uncertainty": handle},
+            caller_depth=0, trace_id="r-owner",
+        )
+        record = get_registry().get(res["agent_id"]) or get_registry().get_completed(res["agent_id"])
+        assert record is not None
+        assert _wait_event(record._result_event)
+        assert handle.latched is True
+
+        out = exc._exec_get_agent_result(
+            {"agent_id": record.agent_id, "timeout": 1},
+            caller_tag="main r-owner",
+        )
+        # Ordinary child result shape: the latch never rewrites child results.
+        assert out["success"] is True
+        assert out["result"] == "child outcome"
+
+    def test_timeout_cancel_resolves_child_dispatched_request_and_ends_turn(
+        self, make_builtin_executor, tmp_path
+    ):
+        """cancel_on_timeout invokes the scoped resolve API; the turn gets the fixed text."""
+        from mcp_uncertainty import McpUncertainty
+        from outcome_utils import MCP_MAY_HAVE_RUN_TEXT, is_mcp_uncertain
+
+        handle = McpUncertainty()
+        runner = FakeRunner(agent_id="sa-stuck", block=True)
+        factory = _ChildRequestFactory([runner])
+        exc = make_builtin_executor(
+            sub_agent_factory=factory, data_dir=str(tmp_path),
+        )
+        req = self._registered_request(
+            handle, dispatched=True, cancel_event=runner._cancel_event,
+        )
+        llm = _SpawnRetrieveLLM([
+            '{"action": "tool", "tool": "spawn_agent", "args": {"task": "child work"}}',
+            '{"action": "tool", "tool": "get_agent_result", "args": {"agent_id": "stub", "timeout": 0}}',
+            '{"action": "finish", "result": "kept going"}',
+        ])
+
+        result, _ctx = self._run_loop(llm, exc, handle)
+
+        assert is_mcp_uncertain(result)
+        assert result == MCP_MAY_HAVE_RUN_TEXT
+        assert len(llm.calls) == 2
+        # The scoped resolve API settled the dispatched request as may have run.
+        assert req.future.done()
+        settled = req.future.result()
+        assert settled["error_type"] == "mcp_may_have_run"
+        assert handle.latched is True
+        assert _wait_event(runner._done_event)
+        assert runner.notify_calls == []  # no independent completion notice
+
+    def test_timeout_before_dispatch_withdraws_and_keeps_ordinary_handling(
+        self, make_builtin_executor, tmp_path
+    ):
+        """A queued, undispatched child call is withdrawn; the turn continues."""
+        from mcp_uncertainty import McpUncertainty
+
+        handle = McpUncertainty()
+        runner = FakeRunner(agent_id="sa-queued", block=True)
+        factory = _ChildRequestFactory([runner])
+        exc = make_builtin_executor(
+            sub_agent_factory=factory, data_dir=str(tmp_path),
+        )
+        req = self._registered_request(
+            handle, dispatched=False, cancel_event=runner._cancel_event,
+        )
+        llm = _SpawnRetrieveLLM([
+            '{"action": "tool", "tool": "spawn_agent", "args": {"task": "child work"}}',
+            '{"action": "tool", "tool": "get_agent_result", "args": {"agent_id": "stub", "timeout": 0}}',
+            '{"action": "finish", "result": "ordinary finish"}',
+        ])
+
+        result, _ctx = self._run_loop(llm, exc, handle)
+
+        assert result == "ordinary finish"
+        assert len(llm.calls) == 3
+        assert handle.latched is False
+        assert req.future.done()
+        settled = req.future.result()
+        assert settled["success"] is False
+        assert "not dispatched" in settled["error"]
+        assert settled.get("error_type") != "mcp_may_have_run"
+
+    def test_poll_only_wait_does_not_resolve_or_change_request_state(
+        self, make_builtin_executor, tmp_path
+    ):
+        """Waits that only poll never cancel, resolve, or settle requests."""
+        exc, runner, record, handle = self._spawn_blocking(
+            make_builtin_executor, tmp_path, "sa-poll",
+        )
+        req = self._registered_request(
+            handle, dispatched=True, cancel_event=runner._cancel_event,
+        )
+
+        out_wait = exc._agents._exec_wait_for_any_agent(
+            {"agent_ids": [record.agent_id], "timeout": 0},
+            caller_tag="main r-owner",
+        )
+        out_get = exc._exec_get_agent_result(
+            {"agent_id": record.agent_id, "timeout": 0, "cancel_on_timeout": False},
+            caller_tag="main r-owner",
+        )
+
+        assert out_wait["status"] == "timeout"
+        assert out_get["status"] == "timeout"
+        assert not req.future.done()
+        assert handle.latched is False
+        assert handle.live_requests == 1
+        assert record.is_cancelled is False
+
+    def test_timeout_cancel_withdraws_pending_request_without_latch(
+        self, make_builtin_executor, tmp_path
+    ):
+        """Cancelling a child with only queued MCP work keeps ordinary timeout handling."""
+        exc, runner, record, handle = self._spawn_blocking(
+            make_builtin_executor, tmp_path, "sa-pending",
+        )
+        req = self._registered_request(
+            handle, dispatched=False, cancel_event=runner._cancel_event,
+        )
+
+        out = exc._exec_get_agent_result(
+            {"agent_id": record.agent_id, "timeout": 0},
+            caller_tag="main r-owner",
+        )
+
+        assert out["status"] == "timeout"
+        assert record._timeout_cancelled is True
+        assert req.future.done()
+        settled = req.future.result()
+        assert settled["success"] is False
+        assert "not dispatched" in settled["error"]
+        assert handle.latched is False
+
+    def test_ordinary_child_results_flow_unchanged_when_not_latched(
+        self, make_builtin_executor, tmp_path
+    ):
+        """Ordinary child results stay unchanged when nothing latched."""
+        from mcp_uncertainty import McpUncertainty
+
+        handle = McpUncertainty()
+        child = FakeRunner(agent_id="sa-plain", result="child outcome text")
+        factory = _ChildRequestFactory([child])
+        exc = make_builtin_executor(
+            sub_agent_factory=factory, data_dir=str(tmp_path),
+        )
+        llm = _SpawnRetrieveLLM([
+            '{"action": "tool", "tool": "spawn_agent", "args": {"task": "plain child work"}}',
+            '{"action": "tool", "tool": "get_agent_result", "args": {"agent_id": "stub", "timeout": 5}}',
+            '{"action": "finish", "result": "ordinary completion"}',
+        ])
+
+        result, _ctx = self._run_loop(llm, exc, handle)
+
+        assert result == "ordinary completion"
+        assert handle.latched is False
+        history = "\n".join(
+            str(m.get("content", "")) for m in llm.calls[2].messages
+        )
+        assert "child outcome text" in history
+
+
+class TestMcpUncertaintyCancelIsolation:
+    """Cancelling one child resolves only that child's requests (panel finding)."""
+
+    def _spawn_child(self, make_builtin_executor, tmp_path, factory):
+        return make_builtin_executor(
+            sub_agent_factory=factory, data_dir=str(tmp_path),
+        )
+
+    @staticmethod
+    def _live_request(handle, runner, *, dispatched: bool):
+        """A live child MCP request registered under the child's cancel signal."""
+        from mcp_client import _ToolRequest
+
+        req = _ToolRequest(
+            "mcp_tool", {"note": runner.agent_id}, server="srv", owner=handle,
+            cancel_event=runner._cancel_event,
+        )
+        if dispatched:
+            assert req.try_commit_handoff(lambda: True) is True
+        handle.register(req)
+        return req
+
+    def test_cancelling_one_child_leaves_sibling_requests_untouched(
+        self, make_builtin_executor, tmp_path
+    ):
+        """cancel_agent settles only that child's call; the sibling keeps working."""
+        from mcp_uncertainty import McpUncertainty
+
+        handle = McpUncertainty()
+        child_a = FakeRunner(agent_id="sa-sib-a", block=True)
+        child_b = FakeRunner(agent_id="sa-sib-b", block=True)
+        factory = _ChildRequestFactory([child_a, child_b])
+        exc = self._spawn_child(make_builtin_executor, tmp_path, factory)
+        args = {"task": "sibling work", "_operator_turn_id": "r-owner",
+                "_operator_mcp_uncertainty": handle}
+        res_a = exc._exec_spawn_agent(dict(args, task="a"), caller_depth=0, trace_id="r-owner")
+        res_b = exc._exec_spawn_agent(dict(args, task="b"), caller_depth=0, trace_id="r-owner")
+        assert res_a["success"] and res_b["success"]
+        record_a = get_registry().get("sa-sib-a")
+        record_b = get_registry().get("sa-sib-b")
+        assert record_a is not None and record_b is not None
+
+        req_a = self._live_request(handle, child_a, dispatched=True)
+        req_b = self._live_request(handle, child_b, dispatched=True)
+
+        # Cancel only child A through the production cancel path.
+        cancelled = exc._supervisor.cancel_owned_child("r-owner", "sa-sib-a")
+        assert cancelled is True
+
+        # A's dispatched call settled as may have run, latching the shared turn.
+        assert req_a.future.done()
+        settled_a = req_a.future.result()
+        assert settled_a["success"] is False
+        assert settled_a.get("error_type") == "mcp_may_have_run"
+        assert handle.latched is True
+        # B's request was not withdrawn, settled, or latched by A's cancellation,
+        # and B itself was never cancelled.
+        assert not req_b.future.done()
+        assert record_b.is_cancelled is False
+        assert child_b.saw_cancel is False
+
+        # Whole-turn cleanup still resolves the sibling's live request.
+        errors = exc._supervisor.drain_owned_children("r-owner", cancel=True, timeout=5)
+        assert errors == []
+        assert req_b.future.done()
+        settled_b = req_b.future.result()
+        assert settled_b.get("error_type") == "mcp_may_have_run"
+        req_a.retire()
+        req_b.retire()
+        assert handle.live_requests == 0

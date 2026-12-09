@@ -46,11 +46,15 @@ from call_attempt_state import CallAttemptState
 from checkpoint_store import CheckpointRetireStatus
 from llm_client import CheckpointRetirementBlocked, LLMClient, LLMCancelledError, LLMContextOverflowError, LLMEmptyResponseError, LLMError, LLMPermanentError, _encode_images
 from prompt_builder import estimate_messages_tokens, estimate_tokens
+from mcp_uncertainty import McpUncertainty
 from memory_store import _summarize_result, extract_tools_used, save_task_outcome
 from outcome_utils import (
+    MCP_MAY_HAVE_RUN_TEXT,
     consume_execution,
     effective_execution,
     fail_outcome,
+    is_mcp_uncertain,
+    mcp_uncertain_result,
     with_execution,
 )
 from prompt_loader import build_system_prompt as _build_system_prompt
@@ -280,6 +284,11 @@ class ReactContext:
     # must NOT clear it at startup — doing so would erase a stop request that
     # arrived just before/while the sub-agent began running.
     owns_cancel_event: bool = True
+
+    # Workflow-owned MCP uncertainty state (ADR-0054). Shared by an operator
+    # turn with its turn-owned children and plan steps; separate for a
+    # scheduled or independent run. Latched only by MCP request settlement.
+    mcp_uncertainty: McpUncertainty = field(default_factory=McpUncertainty)
 
     # Step callback
     on_step: Optional[Callable[[int], None]] = None
@@ -1306,6 +1315,10 @@ def _request_turn(
         ctx.main_send_started = True
 
     while True:
+        if ctx.mcp_uncertainty.latched:
+            # No model call or retry continues once uncertainty is latched;
+            # the latch outranks the cancellation check below.
+            return _Turn([], "", False, mcp_uncertain_result())
         if ctx.cancel_event.is_set():
             return _Turn([], "", False, "[Cancelled]")
         # Scripted clients keep the legacy pre-call gate; real clients retire
@@ -1454,6 +1467,16 @@ def _dispatch_action(
     """
     action = action_obj.get("action", "")
 
+    if ctx.mcp_uncertainty.latched:
+        # An owned branch latched may-have-run uncertainty while this model
+        # response was in flight: the action is discarded (never dispatched),
+        # the sink keeps native call/result pairing intact, and the workflow
+        # ends with the fixed operator guidance.
+        if action == "tool":
+            sink(MCP_MAY_HAVE_RUN_TEXT)
+        state.action_accepted = True
+        return mcp_uncertain_result()
+
     if action == "finish":
         supervisor = getattr(ctx.builtin_executor, "_supervisor", None)
         if ctx.depth == 0 and supervisor is not None:
@@ -1517,6 +1540,12 @@ def _dispatch_action(
             ):
                 supervisor.mark_result_retrieved(ctx.turn_id, str(agent_id))
 
+        # Latched MCP may-have-run uncertainty: no retry, no further model
+        # call in this workflow; the tool bookkeeping above (trace, working
+        # memory, sunk result) already recorded what did happen.
+        if ctx.mcp_uncertainty.latched:
+            return mcp_uncertain_result()
+
         # Doom-loop detection (T2): self-terminate when the same tool fails
         # with the same error repeatedly. Runs at the vision_query/normal-tool
         # merge point — the only place the outcome dict is in scope. Any
@@ -1571,6 +1600,10 @@ def _dispatch_action(
             state.max_steps = max(state.step, min(int(new_max_steps), _ABSOLUTE_PLAN_CEILING))
         sink(result_msg)
         state.action_accepted = True
+        if ctx.mcp_uncertainty.latched:
+            # The plan latched may-have-run uncertainty: its results are
+            # recorded above, but this workflow makes no further model call.
+            return mcp_uncertain_result()
         if ctx.cancel_event.is_set():
             state.operator_cancelled = True
         return None
@@ -1598,6 +1631,10 @@ def _run_single_step(
     when a plan action is dispatched; that mutation is not a gate — the loop no
     longer enforces a step limit).
     """
+    if ctx.mcp_uncertainty.latched:
+        # Latched MCP may-have-run uncertainty is authoritative over the
+        # generic cancellation text at every gate (ADR-0054).
+        return _StepResult(early_return=mcp_uncertain_result())
     if ctx.cancel_event.is_set():
         logger.warning("cancelled at step %d", state.step)
         return _StepResult(early_return="[Cancelled]")
@@ -1654,6 +1691,8 @@ def _run_single_step(
             _prepare_request(ctx, state, system, _tool_defs_tokens)
             break
         except LLMCancelledError:
+            if ctx.mcp_uncertainty.latched:
+                return _StepResult(early_return=mcp_uncertain_result())
             return _StepResult(early_return="[Cancelled]")
         except (LLMError, httpx.HTTPError) as exc:
             logger.warning("Request preparation failed at step %d: %s", state.step, _classify_llm_error(exc).type)
@@ -1666,6 +1705,10 @@ def _run_single_step(
         supports_native=supports_native,
     )
     if turn.early_return is not None:
+        if ctx.mcp_uncertainty.latched:
+            # Authoritative may-have-run uncertainty outranks generic
+            # timeout/cancellation or LLM failure text at publication.
+            return _StepResult(early_return=mcp_uncertain_result())
         return _StepResult(early_return=turn.early_return)
     if turn.linearized_messages is not None:
         state.messages = turn.linearized_messages
@@ -1738,9 +1781,16 @@ def react_loop(
             return "❌ A run for this checkpoint trace is already active. Try again after it finishes."
         acquired_owner = True
     try:
-        return _react_loop_owned(
+        result = _react_loop_owned(
             ctx, user_goal, progress_callback, images, initial_state
         )
+        if ctx.mcp_uncertainty.latched and not is_mcp_uncertain(result):
+            # The end-of-turn drain inside the loop's cleanup may cancel a
+            # child whose dispatched MCP call then settles as may have run,
+            # after the loop already chose its result. The fixed guidance is
+            # authoritative over every generic terminal text (ADR-0054).
+            return mcp_uncertain_result()
+        return result
     finally:
         if acquired_owner:
             ctx.checkpoint_owner.release()
@@ -1786,6 +1836,10 @@ def _react_loop_owned(
         _supports_native = callable(getattr(ctx.llm, "chat_with_tools", None))
 
         _register_turn(ctx)
+        if ctx.mcp_uncertainty.latched:
+            # Latched may-have-run uncertainty outranks the generic
+            # stopped-by-operator text (ADR-0054).
+            return mcp_uncertain_result()
         if ctx.cancel_event.is_set():
             cancelled_before_request = True
             return "⚠️ Task stopped by operator."
@@ -1801,6 +1855,8 @@ def _react_loop_owned(
         system = _assemble_system_prompt(
             ctx, user_goal, model_catalog_view=request_view
         )
+        if ctx.mcp_uncertainty.latched:
+            return mcp_uncertain_result()
         if ctx.cancel_event.is_set():
             cancelled_before_request = True
             return "⚠️ Task stopped by operator."
@@ -2005,6 +2061,7 @@ def _run_plan(
         )
         executor = PlanExecutor(
             max_concurrent=ctx.max_subagents, work_tracker=ctx.plan_work_tracker,
+            mcp_uncertainty=ctx.mcp_uncertainty,
         )
         plan_result, plan_disposition = consume_execution(
             executor.execute(plan, ctx, progress_cb=progress)
@@ -2247,6 +2304,9 @@ def _dispatch_tool(
             args = {
                 **args,
                 "_operator_prompt_id": ctx.prompt_id,
+                # The turn-owned child shares the turn's MCP uncertainty state
+                # (ADR-0054); scheduled launches never receive it.
+                "_operator_mcp_uncertainty": ctx.mcp_uncertainty,
             }
         outcome = ctx.builtin_executor.execute(
             tool_name, args, caller_depth=ctx.depth, caller_tag=ctx.caller_tag,
@@ -2285,7 +2345,10 @@ def _dispatch_tool(
     # operator's confirmation channel — denial is structural, not a check.
     if ctx.mcp_manager and ctx.mcp_manager.has_tool(tool_name):
         with _tool_span(tool_name, mcp_auth=(ctx, tool_name)) as span:
-            span.record(ctx.mcp_manager.call_tool(tool_name, args))
+            span.record(ctx.mcp_manager.call_tool(
+                tool_name, args,
+                owner=ctx.mcp_uncertainty, cancel_event=ctx.cancel_event,
+            ))
         # .outcome carries the auth-translated dict, not the raw call result.
         return span.outcome
 

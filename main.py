@@ -73,6 +73,7 @@ from graph_memory import (  # noqa: E402
 )
 from llm_client import LLMClient  # noqa: E402
 from mcp_client import MCPManager  # noqa: E402
+from mcp_uncertainty import McpUncertainty  # noqa: E402
 from model_discovery import ModelDiscovery  # noqa: E402
 from model_effort import ModelEffortStore  # noqa: E402
 from model_registry import CatalogView, ModelRegistry  # noqa: E402
@@ -434,6 +435,7 @@ def _make_sub_agent_factory(
         context_payload: dict | None = None,
         prompt_variant: str | None = None,
         runtime_profile: RuntimeProfile | None = None,
+        mcp_uncertainty: McpUncertainty | None = None,
     ) -> SubAgentRunner:
         """Admit a pin for *runtime_profile* (default on-demand) and build its runner."""
         profile = runtime_profile or RuntimeProfile.ON_DEMAND_SUBAGENT
@@ -450,6 +452,7 @@ def _make_sub_agent_factory(
             trace_id=trace_id,
             cancel_event=cancel_event,
             label=label,
+            mcp_uncertainty=mcp_uncertainty,
         )
         return runtime.create(
             profile, options, notify_fn=notify_fn, on_tool_trace=on_tool_trace,

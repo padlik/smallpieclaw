@@ -1205,7 +1205,7 @@ def _emit(on_trace, *kinds):
 def _no_bridge():
     """Remove the 100ms parent-cancel poller so only synchronous sampling can see it."""
     @contextmanager
-    def noop(_parent, _cancel_event, _flag):
+    def noop(_parent, _cancel_event, _flag, mcp_uncertainty=None):
         yield
 
     with patch("execution_plan._parent_cancel_bridge", noop):
@@ -1483,3 +1483,185 @@ class TestActualDispatchConfirmationTrace:
         assert [t.execution_disposition for t in traces] == ["executed"]
         assert traces[0].success is True
         assert result == "done"
+
+
+# ---------------------------------------------------------------------------
+# Workflow-owned MCP uncertainty state (bound-mcp-tool-requests, task 3.1)
+# ---------------------------------------------------------------------------
+
+_GUIDANCE = "The MCP call may have run. Verify external state before trying again."
+
+
+def _admitted_pin(tmp_path):
+    """Admit a real RunModel using the runtime-skeleton catalog fixtures."""
+    from config_schema import ProviderConfig
+    from model_registry import CatalogDocument, ProviderState
+    from tests import test_agent_runtime_skeleton as sk
+    from tests.model_stores import ModelStores
+
+    providers = {
+        name: ProviderConfig(name, "openai", f"env:KEY_{name}", url, 9)
+        for name, url in sk._URLS.items()
+    }
+    stores = ModelStores.at(tmp_path)
+    stores.cache.write(CatalogDocument(
+        1, 2,
+        tuple(ProviderState(n, "openai", "2026-09-01T00:00:00Z", "fresh") for n in providers),
+        (sk.MODEL_A, sk.MODEL_B),
+    ))
+    reg = stores.registry(providers, sk._NoDiscovery(), sk._resolve)
+    reg.select(sk.MODEL_A.id)
+    return reg.admit()
+
+
+@pytest.fixture
+def child_factory(tmp_path):
+    """Build sub-agent runners through the production ``AgentRuntime.create``."""
+    from agent_runtime import RuntimeOptions
+    from tests import test_agent_runtime_skeleton as sk
+
+    pin = _admitted_pin(tmp_path)
+    runtime = sk._runtime()
+    runners = []
+
+    def _build(profile, **option_kwargs):
+        runner = runtime.create(profile, RuntimeOptions(run_model=pin, **option_kwargs))
+        runners.append(runner)
+        return runner
+
+    yield _build
+    for runner in runners:
+        runner.close()
+
+
+def _run_handle(controller) -> object:
+    from agent_runtime import AgentRuntime
+
+    return AgentRuntime.build_react_context(controller, "r-0000abcd").mcp_uncertainty
+
+
+class TestMcpUncertaintyOwnerState:
+    def test_new_handle_is_unlatched(self):
+        from mcp_uncertainty import McpUncertainty
+
+        assert McpUncertainty().latched is False
+
+    def test_settlement_latch_is_visible_to_other_threads(self):
+        from mcp_uncertainty import McpUncertainty
+
+        handle = McpUncertainty()
+        t = threading.Thread(target=handle._latch_from_settlement)
+        t.start()
+        t.join()
+
+        assert handle.latched is True
+
+    def test_each_operator_turn_gets_its_own_handle(self, child_factory):
+        from agent_runtime import RuntimeProfile
+
+        root = child_factory(RuntimeProfile.ON_DEMAND_SUBAGENT)._agent
+        root._mcp_uncertainty = None  # a root controller has no fixed owner state
+
+        first, second = _run_handle(root), _run_handle(root)
+
+        assert first is not None and second is not None and first is not second
+
+    @pytest.mark.parametrize("profile_name", [
+        "ON_DEMAND_SUBAGENT", "PLAN_STEP_AGENT", "DIAGNOSTIC_AGENT",
+    ])
+    def test_turn_owned_child_shares_turn_handle(self, child_factory, profile_name):
+        from agent_runtime import RuntimeProfile
+        from mcp_uncertainty import McpUncertainty
+
+        turn = McpUncertainty()
+        runner = child_factory(RuntimeProfile[profile_name], mcp_uncertainty=turn)
+
+        assert _run_handle(runner._agent) is turn
+
+    def test_scheduled_run_never_shares_a_turn_handle(self, child_factory):
+        from agent_runtime import RuntimeProfile
+        from mcp_uncertainty import McpUncertainty
+
+        turn = McpUncertainty()
+        runner = child_factory(RuntimeProfile.SCHEDULED_AGENT, mcp_uncertainty=turn)
+
+        handle = _run_handle(runner._agent)
+        assert handle is not None and handle is not turn
+
+    def test_independent_child_gets_its_own_handle(self, child_factory):
+        from agent_runtime import RuntimeProfile
+
+        a = child_factory(RuntimeProfile.ON_DEMAND_SUBAGENT)
+        b = child_factory(RuntimeProfile.ON_DEMAND_SUBAGENT)
+
+        assert _run_handle(a._agent) is not _run_handle(b._agent)
+
+    def test_guidance_text_in_model_reply_or_tool_result_does_not_latch(self):
+        from mcp_uncertainty import McpUncertainty
+
+        handle = McpUncertainty()
+        llm = ScriptedLLM([
+            json.dumps({"action": "tool", "tool": "echo", "args": {"text": _GUIDANCE}}),
+            json.dumps({"action": "finish", "result": _GUIDANCE,
+                        "mcp_uncertain": True, "trace": _GUIDANCE}),
+        ])
+        ex = RecordingExecutor({"echo": {
+            "success": False, "output": _GUIDANCE, "error": _GUIDANCE, "exit_code": 1,
+            "error_type": "mcp_may_have_run", "recoverable": False,
+        }})
+        ctx = build_context(llm, ex, mcp_uncertainty=handle, trace_id=_GUIDANCE)
+
+        with patch("react_loop._build_system_prompt", return_value=("sys", None)):
+            react_loop.react_loop(ctx, _GUIDANCE, progress_callback=lambda _m: None)
+
+        assert handle.latched is False
+
+
+# ---------------------------------------------------------------------------
+# Internal MCP uncertainty result marker (task 3.5)
+# ---------------------------------------------------------------------------
+
+
+class TestMcpUncertainResultMarker:
+    def test_marker_carries_fixed_operator_text(self):
+        from outcome_utils import is_mcp_uncertain, mcp_uncertain_result
+
+        marker = mcp_uncertain_result()
+
+        assert is_mcp_uncertain(marker) is True
+        assert _GUIDANCE in marker
+
+    def test_plain_operator_text_is_not_the_marker(self):
+        from outcome_utils import is_mcp_uncertain
+
+        assert is_mcp_uncertain(_GUIDANCE) is False
+        assert is_mcp_uncertain({"output": _GUIDANCE}) is False
+
+    def test_marker_is_not_a_runtime_failure_prefix(self):
+        from outcome_utils import is_runtime_failure_text, mcp_uncertain_result
+
+        assert is_runtime_failure_text(mcp_uncertain_result()) is False
+
+    def test_runtime_failure_text_is_not_the_marker(self):
+        from outcome_utils import is_mcp_uncertain
+
+        assert is_mcp_uncertain("❌ " + _GUIDANCE) is False
+
+    def test_cancelled_sentinel_is_not_the_marker(self):
+        from outcome_utils import is_mcp_uncertain, mcp_uncertain_result
+        from sub_agent_supervisor import CANCELLED_SENTINEL
+
+        assert is_mcp_uncertain(CANCELLED_SENTINEL) is False
+        assert mcp_uncertain_result() != CANCELLED_SENTINEL
+
+    def test_marker_is_not_an_execution_disposition(self):
+        with pytest.raises(ValueError):
+            with_execution({"success": False}, "may_have_run")  # type: ignore[arg-type]
+
+    def test_may_have_run_tool_outcome_exposes_no_private_marker(self):
+        from mcp_client import _may_have_run_outcome
+
+        outcome = _may_have_run_outcome("srv", "timeout", needs_auth=False)
+
+        assert not [k for k in outcome if k.startswith("_")]
+        assert read_execution(outcome) == "unknown"

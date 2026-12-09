@@ -334,3 +334,79 @@ class TestExplicitHandoffTransfer:
         assert sup.wait_drained(timeout=WAIT) is True
         assert sup.active_work_count() == 0
         sup._pool.shutdown(wait=True)
+
+
+# ---------------------------------------------------------------------------
+# bound-mcp-tool-requests 5.2 — owner isolation and handle-carrying drains
+# ---------------------------------------------------------------------------
+
+class TestMcpUncertaintyOwnerIsolation:
+    """A scheduled run is isolated from a latched operator turn's state."""
+
+    def test_scheduled_run_completes_normally_while_a_turn_is_latched(self, tmp_path):
+        from mcp_uncertainty import McpUncertainty
+        from sub_agent_registry import SOURCE_SCHEDULED
+
+        turn_handle = McpUncertainty()
+        turn_handle._latch_from_settlement()  # an operator turn latched elsewhere
+        runner = FakeRunner("sa-job", result="job done normally")
+        sup = SubAgentSupervisor()
+        request = SubmissionRequest(
+            task="t", response_format="text", label="job", context_key=None,
+            factory=lambda **_k: runner, factory_kwargs={}, data_dir=str(tmp_path),
+            ownership=ExecutionOwnership(ORIGIN_SCHEDULED),
+        )
+        options = SupervisionOptions(source=SOURCE_SCHEDULED, job_tag="job", notify=False)
+        with patch.object(sup._pool, "submit", side_effect=run_inline_future):
+            res = sup.submit(request, options)
+        assert res["success"] is True
+        assert runner._done_event.wait(WAIT)
+        record = get_registry().get_completed(runner.agent_id)
+        assert record is not None
+        assert record.status == "done"
+        assert record.result == "job done normally"
+        # The latched turn state is untouched by the scheduled run.
+        assert turn_handle.latched is True
+        sup._pool.shutdown(wait=True)
+
+    def test_scheduled_ownership_rejects_sharing_a_turn_handle(self):
+        from mcp_uncertainty import McpUncertainty
+
+        with pytest.raises(ValueError):
+            ExecutionOwnership(ORIGIN_SCHEDULED, mcp_uncertainty=McpUncertainty())
+
+    def test_turn_drain_with_handle_keeps_accounting_and_resolves_requests(self, tmp_path):
+        """Drain accounting is unchanged when the child carries a turn handle."""
+        from mcp_client import _ToolRequest
+        from mcp_uncertainty import McpUncertainty
+
+        handle = McpUncertainty()
+        ownership = ExecutionOwnership(
+            ORIGIN_ON_DEMAND, owner_turn_id="turn-drain", mcp_uncertainty=handle,
+        )
+        sup = SubAgentSupervisor(max_subagents=1)
+        runner = _HoldRunner("sa-drain")
+        # The child's live request carries the child's own cancellation signal.
+        req = _ToolRequest(
+            "mcp_tool", {}, server="srv", owner=handle,
+            cancel_event=runner._cancel_event,
+        )
+        assert req.try_commit_handoff(lambda: True) is True
+        handle.register(req)
+        sup.submit(_request(runner, tmp_path, ownership=ownership), SupervisionOptions())
+        assert runner.started.wait(WAIT)
+
+        errors = sup.drain_owned_children("turn-drain", cancel=True, timeout=0)
+        # The drain's cancellation resolved the dispatched request as may have run.
+        assert req.future.done()
+        settled = req.future.result()
+        assert settled["success"] is False
+        assert settled.get("error_type") == "mcp_may_have_run"
+        assert handle.latched is True
+        # Accounting is unchanged: the stuck child is reported as still draining.
+        assert errors and "still draining" in errors[0]
+        assert sup.wait_drained(timeout=NOT_YET) is False
+
+        runner.hold.set()
+        assert sup.wait_drained(timeout=WAIT) is True
+        sup._pool.shutdown(wait=True)

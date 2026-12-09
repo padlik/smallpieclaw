@@ -514,6 +514,16 @@ Authorization = "env:MY_AUTH_HEADER"    # set MY_AUTH_HEADER="Bearer ..." in env
 
 `enabled = false` loads the definition without connecting. Manage live with `/mcp on <name>` / `/mcp off <name>`.
 
+#### Tool-call limits, timeouts and "may have run" outcomes
+
+- **Overload refusal.** Each server accepts at most 8 locally pending tool calls (calls waiting in its queue plus the one in progress). This is an internal limit, not a configuration key. A call over the limit is refused at once with `MCP server '<name>' call not dispatched: at capacity (8 pending calls); try again later`. A "not dispatched" call was never sent to the server.
+- **Local timeout.** The server's `timeout` (seconds, default 30) is one budget for the whole call: time spent queued plus time waiting for the reply. If the budget runs out or the run is cancelled before the call reaches the MCP SDK, the call is withdrawn and reported as "not dispatched".
+- **May have run.** If the call reached the SDK but no reply arrived — the budget ran out, the run was cancelled, the session closed or the transport failed — the result is `The MCP call may have run. Verify external state before trying again.` The workflow that made the call then stops without another model call, retry, plan step or diagnostic, and returns that text. The text never includes the tool arguments.
+  - The workflow is the operator turn, including the sub-agents, plan steps and diagnostics it owns, or a single scheduled run.
+  - A scheduled run's job execution record is `failed`, with error type `mcp_may_have_run`. The job's `notify` setting and the usual notice delivery still apply.
+  - Other runs are not affected. The state lives in memory only, so the next turn or trigger starts fresh.
+- **Not provided.** There is no remote cancellation (the server may still finish the call), no rollback of effects, and no exactly-once execution. Check the external system before asking the agent to try again.
+
 #### OAuth 2.0 (Authorization-Code + PKCE) for HTTP Servers
 
 HTTP-transport MCP servers like Google's Gmail MCP require OAuth 2.0 authentication. The agent supports the full authorization-code + PKCE flow with an ephemeral callback server:

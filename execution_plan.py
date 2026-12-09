@@ -25,8 +25,11 @@ from typing import Any, Callable, Generator, Optional
 from error_registry import ErrorTypeRegistry
 from agent_runtime import RuntimeProfile
 from exceptions import AgentError
+from mcp_uncertainty import McpUncertainty
 from outcome_utils import (
+    MCP_MAY_HAVE_RUN_TEXT,
     fail_outcome,
+    is_mcp_uncertain,
     is_runtime_failure_text,
     read_execution,
     strip_execution,
@@ -310,6 +313,15 @@ def _standardize_sub_agent_result(result: str, response_format: str) -> dict:
     if result == "[Cancelled]":
         return fail_outcome("Sub-agent was cancelled.")
 
+    if is_mcp_uncertain(result):
+        # The child's ReAct stopped on latched MCP uncertainty; the marker is
+        # the internal type, never the plain text (ADR-0054). The step result
+        # is a non-retryable failure carrying the fixed guidance, without tool
+        # arguments or credentials.
+        return fail_outcome(
+            MCP_MAY_HAVE_RUN_TEXT, error_type="mcp_may_have_run", recoverable=False,
+        )
+
     parsed = parse_json(result)
     if isinstance(parsed, dict):
         if "success" in parsed:
@@ -440,6 +452,7 @@ def _parent_cancel_bridge(
     parent_cancel: Optional[threading.Event],
     cancel_event: threading.Event,
     cancelled_flag: list[bool],
+    mcp_uncertainty: Optional[McpUncertainty] = None,
 ) -> Generator[None, None, None]:
     """Bridge parent-agent cancellation into *cancel_event*.
 
@@ -448,11 +461,19 @@ def _parent_cancel_bridge(
     list *cancelled_flag* is set to ``True`` when the parent is the source of
     cancellation, including when it was already set before entering the context.
 
+    On exit, when the plan is terminating for any reason — a parent cancel or the
+    plan timeout, both of which set *cancel_event* — the owning workflow's live
+    MCP requests are resolved against their handoff state (unsent requests
+    withdrawn, dispatched-unresolved requests latched as may have run) via
+    *mcp_uncertainty*, before the executor builds its result. A plan that
+    completes without cancelling resolves nothing.
+
     Args:
         parent_cancel: Parent agent's cancellation event, if any.
         cancel_event: The plan's shared cancellation event.
         cancelled_flag: Mutable ``[False]`` list used to record a parent-origin
             cancellation.
+        mcp_uncertainty: The owning workflow's MCP uncertainty handle, if any.
     """
     _bridge_stop = threading.Event()
 
@@ -482,6 +503,13 @@ def _parent_cancel_bridge(
         _bridge_stop.set()
         if bridge_thread is not None:
             bridge_thread.join(timeout=0.5)
+        if mcp_uncertainty is not None and cancel_event.is_set():
+            # The plan is terminating (parent cancel or its own timeout):
+            # resolve the plan's own live MCP requests — those made under this
+            # plan's cancellation signal — against their handoff state before
+            # the plan result is built. Requests of other branches of the same
+            # turn are never abandoned by this plan's timeout.
+            mcp_uncertainty.resolve("plan cancelled", scope_event=cancel_event)
 
 
 def _attempt_observer(sink: Optional[list[str]]) -> Callable[[Any], None]:
@@ -556,6 +584,25 @@ class PlanWorkTracker:
             return self._active
 
 
+def _is_generic_plan_timeout_text(text: object) -> bool:
+    """Return whether *text* is one of the plan's generic timeout strings.
+
+    The plan-level timeout line, the incomplete-step classify texts and the
+    step-failure lines quoting them all carry ``Plan timeout exceeded`` or
+    ``timed out``; the fixed MCP uncertainty guidance carries neither.
+    """
+    if not isinstance(text, str):
+        return False
+    return "Plan timeout exceeded" in text or "timed out" in text
+
+
+def _uncertain_step_outcome() -> dict:
+    """Return the fixed may-have-run step outcome (no arguments or credentials)."""
+    return fail_outcome(
+        MCP_MAY_HAVE_RUN_TEXT, error_type="mcp_may_have_run", recoverable=False,
+    )
+
+
 class PlanExecutor:
     """Execute an :class:`ExecutionPlan` by running each step in a sub-agent.
 
@@ -572,6 +619,11 @@ class PlanExecutor:
             each step future is admitted through it and released only after
             the step (including diagnostics) finishes its cleanup; ``None``
             keeps the untracked behaviour.
+        mcp_uncertainty: Optional owning workflow's :class:`McpUncertainty`
+            handle (ADR-0054). Shared with the plan's step and diagnostic
+            sub-agents; gates retries, diagnostics and later steps once
+            latched, and is resolved against live MCP requests when the plan
+            terminates (timeout or parent cancel).
     """
 
     def __init__(
@@ -579,13 +631,19 @@ class PlanExecutor:
         max_concurrent: int = 6,
         sub_agent_factory: Optional[Callable] = None,
         work_tracker: Optional[PlanWorkTracker] = None,
+        mcp_uncertainty: Optional[McpUncertainty] = None,
     ):
         self.max_concurrent = max(1, max_concurrent)
         self._sub_agent_factory = sub_agent_factory
         self._work_tracker = work_tracker
+        self._mcp_uncertainty = mcp_uncertainty
         self._error_registry = ErrorTypeRegistry()
         self._active_runners: dict[str, Any] = {}  # step_id -> runner
         self._active_lock = threading.Lock()
+
+    def _uncertainty_latched(self) -> bool:
+        """Return whether the owning workflow's MCP uncertainty is latched."""
+        return self._mcp_uncertainty is not None and self._mcp_uncertainty.latched
 
     def _get_factory(self, ctx: ReactContext) -> Optional[Callable]:
         """Return the best available sub-agent factory for this context."""
@@ -630,6 +688,7 @@ class PlanExecutor:
                 prompt_variant="sub-agent",
                 runtime_profile=RuntimeProfile.PLAN_STEP_AGENT,
                 on_tool_trace=_attempt_observer(attempt_dispositions),
+                mcp_uncertainty=self._mcp_uncertainty,
             )
             return runner, None
         except Exception as exc:  # noqa: BLE001
@@ -722,6 +781,7 @@ class PlanExecutor:
                 trace_id=ctx.trace_id,
                 cancel_event=cancel_event,
                 runtime_profile=RuntimeProfile.DIAGNOSTIC_AGENT,
+                mcp_uncertainty=self._mcp_uncertainty,
             )
         except Exception as exc:  # noqa: BLE001
             logger.exception("Diagnostic sub-agent failed to build for step '%s'", step.id)
@@ -780,6 +840,14 @@ class PlanExecutor:
         while True:
             if cancel_event.is_set():
                 return self._skip_step(step, "cancelled before execution")
+            if self._uncertainty_latched():
+                # Latched MCP uncertainty: no retry of any step, regardless of
+                # its error_type or recoverable label (ADR-0054).
+                return fail_outcome(
+                    MCP_MAY_HAVE_RUN_TEXT,
+                    error_type="mcp_may_have_run",
+                    recoverable=False,
+                )
             attempt_dispositions: list[str] = []
             runner, creation_error = self._create_runner(
                 step, ctx, cancel_event, factory, attempt_dispositions,
@@ -876,6 +944,17 @@ class PlanExecutor:
         # when a known Phase 3 error_type is present. Legacy failures without an
         # error_type skip diagnostics so existing tests that count runner calls
         # remain stable.
+        if self._uncertainty_latched():
+            # No diagnostic sub-agent and no revised plan after MCP uncertainty,
+            # whatever the step's own error_type or recoverability says.
+            if last_outcome is not None:
+                last_outcome["retry_count"] = retry_count
+                return last_outcome
+            return fail_outcome(
+                MCP_MAY_HAVE_RUN_TEXT,
+                error_type="mcp_may_have_run",
+                recoverable=False,
+            )
         if last_outcome is not None and last_outcome.get("error_type") not in ("", None):
             diagnosis = self._diagnose_step_failure(
                 step, last_outcome, ctx, factory, cancel_event,
@@ -1001,6 +1080,13 @@ class PlanExecutor:
                 timeout=min(_CANCEL_POLL_INTERVAL, time_left),
             )
             done_futures |= done_slice
+            if pending_futures and self._uncertainty_latched():
+                # A step settled as may have run: no further step, retry, or
+                # diagnostic is admitted in this workflow. Stop the batch; the
+                # caller cooperatively cancels the still-running steps under
+                # the existing ownership rules.
+                cancel_event.set()
+                break
         return done_futures, pending_futures
 
     def _classify_incomplete(
@@ -1332,7 +1418,10 @@ class PlanExecutor:
             f"({len(plan.steps)} steps in {len(batches)} batches)"
         )
 
-        with _parent_cancel_bridge(parent_cancel, cancel_event, cancelled_by_parent):
+        with _parent_cancel_bridge(
+            parent_cancel, cancel_event, cancelled_by_parent,
+            mcp_uncertainty=self._mcp_uncertainty,
+        ):
             results, errors = self._process_batches(
                 batches,
                 ctx,
@@ -1349,6 +1438,26 @@ class PlanExecutor:
         if parent_cancel is not None and parent_cancel.is_set():
             cancel_event.set()
             cancelled_by_parent[0] = True
+
+        if self._uncertainty_latched():
+            # Authoritative may-have-run uncertainty outranks the generic
+            # timeout text in the plan failure (ADR-0054): replace the plan's
+            # generic timeout strings — including the incomplete-step
+            # classifications — with the fixed verify-before-retrying
+            # guidance, never with tool arguments or credentials.
+            errors = [
+                MCP_MAY_HAVE_RUN_TEXT if _is_generic_plan_timeout_text(e) else e
+                for e in errors
+            ]
+            results = {
+                sid: (
+                    _uncertain_step_outcome()
+                    if _is_generic_plan_timeout_text(outcome.get("error", ""))
+                    and not outcome.get("success", False)
+                    else outcome
+                )
+                for sid, outcome in results.items()
+            }
 
         result = self._build_summary(
             plan, results, errors, cancel_event, start, cancelled_by_parent[0]

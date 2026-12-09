@@ -2140,3 +2140,71 @@ class TestE2EReconstructedProviderRefresh:
             "clear_tokens() clears only in-memory context — the disk file "
             "must be byte-for-byte untouched"
         )
+
+
+# ---------------------------------------------------------------------------
+# Bounded tool calls keep authorization status and guidance (task 2.4)
+# ---------------------------------------------------------------------------
+
+
+class TestBoundedCallAuthorization:
+    """Authorization before handoff is not dispatched; after handoff it may have run."""
+
+    def setup_method(self) -> None:
+        from tests.test_mcp_client import _BoundedFixture
+
+        self._fx = _BoundedFixture()
+        self._fx.setup_method()
+
+    def teardown_method(self) -> None:
+        self._fx.teardown_method()
+
+    def test_authorization_required_before_call_is_not_dispatched(self) -> None:
+        from outcome_utils import read_execution
+
+        wrapper, sdk = self._fx._wrapper()
+        wrapper.needs_auth = True
+
+        result = wrapper.call_tool("t", {})
+
+        assert read_execution(result) == "refused"
+        assert "/mcp auth srv" in result["error"]
+        assert sdk.calls == []
+
+    def test_authorization_required_while_queued_is_not_dispatched(self) -> None:
+        from outcome_utils import read_execution
+        from tests.test_mcp_client import _wait_until
+
+        wrapper, sdk = self._fx._wrapper(max_pending=2, shielded=True)
+        self._fx._call_in_thread(wrapper, "active")
+        assert sdk.entered.wait(2)
+        queued = self._fx._call_in_thread(wrapper, "queued")
+        assert _wait_until(lambda: wrapper.queue.qsize() == 1)
+
+        wrapper.needs_auth = True
+        sdk.release()
+        queued["thread"].join(timeout=3)
+
+        assert read_execution(queued["result"]) == "refused"
+        assert "/mcp auth srv" in queued["result"]["error"]
+        assert sdk.calls == ["active"]
+
+    def test_authorization_failure_after_handoff_may_have_run_with_guidance(self) -> None:
+        from outcome_utils import MCP_MAY_HAVE_RUN_TEXT
+
+        wrapper, sdk = self._fx._wrapper()
+        from mcp_client import MCPManager
+
+        mgr = MCPManager([{"name": "srv", "transport": "stdio", "command": ["x"]}])
+        mgr._wrappers["srv"] = wrapper
+        sdk.error = RuntimeError("401 unauthorized")
+        box = self._fx._call_in_thread(wrapper, "t")
+        assert sdk.entered.wait(2)
+
+        wrapper.needs_auth = True  # the SDK's non-interactive auth callback fired
+        sdk.release()
+        box["thread"].join(timeout=3)
+
+        assert MCP_MAY_HAVE_RUN_TEXT in box["result"]["error"]
+        assert "/mcp auth srv" in box["result"]["error"]
+        assert {s["name"]: s["status"] for s in mgr.list_servers()}["srv"] == "needs_auth"

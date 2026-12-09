@@ -210,8 +210,15 @@ class MCPManagerProtocol(Protocol):
         """Check if any connected MCP server provides this tool."""
         ...
 
-    def call_tool(self, tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
-        """Invoke a tool on the appropriate MCP server."""
+    def call_tool(
+        self,
+        tool_name: str,
+        args: dict[str, Any],
+        *,
+        owner: Any = None,
+        cancel_event: Any = None,
+    ) -> dict[str, Any]:
+        """Invoke a tool on the appropriate MCP server for a workflow *owner*."""
         ...
 
     def list_servers(self) -> list[dict[str, Any]]:

@@ -2086,3 +2086,52 @@ class TestExtractFirstToolName:
             headers={"content-type": "text/event-stream"},
         )
         assert MCPManager._extract_first_tool_name(resp) is None
+
+
+# ---------------------------------------------------------------------------
+# Bounded tool calls: noninteractive handling of an established session (2.4)
+# ---------------------------------------------------------------------------
+
+
+class TestEstablishedSessionNonInteractiveWithBoundedCalls:
+    """A non-interactive auth signal on an established session keeps its policy."""
+
+    def setup_method(self) -> None:
+        from tests.test_mcp_client import _BoundedFixture
+
+        self._fx = _BoundedFixture()
+        self._fx.setup_method()
+
+    def teardown_method(self) -> None:
+        self._fx.teardown_method()
+
+    def test_non_interactive_signal_refuses_next_call_without_dispatch(
+        self, tmp_path: Path, monkeypatch,
+    ) -> None:
+        from outcome_utils import read_execution
+
+        captured: dict = {}
+        monkeypatch.setattr(
+            mcp_oauth.OAuthProviderFactory, "build",
+            lambda *a, **k: captured.update(k) or object(),
+        )
+        monkeypatch.setattr(
+            mcp_oauth.FileTokenStorage, "get_tokens", AsyncMock(return_value=object()),
+        )
+        wrapper, sdk = self._fx._wrapper()
+        wrapper._mcp_tokens_dir = tmp_path
+        _cfg, oauth_cfg = _base_cfg(tmp_path)
+        oauth_cfg.update(client_id="cid", client_secret="sec")
+        asyncio.run_coroutine_threadsafe(
+            wrapper._prepare_oauth_provider(oauth_cfg), self._fx.loop,
+        ).result(timeout=3)
+        assert wrapper.needs_auth is False
+
+        captured["on_non_interactive"]()  # refresh failed on the established session
+        result = wrapper.call_tool("t", {})
+
+        assert wrapper.needs_auth is True
+        assert read_execution(result) == "refused"
+        assert "/mcp auth srv" in result["error"]
+        assert sdk.calls == []
+        assert wrapper.pending_requests == 0

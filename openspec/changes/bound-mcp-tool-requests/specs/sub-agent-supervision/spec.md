@@ -11,7 +11,7 @@ A **turn-owned child** SHALL share its **operator turn**'s MCP uncertainty state
 
 ### Requirement: Supervised timeout resolves the child's live MCP requests
 
-When an existing timeout releases the waiter or cancels or abandons a turn-owned child, the child's live MCP requests SHALL be resolved against their handoff state before the turn emits its terminal result: undispatched requests are withdrawn and unresolved dispatched requests latch uncertainty. A wait that only polls without cancelling or abandoning the child SHALL NOT change request state.
+When an existing timeout cancels or abandons a turn-owned child, the child's live MCP requests SHALL be resolved against their handoff state before the turn emits its terminal result: undispatched requests are withdrawn and unresolved dispatched requests latch uncertainty. Ending a wait without cancelling or abandoning the child, including a timeout with `cancel_on_timeout=false`, SHALL NOT change request state.
 
 #### Scenario: Poll-only wait leaves requests unchanged
 - **GIVEN** a turn-owned child has a live MCP request
@@ -26,7 +26,7 @@ When an existing timeout releases the waiter or cancels or abandons a turn-owned
 
 ### Requirement: Supervised timeout reports uncertainty only when latched
 
-When an existing timeout releases the waiter or cancels or abandons a turn-owned child (not a polling-only wait), if the turn's uncertainty is latched, the turn SHALL end with the fixed verify-before-retrying guidance; otherwise existing timeout handling SHALL apply unchanged. Existing cancellation, ownership, drain, and notification rules, including timeout cancellation without an independent completion notice, SHALL be preserved.
+When an existing wait times out, whether or not the child is cancelled or abandoned, if the turn's uncertainty is already latched, the turn SHALL end with the fixed verify-before-retrying guidance; otherwise existing timeout handling SHALL apply unchanged. Existing cancellation, ownership, drain, and notification rules, including timeout cancellation without an independent completion notice, SHALL be preserved.
 
 #### Scenario: Timeout abandons a child with a dispatched call
 - **GIVEN** a turn-owned child has handed an MCP call to the SDK without a definitive reply

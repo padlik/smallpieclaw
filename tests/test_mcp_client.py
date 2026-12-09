@@ -817,8 +817,9 @@ class TestSdkClientWrapper:
         assert outcome["success"] is False
         assert read_execution(outcome) == "refused"
 
-    def test_cancelled_in_flight_call_is_refused_closing(self):
-        from outcome_utils import read_execution
+    def test_cancelled_in_flight_call_may_have_run(self):
+        """A dispatched call cancelled by closure is never reported as refused."""
+        from outcome_utils import MCP_MAY_HAVE_RUN_TEXT, read_execution
 
         call_tool = AsyncMock(side_effect=asyncio.CancelledError())
         wrapper = self._connected_wrapper(call_tool)
@@ -827,7 +828,8 @@ class TestSdkClientWrapper:
 
         call_tool.assert_awaited_once()
         assert "closing" in result["error"]
-        assert read_execution(result) == "refused"
+        assert MCP_MAY_HAVE_RUN_TEXT in result["error"]
+        assert read_execution(result) == "unknown"
 
     def test_connect_http_transport(self):
         session = _make_mock_session(tools=[_sdk_tool("http_tool")])
@@ -1093,7 +1095,9 @@ class TestMCPManager:
         mgr._tool_to_server["tool1"] = "srv"
 
         result = mgr.call_tool("tool1", {"key": "val"})
-        mock_wrapper.call_tool.assert_called_once_with("tool1", {"key": "val"})
+        mock_wrapper.call_tool.assert_called_once_with(
+            "tool1", {"key": "val"}, owner=None, cancel_event=None,
+        )
         assert result["success"] is True
         assert result["output"] == "result"
         mgr._stop_loop()
@@ -2053,3 +2057,707 @@ class TestMCPOAuthIntegration:
         assert not fresh_task_ref.done(), "Fresh session task must not be cancelled by the finally block"
 
         mgr.close_all()
+
+
+# ---------------------------------------------------------------------------
+# Bounded MCP tool requests (bound-mcp-tool-requests, tasks 1.x-3.x)
+# ---------------------------------------------------------------------------
+
+
+class _GatedSdk:
+    """Fake SDK ``call_tool`` boundary controlled by barriers from the test thread.
+
+    ``entered`` is set on each SDK entry; the call then waits for ``release``.
+    With ``shielded=True`` the fake ignores local cancellation until released,
+    modelling an SDK await that has not yet retired.
+    """
+
+    def __init__(self, loop: asyncio.AbstractEventLoop, *, shielded: bool = False) -> None:
+        self._loop = loop
+        self.shielded = shielded
+        self.calls: list[str] = []
+        self.entered = threading.Event()
+        self.release_event = asyncio.Event()
+        self.result = MagicMock(isError=False, content=[_text_item("done")])
+        self.error: BaseException | None = None
+
+    async def call_tool(self, name: str, args: dict) -> object:  # noqa: ARG002
+        self.calls.append(name)
+        self.entered.set()
+        try:
+            await self.release_event.wait()
+        except asyncio.CancelledError:
+            if not self.shielded:
+                raise
+            await self.release_event.wait()
+            raise
+        if self.error is not None:
+            raise self.error
+        return self.result
+
+    def release(self) -> None:
+        self._loop.call_soon_threadsafe(self.release_event.set)
+
+
+def _wait_until(predicate, timeout: float = 3.0) -> bool:
+    import time as _time
+
+    end = _time.monotonic() + timeout
+    while _time.monotonic() < end:
+        if predicate():
+            return True
+        _time.sleep(0.01)
+    return predicate()
+
+
+class _BoundedFixture:
+    """Shared loop + connected-wrapper setup for bounded-request tests."""
+
+    def setup_method(self):
+        self.loop, self.thread = _start_test_loop()
+        self._wrappers: list[_SdkClientWrapper] = []
+        self._threads: list[threading.Thread] = []
+        self._sdks: list[_GatedSdk] = []
+
+    def teardown_method(self):
+        for sdk in self._sdks:
+            sdk.release()
+        for t in self._threads:
+            t.join(timeout=3)
+        tasks = [w._task for w in self._wrappers if w._task is not None]
+        if tasks and self.loop.is_running():
+            try:
+                asyncio.run_coroutine_threadsafe(
+                    mcp_client._cancel_and_wait(tasks), self.loop
+                ).result(timeout=3)
+            except Exception:
+                pass
+        _stop_test_loop(self.loop, self.thread)
+
+    def _wrapper(
+        self, *, max_pending: int = 4, timeout: float = 5, shielded: bool = False,
+    ) -> tuple[_SdkClientWrapper, _GatedSdk]:
+        sdk = _GatedSdk(self.loop, shielded=shielded)
+        self._sdks.append(sdk)
+        session = _make_mock_session()
+        session.call_tool = sdk.call_tool
+        stdio_cm, session_cm = _make_stdio_patches(session)
+        cfg = {"name": "srv", "command": ["x"], "transport": "stdio", "timeout": 5}
+        with patch("mcp_client.stdio_client", return_value=stdio_cm):
+            with patch("mcp_client.ClientSession", return_value=session_cm):
+                wrapper = _SdkClientWrapper(cfg, self.loop, max_pending=max_pending)
+                self._wrappers.append(wrapper)
+                wrapper.connect()
+        assert wrapper.connected is True
+        wrapper._timeout = timeout
+        return wrapper, sdk
+
+    def _call_in_thread(self, wrapper: _SdkClientWrapper, tool: str, **kwargs) -> dict:
+        box: dict = {}
+
+        def _run() -> None:
+            box["result"] = wrapper.call_tool(tool, {}, **kwargs)
+
+        t = threading.Thread(target=_run, daemon=True)
+        self._threads.append(t)
+        t.start()
+        box["thread"] = t
+        return box
+
+
+class TestBoundedAdmission(_BoundedFixture):
+    """Task 1.1: nonblocking finite reservation before posting to the loop."""
+
+    def test_call_beyond_capacity_is_refused_promptly_without_sdk_call(self):
+        import time as _time
+        from outcome_utils import read_execution
+
+        wrapper, sdk = self._wrapper(max_pending=1)
+        self._call_in_thread(wrapper, "first")
+        assert sdk.entered.wait(2)
+
+        start = _time.monotonic()
+        result = wrapper.call_tool("second", {})
+
+        assert _time.monotonic() - start < 1.0
+        assert result["success"] is False
+        assert "capacity" in result["error"]
+        assert read_execution(result) == "refused"
+        assert sdk.calls == ["first"]
+
+    def test_caller_timeout_keeps_reservation_while_sdk_await_exists(self):
+        wrapper, sdk = self._wrapper(max_pending=1, timeout=0.3, shielded=True)
+        first = wrapper.call_tool("first", {})  # caller budget expires in the SDK
+        assert first["success"] is False
+
+        second = wrapper.call_tool("second", {})
+
+        assert "capacity" in second["error"]
+        assert sdk.calls == ["first"]
+
+    def test_retired_reservation_is_reusable_exactly_once(self):
+        wrapper, sdk = self._wrapper(max_pending=1, timeout=0.3, shielded=True)
+        wrapper.call_tool("first", {})
+        sdk.release()
+        assert _wait_until(lambda: wrapper.pending_requests == 0)
+        sdk.release_event = asyncio.Event()  # next call holds the SDK again
+        wrapper._timeout = 5
+        sdk.entered.clear()
+
+        self._call_in_thread(wrapper, "second")
+        assert sdk.entered.wait(2)
+        third = wrapper.call_tool("third", {})
+
+        assert "capacity" in third["error"]
+        assert sdk.calls == ["first", "second"]
+
+
+class TestReservationRetirement(_BoundedFixture):
+    """Task 1.2: reservations are returned exactly once on every retirement path."""
+
+    def test_scheduling_failure_returns_reservation(self):
+        wrapper, _sdk = self._wrapper(max_pending=1)
+        real = wrapper._loop.call_soon_threadsafe
+        calls = {"n": 0}
+
+        def _flaky(cb, *args):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise RuntimeError("loop closing")
+            return real(cb, *args)
+
+        with patch.object(wrapper._loop, "call_soon_threadsafe", side_effect=_flaky):
+            refused = wrapper.call_tool("first", {})
+
+        assert "closing" in refused["error"]
+        assert wrapper.pending_requests == 0
+
+    def test_withdrawn_queued_request_returns_reservation_when_skipped(self):
+        wrapper, sdk = self._wrapper(max_pending=2, timeout=0.3, shielded=True)
+        self._call_in_thread(wrapper, "slow")
+        assert sdk.entered.wait(2)
+        wrapper.call_tool("queued", {})  # budget expires while queued
+
+        sdk.release()
+
+        assert _wait_until(lambda: wrapper.pending_requests == 0)
+
+    def test_disable_retires_queued_request_without_waiting_for_worker(self):
+        from outcome_utils import read_execution
+
+        cfg = {"name": "srv", "transport": "stdio", "command": ["x"]}
+        mgr = MCPManager([cfg])
+        wrapper, sdk = self._wrapper(max_pending=2, shielded=True)
+        mgr._wrappers["srv"] = wrapper
+        mgr._tool_to_server["t"] = "srv"
+        self._call_in_thread(wrapper, "active")
+        assert sdk.entered.wait(2)
+        queued = self._call_in_thread(wrapper, "queued")
+        assert _wait_until(lambda: wrapper.queue.qsize() == 1)
+
+        mgr.set_enabled("srv", False)
+
+        queued["thread"].join(timeout=2)
+        assert read_execution(queued["result"]) == "refused"
+        assert wrapper.pending_requests == 1  # the active SDK await still holds its slot
+        sdk.release()
+        assert _wait_until(lambda: wrapper.pending_requests == 0)
+        assert sdk.calls == ["active"]
+
+    def test_replacement_retires_old_wrapper_queued_request(self):
+        from outcome_utils import read_execution
+
+        mgr = MCPManager([{"name": "srv", "transport": "stdio", "command": ["x"]}])
+        old, sdk = self._wrapper(max_pending=2, shielded=True)
+        mgr._wrappers["srv"] = old
+        self._call_in_thread(old, "active")
+        assert sdk.entered.wait(2)
+        queued = self._call_in_thread(old, "queued")
+        assert _wait_until(lambda: old.queue.qsize() == 1)
+
+        mgr._register_wrapper("srv", MagicMock(tools=[]))
+
+        queued["thread"].join(timeout=2)
+        assert read_execution(queued["result"]) == "refused"
+        sdk.release()
+        assert _wait_until(lambda: old.pending_requests == 0)
+
+    def test_close_all_retires_queued_request_without_sentinel(self):
+        from outcome_utils import read_execution
+
+        mgr = MCPManager([{"name": "srv", "transport": "stdio", "command": ["x"]}])
+        mgr._loop = self.loop  # share the test loop; close_all must not stop it
+        wrapper, sdk = self._wrapper(max_pending=2, shielded=True)
+        mgr._wrappers["srv"] = wrapper
+        self._call_in_thread(wrapper, "active")
+        assert sdk.entered.wait(2)
+        queued = self._call_in_thread(wrapper, "queued")
+        assert _wait_until(lambda: wrapper.queue.qsize() == 1)
+
+        with patch.object(mgr, "_stop_loop"), patch.object(wrapper, "drain_task", return_value=None):
+            mgr.close_all()
+
+        queued["thread"].join(timeout=2)
+        assert read_execution(queued["result"]) == "refused"
+
+
+class TestSharedDeadline(_BoundedFixture):
+    """Task 1.3: one monotonic budget covers queueing, handoff and the SDK await."""
+
+    def test_expired_queued_request_is_never_handed_to_sdk(self):
+        from outcome_utils import read_execution
+
+        wrapper, sdk = self._wrapper(max_pending=2, timeout=0.3, shielded=True)
+        self._call_in_thread(wrapper, "slow")
+        assert sdk.entered.wait(2)
+
+        queued = wrapper.call_tool("queued", {})
+        sdk.release()
+        assert _wait_until(lambda: wrapper.pending_requests == 0)
+
+        assert read_execution(queued) == "refused"
+        assert sdk.calls == ["slow"]
+
+    def test_owner_cancel_while_queued_withdraws_promptly(self):
+        import time as _time
+        from outcome_utils import read_execution
+
+        wrapper, sdk = self._wrapper(max_pending=2, timeout=5, shielded=True)
+        self._call_in_thread(wrapper, "slow")
+        assert sdk.entered.wait(2)
+        cancel = threading.Event()
+        queued = self._call_in_thread(wrapper, "queued", cancel_event=cancel)
+        assert _wait_until(lambda: wrapper.queue.qsize() == 1)
+
+        start = _time.monotonic()
+        cancel.set()
+        queued["thread"].join(timeout=2)
+
+        assert _time.monotonic() - start < 1.0
+        assert read_execution(queued["result"]) == "refused"
+        sdk.release()
+        assert _wait_until(lambda: wrapper.pending_requests == 0)
+        assert sdk.calls == ["slow"]
+
+    def test_local_sdk_await_is_bounded_by_remaining_budget(self):
+        wrapper, sdk = self._wrapper(max_pending=1, timeout=0.3)
+
+        result = wrapper.call_tool("hangs", {})
+
+        assert result["success"] is False
+        assert _wait_until(lambda: wrapper.pending_requests == 0, timeout=1.0)
+        assert sdk.calls == ["hangs"]
+
+    def test_next_sdk_call_waits_for_previous_local_await_to_retire(self):
+        wrapper, sdk = self._wrapper(max_pending=2, timeout=0.3, shielded=True)
+        wrapper.call_tool("first", {})  # caller gives up; SDK await still unretired
+        wrapper._timeout = 5
+        self._call_in_thread(wrapper, "second")
+        assert _wait_until(lambda: wrapper.queue.qsize() == 1)
+
+        _wait_until(lambda: False, timeout=0.2)
+        assert sdk.calls == ["first"]
+        sdk.release()
+        assert _wait_until(lambda: sdk.calls == ["first", "second"])
+
+
+class TestWithdrawOrCommit(_BoundedFixture):
+    """Task 2.1: withdrawal and SDK handoff are decided once, in either order."""
+
+    def _barrier_commit(self):
+        """Patch the commit point so the test thread controls its timing."""
+        reached, proceed = threading.Event(), threading.Event()
+        original = mcp_client._ToolRequest.try_commit_handoff
+
+        def _gated(req, admission_open):
+            reached.set()
+            proceed.wait(3)
+            return original(req, admission_open)
+
+        return reached, proceed, patch.object(
+            mcp_client._ToolRequest, "try_commit_handoff", _gated
+        )
+
+    def test_withdrawal_before_commit_makes_no_sdk_call(self):
+        from outcome_utils import read_execution
+
+        wrapper, sdk = self._wrapper(timeout=5)
+        cancel = threading.Event()
+        reached, proceed, gate = self._barrier_commit()
+        with gate:
+            box = self._call_in_thread(wrapper, "t", cancel_event=cancel)
+            assert reached.wait(2)
+            cancel.set()
+            box["thread"].join(timeout=2)  # caller withdraws while commit is held
+            proceed.set()
+            assert _wait_until(lambda: wrapper.pending_requests == 0)
+
+        assert read_execution(box["result"]) == "refused"
+        assert sdk.calls == []
+
+    def test_commit_before_withdrawal_makes_one_sdk_call(self):
+        from outcome_utils import MCP_MAY_HAVE_RUN_TEXT
+
+        wrapper, sdk = self._wrapper(timeout=5)
+        cancel = threading.Event()
+        reached, proceed, gate = self._barrier_commit()
+        with gate:
+            box = self._call_in_thread(wrapper, "t", cancel_event=cancel)
+            assert reached.wait(2)
+            proceed.set()
+            assert sdk.entered.wait(2)
+            cancel.set()
+            box["thread"].join(timeout=2)
+
+        assert MCP_MAY_HAVE_RUN_TEXT in box["result"]["error"]
+        assert sdk.calls == ["t"]
+
+    def test_commit_after_budget_expiry_withdraws(self):
+        import time as _time
+        from outcome_utils import read_execution
+
+        req = mcp_client._ToolRequest("t", {}, server="srv", deadline=_time.monotonic() - 1)
+
+        assert req.try_commit_handoff(lambda: True) is False
+        assert read_execution(req.future.result(timeout=1)) == "refused"
+
+    def test_commit_with_closed_admission_withdraws(self):
+        from outcome_utils import read_execution
+
+        req = mcp_client._ToolRequest("t", {}, server="srv")
+
+        assert req.try_commit_handoff(lambda: False) is False
+        assert read_execution(req.future.result(timeout=1)) == "refused"
+
+
+class TestSingleSettlement(_BoundedFixture):
+    """Task 2.2: every request settles once; definitive replies win only if first."""
+
+    @pytest.mark.parametrize("is_error", [False, True])
+    def test_definitive_reply_before_budget_is_reported(self, is_error):
+        from outcome_utils import read_execution
+
+        wrapper, sdk = self._wrapper(timeout=5)
+        sdk.result = MagicMock(isError=is_error, content=[_text_item("reply")])
+        box = self._call_in_thread(wrapper, "t")
+        assert sdk.entered.wait(2)
+        sdk.release()
+        box["thread"].join(timeout=2)
+
+        assert box["result"]["success"] is (not is_error)
+        assert read_execution(box["result"]) == "executed"
+
+    def test_deadline_after_handoff_settles_may_have_run(self):
+        from outcome_utils import MCP_MAY_HAVE_RUN_TEXT, read_execution
+
+        wrapper, sdk = self._wrapper(timeout=0.3, shielded=True)
+
+        result = wrapper.call_tool("t", {})
+
+        assert MCP_MAY_HAVE_RUN_TEXT in result["error"]
+        assert result["error_type"] == "mcp_may_have_run"
+        assert read_execution(result) == "unknown"
+
+    def test_sdk_failure_after_handoff_settles_may_have_run(self):
+        from outcome_utils import MCP_MAY_HAVE_RUN_TEXT
+
+        wrapper, sdk = self._wrapper(timeout=5)
+        sdk.error = ConnectionResetError("pipe broke")
+        box = self._call_in_thread(wrapper, "t")
+        assert sdk.entered.wait(2)
+        sdk.release()
+        box["thread"].join(timeout=2)
+
+        assert MCP_MAY_HAVE_RUN_TEXT in box["result"]["error"]
+        assert sdk.calls == ["t"]
+
+    def test_closure_after_handoff_settles_may_have_run(self):
+        from outcome_utils import MCP_MAY_HAVE_RUN_TEXT
+
+        wrapper, sdk = self._wrapper(timeout=5)
+        box = self._call_in_thread(wrapper, "t")
+        assert sdk.entered.wait(2)
+
+        wrapper.close()
+        box["thread"].join(timeout=2)
+
+        assert MCP_MAY_HAVE_RUN_TEXT in box["result"]["error"]
+
+    def test_late_reply_does_not_replace_settled_outcome(self):
+        from outcome_utils import MCP_MAY_HAVE_RUN_TEXT, with_execution
+
+        req = mcp_client._ToolRequest("t", {}, server="srv")
+        assert req.try_commit_handoff(lambda: True) is True
+        req.abandon("timeout")
+
+        req.settle_reply(with_execution(_tool_outcome(output="late"), "executed"))
+
+        assert MCP_MAY_HAVE_RUN_TEXT in req.future.result(timeout=1)["error"]
+
+    def test_late_sdk_reply_after_caller_settlement_is_not_delivered(self):
+        from outcome_utils import MCP_MAY_HAVE_RUN_TEXT
+
+        wrapper, sdk = self._wrapper(timeout=0.3, shielded=True)
+        settled = wrapper.call_tool("t", {})
+        sdk.release()  # the SDK now completes with a reply after settlement
+        assert _wait_until(lambda: wrapper.pending_requests == 0)
+
+        assert MCP_MAY_HAVE_RUN_TEXT in settled["error"]
+        assert "done" not in settled["error"]
+
+
+class TestClosureRacesHandoff(TestWithdrawOrCommit):
+    """Task 2.3: disable/replacement racing handoff is classified truthfully."""
+
+    # Reuse the barrier helper only; do not re-run the parent's tests.
+    test_withdrawal_before_commit_makes_no_sdk_call = None
+    test_commit_before_withdrawal_makes_one_sdk_call = None
+    test_commit_after_budget_expiry_withdraws = None
+    test_commit_with_closed_admission_withdraws = None
+
+    def _manager(self, wrapper):
+        mgr = MCPManager([{"name": "srv", "transport": "stdio", "command": ["x"]}])
+        mgr._wrappers["srv"] = wrapper
+        return mgr
+
+    @pytest.mark.parametrize("close", ["disable", "replace"])
+    def test_closure_winning_before_handoff_is_not_dispatched(self, close):
+        from outcome_utils import read_execution
+
+        wrapper, sdk = self._wrapper(timeout=5)
+        mgr = self._manager(wrapper)
+        reached, proceed, gate = self._barrier_commit()
+        with gate:
+            box = self._call_in_thread(wrapper, "t")
+            assert reached.wait(2)
+            if close == "disable":
+                mgr.set_enabled("srv", False)
+            else:
+                mgr._register_wrapper("srv", MagicMock(tools=[]))
+            proceed.set()
+            box["thread"].join(timeout=2)
+
+        assert read_execution(box["result"]) == "refused"
+        assert sdk.calls == []
+
+    @pytest.mark.parametrize("close", ["disable", "replace"])
+    def test_handoff_winning_before_closure_may_have_run(self, close):
+        from outcome_utils import MCP_MAY_HAVE_RUN_TEXT, read_execution
+
+        wrapper, sdk = self._wrapper(timeout=5)
+        mgr = self._manager(wrapper)
+        box = self._call_in_thread(wrapper, "t")
+        assert sdk.entered.wait(2)
+
+        if close == "disable":
+            mgr.set_enabled("srv", False)
+        else:
+            mgr._register_wrapper("srv", MagicMock(tools=[]))
+        box["thread"].join(timeout=2)
+
+        assert read_execution(box["result"]) != "refused"
+        assert MCP_MAY_HAVE_RUN_TEXT in box["result"]["error"]
+        assert sdk.calls == ["t"]
+
+
+class TestOwnerPlumbing(_BoundedFixture):
+    """Task 3.2: owner handle + cancel signal flow from ReAct to the wrapper."""
+
+    def test_react_dispatch_passes_owner_and_cancel_signal_to_manager(self):
+        import react_loop
+        from mcp_uncertainty import McpUncertainty
+        from tests.execution_harness import RecordingExecutor, ScriptedLLM, build_context
+
+        manager = MagicMock()
+        manager.has_tool.return_value = True
+        manager.server_name_for_tool.return_value = "srv"
+        manager.server_has_oauth.return_value = False
+        manager.call_tool.return_value = _tool_outcome(output="ok")
+        handle = McpUncertainty()
+        ctx = build_context(ScriptedLLM(["{}"]), RecordingExecutor(),
+                            mcp_manager=manager, mcp_uncertainty=handle)
+        ctx.builtin_executor = None
+
+        react_loop._dispatch_tool(ctx, {"action": "tool", "tool": "remote", "args": {}},
+                                  lambda _m: None)
+
+        _args, kwargs = manager.call_tool.call_args
+        assert kwargs == {"owner": handle, "cancel_event": ctx.cancel_event}
+
+    def test_manager_forwards_owner_and_cancel_signal_to_wrapper(self):
+        from mcp_uncertainty import McpUncertainty
+
+        mgr = MCPManager([{"name": "srv", "transport": "stdio", "command": ["x"]}])
+        mgr._loop = self.loop
+        wrapper = MagicMock()
+        wrapper.call_tool.return_value = _tool_outcome(output="ok")
+        mgr._wrappers["srv"] = wrapper
+        mgr._tool_to_server["t"] = "srv"
+        handle, cancel = McpUncertainty(), threading.Event()
+
+        mgr.call_tool("t", {"k": "v"}, owner=handle, cancel_event=cancel)
+
+        wrapper.call_tool.assert_called_once_with(
+            "t", {"k": "v"}, owner=handle, cancel_event=cancel,
+        )
+
+    def test_wrapper_accepts_owner_without_logging_arguments(self, caplog):
+        from mcp_uncertainty import McpUncertainty
+
+        wrapper, sdk = self._wrapper(timeout=5)
+        sdk.release()
+        with caplog.at_level(logging.DEBUG):
+            result = wrapper.call_tool(
+                "t", {"api_token": "s3cr3t-arg-value"}, owner=McpUncertainty(),
+                cancel_event=threading.Event(),
+            )
+
+        assert result["success"] is True
+        assert "s3cr3t-arg-value" not in caplog.text
+
+
+class TestOwnerRegistrationAndStamping(_BoundedFixture):
+    """Task 3.3: register before submission; stamp before the caller wakes."""
+
+    def test_request_is_registered_with_owner_before_loop_submission(self):
+        from mcp_uncertainty import McpUncertainty
+
+        wrapper, sdk = self._wrapper(timeout=5)
+        sdk.release()
+        handle, order = McpUncertainty(), []
+        real_register, real_post = handle.register, wrapper._loop.call_soon_threadsafe
+        with patch.object(handle, "register",
+                          side_effect=lambda r: (order.append("register"), real_register(r))), \
+             patch.object(wrapper._loop, "call_soon_threadsafe",
+                          side_effect=lambda *a: (order.append("post"), real_post(*a))):
+            wrapper.call_tool("t", {}, owner=handle)
+
+        assert order[:2] == ["register", "post"]
+
+    @pytest.mark.parametrize("path", ["deadline", "sdk_failure", "owner_cancel"])
+    def test_may_have_run_latches_owner_before_caller_wakes(self, path):
+        from mcp_uncertainty import McpUncertainty
+
+        wrapper, sdk = self._wrapper(timeout=0.3 if path == "deadline" else 5,
+                                     shielded=path == "deadline")
+        handle, seen_at_wake = McpUncertainty(), []
+        real_register = handle.register
+
+        def _spy(req):
+            req.future.add_done_callback(lambda _f: seen_at_wake.append(handle.latched))
+            real_register(req)
+
+        cancel = threading.Event()
+        with patch.object(handle, "register", side_effect=_spy):
+            box = self._call_in_thread(wrapper, "t", owner=handle, cancel_event=cancel)
+            assert sdk.entered.wait(2)
+            if path == "sdk_failure":
+                sdk.error = RuntimeError("transport dropped")
+                sdk.release()
+            elif path == "owner_cancel":
+                cancel.set()
+            box["thread"].join(timeout=3)
+
+        assert seen_at_wake == [True]
+
+    @pytest.mark.parametrize("path", ["capacity", "queued_cancel", "reply", "tool_error"])
+    def test_not_dispatched_or_definitive_outcome_leaves_owner_unset(self, path):
+        from mcp_uncertainty import McpUncertainty
+
+        wrapper, sdk = self._wrapper(max_pending=1 if path == "capacity" else 2,
+                                     timeout=5, shielded=True)
+        handle = McpUncertainty()
+        if path in ("capacity", "queued_cancel"):
+            self._call_in_thread(wrapper, "busy")  # unowned call holds the SDK
+            assert sdk.entered.wait(2)
+            cancel = threading.Event()
+            box = self._call_in_thread(wrapper, "t", owner=handle, cancel_event=cancel)
+            if path == "queued_cancel":
+                assert _wait_until(lambda: wrapper.queue.qsize() == 1)
+                cancel.set()
+            box["thread"].join(timeout=3)
+        else:
+            sdk.result = MagicMock(isError=path == "tool_error", content=[_text_item("r")])
+            sdk.release()
+            wrapper.call_tool("t", {}, owner=handle)
+
+        assert handle.latched is False
+
+    def test_retired_request_is_unregistered_from_owner(self):
+        from mcp_uncertainty import McpUncertainty
+
+        wrapper, sdk = self._wrapper(timeout=5)
+        sdk.release()
+        handle = McpUncertainty()
+
+        wrapper.call_tool("t", {}, owner=handle)
+
+        assert _wait_until(lambda: handle.live_requests == 0)
+
+
+class TestOwnerScopedResolve(_BoundedFixture):
+    """Task 3.4: cancel/abandon resolves only the owner's live requests."""
+
+    def _two_owners(self):
+        from mcp_uncertainty import McpUncertainty
+
+        wrapper, sdk = self._wrapper(max_pending=4, timeout=5)
+        a, b = McpUncertainty(), McpUncertainty()
+        a_sent = self._call_in_thread(wrapper, "a_sent", owner=a)
+        assert sdk.entered.wait(2)
+        a_unsent = self._call_in_thread(wrapper, "a_unsent", owner=a)
+        b_req = self._call_in_thread(wrapper, "b_req", owner=b)
+        assert _wait_until(lambda: wrapper.queue.qsize() == 2)
+        return wrapper, sdk, a, b, a_sent, a_unsent, b_req
+
+    def test_resolve_withdraws_owner_unsent_request(self):
+        from outcome_utils import read_execution
+
+        wrapper, sdk, a, _b, _sent, a_unsent, _b_req = self._two_owners()
+
+        a.resolve("owner cancelled")
+        a_unsent["thread"].join(timeout=2)
+
+        assert read_execution(a_unsent["result"]) == "refused"
+        sdk.release()
+        assert _wait_until(lambda: wrapper.pending_requests == 0)
+        assert "a_unsent" not in sdk.calls
+
+    def test_resolve_latches_owner_dispatched_request(self):
+        from outcome_utils import MCP_MAY_HAVE_RUN_TEXT
+
+        _w, _sdk, a, _b, a_sent, _unsent, _b_req = self._two_owners()
+
+        a.resolve("owner abandoned")
+        a_sent["thread"].join(timeout=2)
+
+        assert a.latched is True
+        assert MCP_MAY_HAVE_RUN_TEXT in a_sent["result"]["error"]
+
+    def test_resolve_leaves_other_owner_untouched(self):
+        from outcome_utils import read_execution
+
+        _w, sdk, a, b, _sent, _unsent, b_req = self._two_owners()
+
+        a.resolve("owner cancelled")
+        assert b_req["thread"].is_alive()
+        sdk.release()
+        b_req["thread"].join(timeout=3)
+
+        assert b.latched is False
+        assert read_execution(b_req["result"]) == "executed"
+
+    def test_poll_only_wait_changes_nothing(self):
+        from outcome_utils import read_execution
+
+        _w, sdk, a, _b, a_sent, a_unsent, _b_req = self._two_owners()
+
+        for _ in range(5):  # a waiter that only polls owner state
+            assert a.latched is False and a.live_requests == 2
+        sdk.release()
+        a_sent["thread"].join(timeout=3)
+        a_unsent["thread"].join(timeout=3)
+
+        assert a.latched is False
+        assert read_execution(a_sent["result"]) == "executed"
+        assert read_execution(a_unsent["result"]) == "executed"

@@ -463,3 +463,156 @@ async def test_scheduled_dispatch_neither_takes_nor_waits_on_the_session_gate(tm
     await asyncio.wait_for(turn, 2.0)
     await _until(lambda: len(_sent(iface)) == 1)
     await drain_flush_tasks(iface)
+
+
+# ---------------------------------------------------------------------------
+# MCP may-have-run uncertainty keeps the existing notice policy
+# (bound-mcp-tool-requests 7.2).  The run's terminal result is the internal
+# marker; the record retains the fixed guidance; delivery policy is unchanged.
+# ---------------------------------------------------------------------------
+
+_MCP_CANARY = "sk-notice-canary-9q2"
+
+
+class _UncertainRunner:
+    """Scheduled runner whose run ends with the internal may-have-run marker."""
+
+    def __init__(self, agent_id: str, *, release: threading.Event | None = None):
+        from memory_store import ShortTermMemory
+
+        self.agent_id = agent_id
+        self.model_id = "test-model"
+        self._model_id = "test-model"
+        self._cancel_event = threading.Event()
+        self._llm = MagicMock()
+        self._agent = SimpleNamespace(max_iterations=8, _on_step=None, _trace_id=None)
+        self._short_term = ShortTermMemory(max_turns=50)
+        self.short_term = self._short_term
+        self.trace_id = None
+        self.started = threading.Event()
+        self._release = release
+
+    def run(self, task):
+        from outcome_utils import mcp_uncertain_result
+
+        self.started.set()
+        if self._release is not None:
+            assert self._release.wait(timeout=5.0)
+        return mcp_uncertain_result()
+
+    def notify_fn(self, msg):
+        pass
+
+    def close(self):
+        pass
+
+
+def _uncertain_sched(tmp_path, monkeypatch, make_builtin_executor, iface, runner, *, notify):
+    from scheduler import Scheduler
+    from xdg import xdg_paths
+
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    config_path = tmp_path / "scheduler.toml"
+    config_path.write_text("")
+    sched = Scheduler(
+        config={"scheduler": {"enabled": False}, "agent": {}},
+        notify_fn=MagicMock(),
+        agent_fn=MagicMock(return_value="unused"),
+        scheduler_config_path=str(config_path),
+        paths=xdg_paths("test-agent"),
+    )
+    sched._jobs_meta["nightly"] = {
+        "task": f"sync with token {_MCP_CANARY}", "enabled": True, "notify": notify,
+        "_next_run": "2026-10-04T02:00:00",
+    }
+    sched.builtin_executor = make_builtin_executor(
+        sub_agent_factory=lambda **_kwargs: runner, data_dir=str(tmp_path),
+    )
+    sched.set_result_notice_sink(iface.enqueue_scheduled_notice)
+    return sched
+
+
+async def _record(sched) -> dict:
+    await _until(lambda: len(sched.execution_log.read_recent()) == 1)
+    (entry,) = sched.execution_log.read_recent()
+    return entry
+
+
+@pytest.mark.asyncio
+async def test_muted_uncertain_run_retains_record_without_notice(
+    tmp_path, monkeypatch, make_builtin_executor,
+):
+    from outcome_utils import MCP_MAY_HAVE_RUN_TEXT
+
+    iface = _make_iface()
+    sched = _uncertain_sched(
+        tmp_path, monkeypatch, make_builtin_executor, iface,
+        _UncertainRunner("sa-muted"), notify=False,
+    )
+
+    await asyncio.wait_for(asyncio.to_thread(sched._run_job, "nightly"), 2.0)
+    entry = await _record(sched)
+    await _quiet()
+
+    assert entry["status"] == "failed" and entry["result"] == MCP_MAY_HAVE_RUN_TEXT
+    assert _sent(iface) == []  # notify=false still suppresses the run-result notice
+    sched.notify.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_uncertain_run_notice_is_deferred_and_silent(
+    tmp_path, monkeypatch, make_builtin_executor,
+):
+    iface = _make_iface()
+    sched = _uncertain_sched(
+        tmp_path, monkeypatch, make_builtin_executor, iface,
+        _UncertainRunner("sa-loud"), notify=True,
+    )
+    await iface._begin_turn()
+
+    await asyncio.wait_for(asyncio.to_thread(sched._run_job, "nightly"), 2.0)
+    entry = await _record(sched)
+    await _quiet()
+    assert _sent(iface) == []  # deferred while the operator turn is active
+
+    await iface._end_turn()
+    await _until(lambda: len(_sent(iface)) == 1)
+    kwargs = _sent(iface)[0].kwargs
+    assert kwargs["disable_notification"] is True
+    assert "may have run" in kwargs["text"]
+    assert _MCP_CANARY not in kwargs["text"]
+    assert entry["status"] == "failed"
+    sched.notify.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_timeout_cancelled_uncertain_run_keeps_suppression_and_guidance(
+    tmp_path, monkeypatch, make_builtin_executor,
+):
+    """Existing get_agent_result timeout-cancel suppression; no new timeout path."""
+    from outcome_utils import MCP_MAY_HAVE_RUN_TEXT
+    from sub_agent_registry import get_registry
+
+    iface = _make_iface()
+    release = threading.Event()
+    runner = _UncertainRunner("sa-timeout", release=release)
+    sched = _uncertain_sched(
+        tmp_path, monkeypatch, make_builtin_executor, iface, runner, notify=True,
+    )
+
+    try:
+        await asyncio.wait_for(asyncio.to_thread(sched._run_job, "nightly"), 2.0)
+        assert await asyncio.to_thread(runner.started.wait, 2.0)
+        (record,) = [r for r in get_registry().list_active() if r.agent_id == "sa-timeout"]
+        # As the existing get_agent_result timeout-cancel path marks it.
+        record._timeout_cancelled = True
+        record.cancel()
+    finally:
+        release.set()
+    entry = await _record(sched)
+    await _quiet()
+
+    assert entry["result"] == MCP_MAY_HAVE_RUN_TEXT  # guidance retained
+    assert entry["status"] == "failed"
+    assert _sent(iface) == []  # stale-notification suppression unchanged
+    sched.notify.assert_not_called()

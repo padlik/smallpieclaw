@@ -169,6 +169,7 @@ class _OrdinaryFactory:
         context_payload: Optional[dict] = None, max_iterations: Optional[int] = None,
         cancel_event: Optional[threading.Event] = None, prompt_variant: Optional[str] = None,
         on_tool_trace: Optional[Callable] = None,
+        mcp_uncertainty: Optional[object] = None,
     ) -> agent_controller.SubAgentRunner:
         """Admit *model* once and build the runner for *runtime_profile*."""
         self.calls.append({"model": model, "profile": runtime_profile, "label": label})
@@ -182,6 +183,7 @@ class _OrdinaryFactory:
                 run_model=pin, max_iterations=max_iterations, context_key=context_key,
                 context_payload=context_payload, prompt_variant=prompt_variant,
                 trace_id=trace_id, cancel_event=cancel_event, label=label,
+                mcp_uncertainty=mcp_uncertainty,
             ),
             notify_fn=notify_fn, on_tool_trace=on_tool_trace,
         )

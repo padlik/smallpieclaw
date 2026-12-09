@@ -34,6 +34,7 @@ from conversation_io import _load_or_create_conversation_id, _save_conversation
 from embedding_client import EmbeddingClient
 from exceptions import ConfigError
 from llm_client import LLMCancelledError, LLMClient, LLMEmptyResponseError, LLMError
+from mcp_uncertainty import McpUncertainty
 from model_registry import CatalogView, ModelRegistryError, RunModel, bounded_selector_evidence
 from model_settings import ModelSettingsError, _preference_selector
 from memory_store import MemoryStore, extract_tools_used, save_task_outcome
@@ -347,6 +348,7 @@ class AgentController:
         checkpoint_store=None,  # Optional[CheckpointStore]
         context_monitor: ContextMonitor | None = None,
         step_notify_interval: int = 0,
+        mcp_uncertainty: Optional[McpUncertainty] = None,
     ):
         self._agent_cfg = agent_cfg
         self._paths = paths
@@ -377,6 +379,8 @@ class AgentController:
         # run() (e.g. characterization tests) — see CancelEventRegistry.
         self._cancel_registry = CancelEventRegistry() if self._owns_cancel_event else None
         self.label = label
+        # Fixed MCP uncertainty owner state (sub-agents); None => fresh per run.
+        self._mcp_uncertainty = mcp_uncertainty
         self._on_step = on_step
         self._on_tool_trace = on_tool_trace
         self._depth = depth  # 0 = main agent, 1 = sub-agent (spawn_agent blocked at depth ≥ 1)
@@ -507,6 +511,7 @@ class AgentController:
             results=self.results,
             cancel_event=self._cancel_event,
             owns_cancel_event=self._owns_cancel_event,
+            mcp_uncertainty=self._mcp_uncertainty,
             on_step=self._on_step,
             on_tool_trace=self._on_tool_trace,
             graph_memory=self._graph_memory,
@@ -1179,6 +1184,7 @@ class SubAgentRunner:
         trace_id=None,                # Optional[str] — parent run trace to share; None => fresh per run
         context_payload: dict | None = None,  # Optional parent context dict to inject in system prompt
         prompt_variant: str | None = None,    # None => default system prompts; "sub-agent" => sub-agent prompts
+        mcp_uncertainty: Optional[McpUncertainty] = None,  # workflow owner's MCP uncertainty state
     ):
         from memory_store import ShortTermMemory, WorkingMemory
 
@@ -1239,6 +1245,7 @@ class SubAgentRunner:
                 on_step=on_step,
                 on_tool_trace=on_tool_trace,
                 trace_id=trace_id,
+                mcp_uncertainty=mcp_uncertainty,
             )
             # Propagate sub-agent context sharing settings into the inner controller
             # so react_loop can inject the parent context and select the right prompt

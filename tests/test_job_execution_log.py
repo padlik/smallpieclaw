@@ -1487,3 +1487,176 @@ def test_typed_cancelled_factory_uses_existing_cancelled_record_and_releases_run
     assert s._running_jobs == set() and s._active_runs == {}
     s.notify.assert_not_called()  # notify=False; no failed-launch direct alert
     assert "canary" not in _launch_failure_sinks(s, caplog)
+
+
+# ---------------------------------------------------------------------------
+# MCP may-have-run uncertainty in scheduled runs (bound-mcp-tool-requests 7.1)
+# ---------------------------------------------------------------------------
+
+_MCP_ARG_CANARY = "sk-mcp-arg-canary-7f3"
+
+
+class _ReactSchedRunner:
+    """Scheduled runner executing the real ReAct loop against a mocked MCP boundary.
+
+    A scheduled run owns its uncertainty state: like ``AgentRuntime`` it
+    constructs a fresh handle when the factory forwards none.
+    """
+
+    def __init__(self, agent_id, responses, *, latch, handle=None, gate=None):
+        import threading
+        from types import SimpleNamespace
+
+        from mcp_uncertainty import McpUncertainty
+        from memory_store import ShortTermMemory
+        from tests.execution_harness import ScriptedLLM
+        from tests.test_react_loop import TestMcpUncertaintyStop, _FakeMcpManager
+
+        self.agent_id = agent_id
+        self.model_id = "test-model"
+        self._model_id = "test-model"
+        self._cancel_event = threading.Event()
+        self._llm = MagicMock()
+        self._agent = SimpleNamespace(max_iterations=8, _on_step=None, _trace_id=None)
+        self._short_term = ShortTermMemory(max_turns=50)
+        self.short_term = self._short_term
+        self.trace_id = None
+        self.handle = handle if handle is not None else McpUncertainty()
+        self.llm = ScriptedLLM(responses)
+        outcome = dict(TestMcpUncertaintyStop.MAY_HAVE_RUN_OUTCOME) if latch else None
+        self.mcp = _FakeMcpManager(outcome, latch=latch)
+        self._gate = gate
+
+    def run(self, task):
+        from react_loop import react_loop
+        from tests.execution_harness import RecordingExecutor, build_context
+
+        if self._gate is not None:
+            assert self._gate.wait(timeout=5.0)
+        ctx = build_context(
+            self.llm, RecordingExecutor(), builtin_executor=None,
+            mcp_manager=self.mcp, mcp_uncertainty=self.handle,
+        )
+        with patch("react_loop._build_system_prompt", return_value=("system", None)):
+            return react_loop(ctx, task)
+
+    def notify_fn(self, msg):
+        pass
+
+    def close(self):
+        pass
+
+
+def _mcp_call(value: str = _MCP_ARG_CANARY) -> str:
+    return (
+        '{"action": "tool", "tool": "mcp_tool", '
+        f'"args": {{"token": "{value}"}}}}'
+    )
+
+
+def _wait_records(s, count, timeout=5.0):
+    import time
+
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        entries = s.execution_log.read_recent()
+        if len(entries) >= count:
+            return entries
+        time.sleep(0.01)
+    raise AssertionError(f"expected {count} records, got {s.execution_log.read_recent()}")
+
+
+def _uncertainty_sched(tmp_path, monkeypatch, make_builtin_executor, runners):
+    """Scheduler with the real SubAgentSupervisor scheduled path."""
+    s = _sched(tmp_path, monkeypatch)
+    for tag in ("report", "other"):
+        s._jobs_meta[tag] = {
+            "task": f"{tag} task", "enabled": True, "notify": False,
+            "overlap_policy": "skip", "_next_run": "2026-10-03T09:00:00",
+        }
+    seen: list[dict] = []
+    queue = list(runners)
+
+    def factory(**kwargs):
+        seen.append(kwargs)
+        return queue.pop(0)
+
+    s.builtin_executor = make_builtin_executor(
+        sub_agent_factory=factory, data_dir=str(tmp_path),
+    )
+    return s, seen
+
+
+def test_scheduled_may_have_run_records_failed_fixed_guidance(
+    tmp_path, monkeypatch, make_builtin_executor
+):
+    """The run ends without another model call; the record is failed by marker type."""
+    import json as _json
+
+    from outcome_utils import MCP_MAY_HAVE_RUN_TEXT
+
+    runner = _ReactSchedRunner(
+        "sa-mcp", [_mcp_call(), '{"action": "finish", "result": "continued"}'],
+        latch=True,
+    )
+    s, seen = _uncertainty_sched(tmp_path, monkeypatch, make_builtin_executor, [runner])
+
+    s._run_job("report")
+    (entry,) = _wait_records(s, 1)
+
+    assert len(runner.llm.calls) == 1  # no further model call or retry
+    assert len(runner.mcp.calls) == 1
+    assert seen[0].get("mcp_uncertainty") is None  # never a turn handle
+    assert entry["status"] == "failed"
+    assert entry["success"] is False
+    assert entry["result"] == MCP_MAY_HAVE_RUN_TEXT
+    assert entry["error_type"] == "mcp_may_have_run"
+    assert entry.get("next_run")  # failures carry the next scheduled run
+    assert _MCP_ARG_CANARY not in _json.dumps(entry)  # no arguments/credentials
+
+
+def test_scheduled_may_have_run_isolated_and_next_trigger_fresh(
+    tmp_path, monkeypatch, make_builtin_executor
+):
+    """An independent concurrent run is unaffected; the next trigger starts fresh."""
+    import threading
+    import time
+
+    gate = threading.Event()
+    other = _ReactSchedRunner(
+        "sa-other", [_mcp_call("plain"), '{"action": "finish", "result": "other ok"}'],
+        latch=False, gate=gate,
+    )
+    latched = _ReactSchedRunner(
+        "sa-mcp", [_mcp_call(), '{"action": "finish", "result": "continued"}'],
+        latch=True,
+    )
+    retry = _ReactSchedRunner(
+        "sa-next", ['{"action": "finish", "result": "second run ok"}'], latch=False,
+    )
+    s, _seen = _uncertainty_sched(
+        tmp_path, monkeypatch, make_builtin_executor, [other, latched, retry],
+    )
+
+    s._run_job("other")  # starts and waits on the gate: concurrent with "report"
+    try:
+        s._run_job("report")
+        first = _wait_records(s, 1)
+    finally:
+        gate.set()
+    assert first[0]["tag"] == "report" and first[0]["status"] == "failed"
+    entries = _wait_records(s, 2)
+    by_tag = {e["tag"]: e for e in entries}
+    assert by_tag["other"]["status"] == "done"
+    assert by_tag["other"]["result"] == "other ok"
+    assert len(other.llm.calls) == 2
+    assert not other.handle.latched and other.handle is not latched.handle
+
+    deadline = time.monotonic() + 5.0
+    while "report" in s._running_jobs and time.monotonic() < deadline:
+        time.sleep(0.01)
+    s._run_job("report")  # next trigger: admitted under existing policy
+    entries = _wait_records(s, 3)
+    assert entries[-1]["tag"] == "report" and entries[-1]["status"] == "done"
+    assert entries[-1]["result"] == "second run ok"
+    assert not retry.handle.latched and retry.handle is not latched.handle

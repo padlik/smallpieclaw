@@ -28,7 +28,7 @@ from typing import TYPE_CHECKING, Callable, Optional
 
 from agent_logging import bind_run_context, clear_run_context
 from model_registry import ModelRegistryError
-from outcome_utils import is_runtime_failure_text
+from outcome_utils import is_mcp_uncertain, is_runtime_failure_text
 from sub_agent_registry import SOURCE_ON_DEMAND
 from trace_context import child_trace_id
 
@@ -64,6 +64,9 @@ class ExecutionOwnership:
     origin: str
     owner_turn_id: Optional[str] = None
     prompt_id: Optional[str] = None
+    # The owning operator turn's MCP uncertainty state (ADR-0054). Shared by
+    # turn-owned child work; a scheduled run must never carry one.
+    mcp_uncertainty: Optional[object] = None
 
     def __post_init__(self) -> None:
         if self.origin not in (ORIGIN_ON_DEMAND, ORIGIN_SCHEDULED):
@@ -72,6 +75,8 @@ class ExecutionOwnership:
             raise ValueError("Scheduled execution cannot have an operator-turn owner")
         if self.origin == ORIGIN_SCHEDULED and self.prompt_id is not None:
             raise ValueError("Scheduled execution cannot have an operator prompt")
+        if self.origin == ORIGIN_SCHEDULED and self.mcp_uncertainty is not None:
+            raise ValueError("Scheduled execution cannot share a turn's MCP uncertainty")
 
 
 @dataclass
@@ -84,6 +89,10 @@ class _OwnedChildState:
     result_discarded: bool = False
     cleanup_errors: list[str] = field(default_factory=list)
     drain_expired: bool = False  # turn released before this child's cleanup completed
+    # The owning operator turn's MCP uncertainty handle (ADR-0054); resolved
+    # against the child's live MCP requests when this child is cancelled or
+    # abandoned. ``None`` for children spawned without a turn handle.
+    mcp_uncertainty: Optional[object] = None
 
 
 @dataclass(frozen=True)
@@ -153,7 +162,10 @@ def _result_is_failure(result: object) -> bool:
     one JSON object whose ``success`` is a real boolean; it alone decides. JSON
     embedded in prose or fences, malformed JSON and non-boolean flags are not
     structured outcomes and fall through to the reserved plain-string prefix.
+    The internal MCP may-have-run marker is a failure by type, never by text.
     """
+    if is_mcp_uncertain(result):
+        return True
     if isinstance(result, str):
         try:
             parsed = json.loads(result.strip())
@@ -334,8 +346,16 @@ class SubAgentSupervisor:
                 return False
             state.result_discarded = True
             record = state.record
+            handle = state.mcp_uncertainty
         if record.status == "running" and not record.is_cancelled:
             record.cancel()
+        if handle is not None:
+            # Supervised cancellation: resolve this child's live MCP requests
+            # against their handoff state (unsent withdrawn, dispatched-
+            # unresolved latched) before the turn emits its result. Scoped to
+            # the child's cancellation signal, a sibling branch's in-flight
+            # calls are never abandoned (ADR-0054).
+            handle.resolve("child cancelled", scope_event=record.cancel_event)
         return True
 
     def cancel_all_owned_children(self, owner_turn_id: str) -> int:
@@ -386,6 +406,25 @@ class SubAgentSupervisor:
             for _agent_id, state in states:
                 if state.record.status == "running":
                     state.record.cancel()
+                if state.mcp_uncertainty is not None:
+                    # Resolve each cancelled child's own live MCP requests,
+                    # scoped to that child's cancellation signal.
+                    state.mcp_uncertainty.resolve(
+                        "child cancelled", scope_event=state.record.cancel_event,
+                    )
+            sweep = next(
+                (
+                    child.mcp_uncertainty
+                    for _child_id, child in states
+                    if child.mcp_uncertainty is not None
+                ),
+                None,
+            )
+            if sweep is not None:
+                # Whole-turn cleanup: the turn is ending, so every remaining
+                # live request on its handle belongs to this workflow — no
+                # request of another owner can be affected here.
+                sweep.resolve("turn cancelled")
         deadline = time.monotonic() + timeout
         stuck: list[str] = []
         for agent_id, state in states:
@@ -509,7 +548,9 @@ class SubAgentSupervisor:
             record.ownership = request.ownership
             if request.ownership.owner_turn_id is not None:
                 with self._owned_lock:
-                    self._owned_children[runner.agent_id] = _OwnedChildState(record)
+                    self._owned_children[runner.agent_id] = _OwnedChildState(
+                        record, mcp_uncertainty=request.ownership.mcp_uncertainty,
+                    )
             if (
                 request.ownership.origin == ORIGIN_ON_DEMAND
                 and request.ownership.prompt_id is not None
@@ -671,6 +712,12 @@ class SubAgentSupervisor:
                     terminal_started = True
                     if result == CANCELLED_SENTINEL or record.is_cancelled:
                         elapsed = int(time.time() - record.started_at)
+                        # MCP may-have-run uncertainty is authoritative over the
+                        # cancellation text: the record keeps the fixed guidance,
+                        # while the cancelled status keeps notice suppression.
+                        cancelled_log_result = (
+                            result if is_mcp_uncertain(result) else CANCELLED_SENTINEL
+                        )
                         self._finalize_terminal(
                             record=record,
                             status="cancelled",
@@ -684,7 +731,7 @@ class SubAgentSupervisor:
                             notify=notify_result,
                             completion_cb=completion_cb,
                             save_context_cb=_save_context_before_completion,
-                            result_log_result=CANCELLED_SENTINEL,
+                            result_log_result=cancelled_log_result,
                             result_log_success=False,
                             log_level="info",
                             log_msg=("spawn_agent: [%s] cancelled | id=%s"),

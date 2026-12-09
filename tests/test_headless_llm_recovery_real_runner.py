@@ -123,13 +123,14 @@ class _Chain:
     def factory(self, model=None, context_key=None, label="on-demand", notify_fn=None,
                 max_iterations=None, on_tool_trace=None, cancel_event=None, trace_id=None,
                 context_payload=None, prompt_variant=None,
-                runtime_profile=RuntimeProfile.ON_DEMAND_SUBAGENT):
+                runtime_profile=RuntimeProfile.ON_DEMAND_SUBAGENT, mcp_uncertainty=None):
         """Sub-agent factory with the production call contract (supervisor and plan)."""
         del model, notify_fn, on_tool_trace
         return self.build_runner(
             runtime_profile, max_iterations=max_iterations, context_key=context_key,
             context_payload=context_payload, prompt_variant=prompt_variant,
             trace_id=trace_id, cancel_event=cancel_event, label=label,
+            mcp_uncertainty=mcp_uncertainty,
         )
 
     def run(self) -> tuple[str, float]:

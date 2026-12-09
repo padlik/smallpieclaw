@@ -34,6 +34,7 @@ from confirmation import ConfirmationManager
 from context_monitor import ContextMonitor
 from config_schema import AgentConfig, ExecutorPaths
 from embedding_client import EmbeddingClient
+from mcp_uncertainty import McpUncertainty
 from model_registry import CatalogView, RunModel
 from react_loop import ReactContext
 from sub_agent_registry import (
@@ -83,6 +84,9 @@ class ControllerDeps:
     results: object = None
     cancel_event: Optional[threading.Event] = None
     owns_cancel_event: bool = True
+    # Fixed workflow owner state for a sub-agent controller; ``None`` (root)
+    # means each run (operator turn) gets a fresh handle.
+    mcp_uncertainty: Optional[McpUncertainty] = None
     on_step: Optional[Callable[[int], None]] = None
     on_tool_trace: Optional[Callable] = None
     graph_memory: Optional[object] = None
@@ -182,6 +186,10 @@ class RuntimeOptions:
     trace_id: Optional[str] = None
     cancel_event: Optional[threading.Event] = None
     label: Optional[str] = None
+    # The owning operator turn's MCP uncertainty handle for a turn-owned
+    # child; ``None`` gives the child its own handle. Never shared into a
+    # scheduled run.
+    mcp_uncertainty: Optional[McpUncertainty] = None
 
 
 # ---------------------------------------------------------------------------
@@ -291,6 +299,9 @@ class AgentRuntime:
         shared = {f.name: getattr(deps, f.name) for f in fields(ControllerDeps)}
         if cancel_event is not None:
             shared["cancel_event"] = cancel_event
+        if shared["mcp_uncertainty"] is None:
+            # Root controller: every run is its own operator turn.
+            shared["mcp_uncertainty"] = McpUncertainty()
 
         ctx = ReactContext(trace_id=trace_id, **shared)
 
@@ -356,11 +367,16 @@ class AgentRuntime:
                 options, notify_fn=notify_fn, on_tool_trace=on_tool_trace,
                 base_memory=_ScheduledRunMemory(), results=None,
                 builtin_executor=scheduled_tools,
+                mcp_uncertainty=McpUncertainty(),
             )
         return self._create_sub_agent(
             options, notify_fn=notify_fn, on_tool_trace=on_tool_trace,
             base_memory=self._base_memory, results=self._results,
             builtin_executor=self._builtin_executor,
+            mcp_uncertainty=(
+                options.mcp_uncertainty
+                if options.mcp_uncertainty is not None else McpUncertainty()
+            ),
         )
 
     def _create_sub_agent(
@@ -372,6 +388,7 @@ class AgentRuntime:
         base_memory: object = None,
         results: object = None,
         builtin_executor: object = None,
+        mcp_uncertainty: Optional[McpUncertainty] = None,
     ) -> "SubAgentRunner":
         """Build a ``SubAgentRunner`` mirroring the legacy ``sub_agent_factory``.
 
@@ -379,7 +396,8 @@ class AgentRuntime:
         by :meth:`create`); no model resolution happens here. Preserves the
         scheduled ``max_iterations`` default, context preloading, depth=1, and
         the runner-shaped product surface. ``base_memory``, ``results``, and
-        ``builtin_executor`` are the profile-selected collaborators.
+        ``builtin_executor`` are the profile-selected collaborators;
+        ``mcp_uncertainty`` is the workflow owner state the child runs under.
         """
         # Local imports avoid import cycles at module load (agent_controller and
         # builtin_executor both sit above this construction boundary).
@@ -424,6 +442,7 @@ class AgentRuntime:
             trace_id=options.trace_id,
             context_payload=options.context_payload,
             prompt_variant=options.prompt_variant,
+            mcp_uncertainty=mcp_uncertainty,
         )
         runner._agent.plan_work_tracker = self._plan_work_tracker  # type: ignore[attr-defined]
         return runner

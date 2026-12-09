@@ -220,6 +220,7 @@ class TestRuntimeOptions:
         assert opts.trace_id is None
         assert opts.cancel_event is None
         assert opts.label is None
+        assert opts.mcp_uncertainty is None
 
     def test_all_documented_fields_exist(self):
         # Freeze the option surface: the admitted pin replaces selector and
@@ -233,6 +234,7 @@ class TestRuntimeOptions:
             "trace_id",
             "cancel_event",
             "label",
+            "mcp_uncertainty",
         }
         assert set(RuntimeOptions.__dataclass_fields__) == expected
 
