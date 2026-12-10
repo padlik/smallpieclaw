@@ -69,7 +69,7 @@ instance/
 .scrapy
 
 # Sphinx documentation
-docs/_build/
+docs/*
 
 # PyBuilder
 .pybuilder/
@@ -249,7 +249,7 @@ set_*.sh
 /nsjail-session/
 /relative-state/
 /tmp_xdg_vision/
-/.openspec/tmp/reviewer-council-issues-2026-09-24.md
+/.openspec/tmp/*
 
 # ==============================================================================
 # OpenSpec Rules
