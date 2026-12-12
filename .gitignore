@@ -208,7 +208,7 @@ __marimo__/
 
 
 .github
-data/scheduler_state.json
+data/*
 
 # OpenCode history
 .opencode/history/
