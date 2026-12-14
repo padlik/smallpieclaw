@@ -1,0 +1,6 @@
+# Telegram model catalog exploration
+
+- Use the existing `/models` message and inline keyboard. The range reads `Showing X–Y of N`; controls are `← Previous`, `Next →`, the existing Refresh, and existing model Select buttons. Omit unavailable directions. Refresh starts at the first page. No standalone search, provider submenu, Mini App, visual redesign, or generic pagination framework.
+- Browse a stable catalog snapshot, following the entries that actually fit the Telegram message budget. Navigation edits the existing message, never contacts providers, and never changes the active model. The formatter returns the range and the rendered model IDs; command/callback wiring renders the keyboard and leaves selection on the existing opaque-token path.
+- Plain `/models` refreshes only if empty or more than 24 hours old. `/models refresh` and the Refresh button force a refresh and open the first page. Keep last-known results and existing freshness/error notices on failures. Use existing freshness evidence where possible; avoid a new persistent store or retry service. A short in-memory automatic retry cooldown is acceptable only if it stays simple and manual refresh bypasses it.
+- No open product questions. The technical note will pin down the freshness and cooldown rules from the registry's available evidence.
