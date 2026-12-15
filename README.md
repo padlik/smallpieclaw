@@ -103,7 +103,11 @@ Discovered models are kept apart from that choice, in a disposable cache at `$XD
 
 ### Choosing a model (`/models`)
 
-Selection is by buttons only. `/models` lists up to 20 cached candidates with a 🔄 Refresh button and one select button per candidate; there is no typed selection command, and arguments after `/models` never select.
+Selection is by buttons only. `/models` opens the cached catalog on page one, showing up to 20 complete entries and the range as `Showing X–Y of N`, with a 🔄 Refresh button, `← Previous`/`Next →` buttons (only the directions that exist) and one select button per visible candidate; there is no typed selection command, and arguments after `/models` never select.
+
+- **Browsing.** `← Previous` and `Next →` edit the same message in place from the catalog captured when it was opened or last refreshed, so ranges stay stable even if the cache changes meanwhile. Pages may hold fewer than 20 entries when metadata or provider details are long, but every candidate appears on exactly one page. Browsing never contacts providers or models.dev and never changes your selection. Page buttons work only for the user, chat and message they were shown in and expire after 15 minutes (or on restart); an expired page button asks you to send `/models` again.
+- **When `/models` refreshes.** Plain `/models` uses the cache as is unless it is empty or a configured provider has no recorded successful discovery or last succeeded more than 24 hours ago; then it refreshes every configured provider once before showing page one. Automatic refresh attempts are limited to one per 60 seconds per bot process, whatever their outcome, so a provider that stays down shows its cached (stale) results in between. With no providers configured nothing is refreshed.
+- **Forced refresh.** `/models refresh` (exactly that argument) and the 🔄 Refresh button always refresh every configured provider immediately, ignoring the 60-second limit, and show page one of the result. Any other argument (for example `/models refresh now`) behaves like plain `/models`. If a refresh fails, the last-known candidates stay listed and selectable, their provider is marked stale, and the refresh notice stays on every page.
 
 - **Unsaved bootstrap.** With no `model-selection.toml`, the first cached candidate (ascending code-point order of `<connection-id>/<upstream-id>`) is chosen in memory only: it is active but unsaved (shown as "automatic, unsaved"), is derived again at every restart, and is never written. Press a candidate's button to make a deliberate, saved choice.
 - **Saved choice.** A well-formed saved selector naming a configured connection stays active and displayed whether or not it is cached; the agent never falls back to another model, and a provider rejection of that model is reported as a normal failure.
@@ -127,7 +131,7 @@ models_dev_provider = "openai"  # only if this catalog describes this proxy's mo
 
 The override is a nonempty literal ID, not `env:`/`sec:` expansion. Unknown IDs give no enrichment; an explicit unknown override does not fall back to endpoint matching. Neither the override nor a catalog URL changes inference routing or credentials.
 
-Each registry refresh (including `/models` Refresh and an existing empty-startup bootstrap refresh) fetches one shared `https://models.dev/api.json` snapshot independently of provider discovery. Otherwise startup loads caches without an extra fetch; there is no polling or inference probe. The public request sends no configured connection/model IDs, private endpoints, credentials or conversation content. It uses no redirects, a 15-second cooperative deadline and a 16-MiB decoded limit.
+Each registry refresh (including `/models` Refresh, `/models refresh`, an automatic refresh when `/models` opens an empty or outdated cache, and an existing empty-startup bootstrap refresh) fetches one shared `https://models.dev/api.json` snapshot independently of provider discovery. Otherwise startup loads caches without an extra fetch; there is no polling or inference probe. The public request sends no configured connection/model IDs, private endpoints, credentials or conversation content. It uses no redirects, a 15-second cooperative deadline and a 16-MiB decoded limit.
 
 | Managed file | Purpose |
 |---|---|
@@ -271,7 +275,7 @@ systemctl --user enable --now telegram-agent
 | `/context` | Estimated input tokens by category (system prompt, chat history, tool definitions), the compaction threshold, and the per-MCP-server tool-def breakdown |
 | `/tools` | List all built-in and MCP tools |
 | `/skills` | List available agent skills |
-| `/models` | List discovered models, Refresh them, and select one with its button — no typed selection (👁 = advisory vision support) |
+| `/models` | Browse discovered models page by page, Refresh them (`/models refresh`), and select one with its button — no typed selection (👁 = advisory vision support) |
 | `/effort [choice]` | Show saved/effective reasoning effort or save an exact offered choice; new runs only |
 | `/jobs` | Scheduled jobs; sub-commands: `reload`, `pause <tag>`, `resume <tag>`, `remove <tag>`; read-only views: `history <tag>`, `result <execution-id>` |
 | `/agents` | Active sub-agents, scheduled jobs, and plan-step agents (with source category); `/agents cancel <id>` to stop one |
@@ -291,8 +295,9 @@ systemctl --user enable --now telegram-agent
 
 Hidden diagnostic commands (not in menu, available to authorised users): `/show_ctx`, `/show_env`, `/memory`, `/compress`.
 
-`/models` lists a sanitized
-view of up to 20 discovered models with refresh and selection buttons:
+`/models` shows a sanitized, paged
+view of the discovered models (up to 20 complete entries per page, with
+`Showing X–Y of N`, `← Previous`/`Next →`, refresh and selection buttons):
 each provider's fresh/stale status, the current selection state
 (active and saved, active as an unsaved automatic choice, no selection, or a saved
 choice that's no longer available — an active selector is shown even when it is
@@ -359,7 +364,7 @@ with no retry or background loop; a provider that fails keeps its last-good
 entries as stale, and if nothing could be discovered the bot still starts, no
 model is active and ordinary tasks and inheriting requests are refused with a message to use `/models` (explicit selectors are unaffected). In every
 other case startup makes no model-discovery request, so cached entries are used
-as they are until you press Refresh in `/models`. Discovery refreshes have a 120-second cooperative elapsed budget per provider connection, separate from the configured `request_timeout` per HTTP operation. Discovery checks the remaining budget before requests, while consuming streamed response chunks, and before publishing a fully normalized inventory; it also limits each transport timeout phase to the remaining budget. A budget expiry leaves that provider's last-good inventory stale, without publishing partial pages. This is not a hard deadline: a blocked synchronous transport/DNS call or JSON processing cannot be preempted; other providers receive their own budget. A refresh publishes a
+as they are until a `/models` open finds them empty or more than 24 hours old, or you press Refresh. Discovery refreshes have a 120-second cooperative elapsed budget per provider connection, separate from the configured `request_timeout` per HTTP operation. Discovery checks the remaining budget before requests, while consuming streamed response chunks, and before publishing a fully normalized inventory; it also limits each transport timeout phase to the remaining budget. A budget expiry leaves that provider's last-good inventory stale, without publishing partial pages. This is not a hard deadline: a blocked synchronous transport/DNS call or JSON processing cannot be preempted; other providers receive their own budget. A refresh publishes a
 provider's inventory only when all of its pages are valid; a malformed or
 incomplete page keeps that provider's previous inventory (marked stale). A
 refresh that returns an empty inventory clears that provider's candidates but

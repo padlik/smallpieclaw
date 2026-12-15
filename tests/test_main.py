@@ -2419,12 +2419,14 @@ class TestRootManagedSettingsStartup:
             outcome["iface"] = iface
             chat = _TelegramMessage()
             outcome["chat"] = chat
-            ctx = SimpleNamespace(args=[], bot=SimpleNamespace(send_chat_action=AsyncMock()))
+            # Exact ``/models refresh``: a plain open would serve the catalog the startup
+            # refresh just made fresh, so only the forced form exercises the command refresh.
+            ctx = SimpleNamespace(args=["refresh"], bot=SimpleNamespace(send_chat_action=AsyncMock()))
             resolved: list[str] = []
             marks: list[int] = []
 
             def mark_ordinary_phase() -> None:
-                """After the real /models (which legitimately refreshes the catalog),
+                """After the real ``/models refresh`` (which forces a catalog refresh),
                 install the ordinary-work observers and take the I/O marks."""
                 outcome["view_after_models"] = started.registry.view()
                 outcome["replaces_after_models"] = len(replaces)
@@ -2468,8 +2470,8 @@ class TestRootManagedSettingsStartup:
                 assert first.before == raw and first.status == "corrupt" and first.after == raw
 
             # Two production refreshes write the managed file: startup
-            # (main._refresh_model_catalog) and the real /models command
-            # (telegram_commands._render_models_catalog -> registry.refresh).
+            # (main._refresh_model_catalog) and the real forced `/models refresh` command
+            # (telegram_commands.cmd_models -> _capture_models_catalog -> registry.refresh).
             assert len(replaces) == 2 and outcome["replaces_after_models"] == 2
             write, command_write = replaces
             # Temporal proof at the FIRST production overwrite (inside the startup refresh).

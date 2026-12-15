@@ -18,13 +18,15 @@ from telegram.ext import ContextTypes
 from telegram_commands import (
     _apply_mode,
     _MODE_DESCRIPTIONS,
+    _capture_models_catalog,
     _models_catalog_keyboard,
+    _open_catalog_page_one,
     _principal_id,
-    _render_models_catalog,
 )
 
 if TYPE_CHECKING:
     from telegram_interface import TelegramInterface
+    from telegram_models_browse import MessageGate
 
     assert TelegramInterface
 
@@ -233,28 +235,119 @@ async def cb_effort_select(iface: "TelegramInterface", update: Update, ctx: Cont
 
 @_require_cb_auth
 async def cb_models_refresh(iface: "TelegramInterface", update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
-    """Re-run the real provider catalog refresh and edit the /models message in place."""
+    """Force the real provider catalog refresh and edit the /models message to page one.
+
+    Bypasses the automatic-attempt cooldown. A successful edit replaces that
+    message's browse state; already-issued Select tokens stay valid. The edit
+    is skipped when a later-tapped refresh or selection already replaced the
+    message.
+    """
+    from telegram_models_browse import browse_store
+
     query = update.callback_query
+    # Take the ticket at tap time, before any await, so a later-tapped
+    # selection or refresh always wins regardless of acknowledgment delays.
+    gate = _catalog_message_gate(iface, update)
+    ticket = gate.issue()
     await _ack_query(query)
 
     registry = getattr(iface, "model_registry", None)
     if registry is None:
-        try:
-            await query.edit_message_text("❌ Model catalog not available.")
-        except Exception:
-            pass
+        async with gate.lock:
+            if not gate.may_apply(ticket):
+                return
+            try:
+                await query.edit_message_text("❌ Model catalog not available.")
+            except Exception:
+                return
+            gate.applied(ticket)
         return
 
-    result = await _render_models_catalog(registry)
-    keyboard = _models_catalog_keyboard(
-        iface, registry, result,
-        user_id=query.from_user.id if query.from_user else None,
-        chat_id=_callback_chat_id(update),
-    )
+    snapshot = await _capture_models_catalog(registry, refresh=True)
+    async with gate.lock:
+        if not gate.may_apply(ticket):
+            return  # a later refresh or selection already replaced this message
+        result, keyboard, token = _open_catalog_page_one(
+            iface, snapshot,
+            user_id=query.from_user.id if query.from_user else None,
+            chat_id=_callback_chat_id(update),
+        )
+        try:
+            await query.edit_message_text(result.text, parse_mode=ParseMode.HTML, reply_markup=keyboard)
+        except Exception as exc:
+            logger.debug("Could not edit models catalog message: %s", exc)
+            return
+        gate.applied(ticket)
+        message_id = _callback_message_id(update)
+        if token is not None and message_id is not None:
+            browse_store(iface).bind(token, message_id)
+
+
+_MODELS_NAV_REOPEN_TEXT = "⌛ This catalog page is no longer available. Send /models to reopen it."
+
+
+@_require_cb_auth
+async def cb_models_nav(iface: "TelegramInterface", update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    """Show another page of an open /models message from its captured snapshot.
+
+    Never refreshes providers, fetches public metadata, selects, or writes a
+    preference. Unknown, expired or foreign callbacks edit nothing: the tapper
+    is only asked to reopen `/models`, and the owner's state is untouched.
+    """
+    from telegram_models_browse import browse_store, parse_nav_callback
+
+    query = update.callback_query
+    parsed = parse_nav_callback(query.data)
+    user_id = _principal_id(query.from_user.id if query.from_user else None)
+    chat_id = _callback_chat_id(update)
+    message_id = _callback_message_id(update)
+    if parsed is None or user_id is None or chat_id is None or message_id is None:
+        await _reject_models_nav(query)
+        return
+    token, page = parsed
+    gate = _catalog_message_gate(iface, update)
+    async with gate.lock:
+        # Validate under the message's gate, so an edit that replaced this
+        # message's state (refresh, selection) cannot be overwritten here.
+        state = browse_store(iface).lookup(token, user_id=user_id, chat_id=chat_id, message_id=message_id)
+        if state is None or page >= len(state.starts):
+            await _reject_models_nav(query)
+            return
+        result = state.snapshot.render(state.starts[page])
+        state.record_page(page, result)
+        keyboard = _models_catalog_keyboard(
+            iface, state.snapshot, result, user_id=user_id, chat_id=chat_id, nav_token=token, page=page,
+        )
+        await _ack_query(query)
+        try:
+            await query.edit_message_text(result.text, parse_mode=ParseMode.HTML, reply_markup=keyboard)
+        except Exception as exc:
+            logger.debug("Could not edit models catalog page: %s", exc)
+
+
+async def _reject_models_nav(query: CallbackQuery) -> None:
+    """Ask the tapper to reopen `/models`; edits nothing."""
     try:
-        await query.edit_message_text(result.text, parse_mode=ParseMode.HTML, reply_markup=keyboard)
+        await query.answer(_MODELS_NAV_REOPEN_TEXT, show_alert=True)
     except Exception as exc:
-        logger.debug("Could not edit models catalog message: %s", exc)
+        logger.warning("query.answer() failed: %s", exc)
+
+
+def _callback_message_id(update: Update) -> int | None:
+    """The id of the message the callback's button sits on, if known."""
+    query = update.callback_query
+    return _principal_id(getattr(getattr(query, "message", None), "message_id", None))
+
+
+def _catalog_message_gate(iface: "TelegramInterface", update: Update) -> "MessageGate":
+    """The shared gate for this catalog message; a private one when it cannot be identified."""
+    from telegram_models_browse import MessageGate, message_coordinator
+
+    chat_id = _callback_chat_id(update)
+    message_id = _callback_message_id(update)
+    if chat_id is None or message_id is None:
+        return MessageGate()
+    return message_coordinator(iface).gate(chat_id, message_id)
 
 
 _MODELS_REOPEN_TEXT = "⌛ This selection is no longer valid. Send /models to see the current catalog."
@@ -286,12 +379,16 @@ async def cb_model_select(iface: "TelegramInterface", update: Update, ctx: Conte
     never checked: a candidate removed by a later refresh still selects.
     """
     from model_registry import ModelRegistryError
+    from telegram_models_browse import browse_store
 
     query = update.callback_query
     registry = getattr(iface, "model_registry", None)
     token_cache = getattr(iface, "model_selection_tokens", None)
     user_id = _principal_id(query.from_user.id if query.from_user else None)
     chat_id = _callback_chat_id(update)
+
+    gate = _catalog_message_gate(iface, update)
+    ticket = gate.issue()
 
     canonical_id = None
     if registry is not None and token_cache is not None and user_id is not None and chat_id is not None:
@@ -325,10 +422,18 @@ async def cb_model_select(iface: "TelegramInterface", update: Update, ctx: Conte
         )
 
     await _ack_query(query)
-    try:
-        await query.edit_message_text(text, parse_mode=ParseMode.HTML)
-    except Exception as exc:
-        logger.debug("Could not edit model selection message: %s", exc)
+    async with gate.lock:
+        if not gate.may_apply(ticket):
+            return  # a later refresh or selection already replaced this message
+        try:
+            await query.edit_message_text(text, parse_mode=ParseMode.HTML)
+        except Exception as exc:
+            logger.debug("Could not edit model selection message: %s", exc)
+            return
+        gate.applied(ticket)
+        message_id = _callback_message_id(update)
+        if chat_id is not None and message_id is not None:
+            browse_store(iface).release_message(chat_id, message_id)
 
 
 @_require_cb_auth

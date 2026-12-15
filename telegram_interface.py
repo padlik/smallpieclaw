@@ -63,7 +63,7 @@ from telegram_commands import (
 )
 from telegram_mcp_commands import cmd_mcp
 from telegram_callbacks import (
-    cb_confirm, cb_effort_select, cb_model_select, cb_model_switch, cb_models_refresh, cb_mode_switch,
+    cb_confirm, cb_effort_select, cb_model_select, cb_model_switch, cb_models_nav, cb_models_refresh, cb_mode_switch,
     cb_deferred, cb_subagent_confirm,
     cb_oauth_cancel, cb_llm_retry, cb_job_details,
 )
@@ -538,6 +538,15 @@ class TelegramInterface:
         from telegram_effort_tokens import EffortTokenCache
 
         self.effort_tokens = EffortTokenCache()  # /effort keyboard callbacks (task 5.2)
+        from telegram_models_browse import AutomaticRefreshGate
+
+        self.models_refresh_gate = AutomaticRefreshGate()  # /models automatic-refresh cooldown
+        from telegram_models_browse import BrowseStore
+
+        self.models_browse = BrowseStore()  # /models per-message browse state
+        from telegram_models_browse import MessageCoordinator
+
+        self.models_message_gates = MessageCoordinator()  # /models same-message edit ordering
         self._downloads_dir = os.path.abspath(downloads_dir)
         self._prompt_registry = None  # Optional[PromptRegistry] — wired by main.py
         self._start_time = time.time()
@@ -1043,6 +1052,7 @@ class TelegramInterface:
         app.add_handler(CallbackQueryHandler(partial(cb_model_switch, self), pattern=r"^model:"))
         app.add_handler(CallbackQueryHandler(partial(cb_models_refresh, self), pattern=r"^models_refresh$"))
         app.add_handler(CallbackQueryHandler(partial(cb_model_select, self), pattern=r"^modelsel:"))
+        app.add_handler(CallbackQueryHandler(partial(cb_models_nav, self), pattern=r"^modelsnav:"))
         app.add_handler(CallbackQueryHandler(partial(cb_effort_select, self), pattern=r"^effortsel:"))
         app.add_handler(CallbackQueryHandler(partial(cb_mode_switch, self), pattern=r"^mode:"))
         app.add_handler(CallbackQueryHandler(partial(cb_confirm, self), pattern=r"^confirm_(yes|no|till_reset):"))

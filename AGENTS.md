@@ -213,6 +213,7 @@ Run a single test: `pytest tests/test_react_loop.py::TestExtractJsonCandidates::
 | `telegram_commands.py` | All `/` command handlers |
 | `telegram_mcp_commands.py` | `/mcp` Telegram subcommand family (status/on/off/info/list/auth, tool-defs snapshot refresh); split from `telegram_commands.py` |
 | `telegram_callbacks.py` | Inline-button callback handlers (split from `telegram_commands.py`) |
+| `telegram_models_browse.py` | `/models` browsing state: cache-aware automatic-refresh rule (`needs_automatic_refresh`), 60 s monotonic `AutomaticRefreshGate`, captured `CatalogSnapshot`, bounded expiring per-message `BrowseStore` and opaque `modelsnav:` callbacks; weakly held per-message `MessageGate`s serialize nav/Refresh/selection edits of one message so a stale edit never overwrites a newer replacing edit |
 | `turn_completion.py` | `await_to_completion(work)`: waits for a future (task or executor future) with `asyncio.wait` (never cancelling it or consuming its outcome while waiting), keeps waiting through repeated waiter cancellation, then re-raises the first cancellation once the work finishes (a work `KeyboardInterrupt`/`SystemExit` still wins; a work failure under cancellation is logged); keeps the Telegram session gate held until executor work actually ends |
 | `prompt_builder.py` | System prompt assembly; re-exports `estimate_tokens` from `token_estimator.py` for backward compat |
 | `token_estimator.py` | Two-layer token counting: tiktoken (OpenAI models) + conservative heuristic fallback |

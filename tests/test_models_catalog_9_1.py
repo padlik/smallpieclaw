@@ -148,8 +148,53 @@ def test_advisory_label_is_in_the_verbose_layout(tmp_path: Path) -> None:
 
     text, _ = run_models(env)
 
-    assert f"<b>Models</b> {ADVISORY} (2 shown of 2 total)" in text
+    assert f"<b>Models</b> {ADVISORY} — Showing 1–2 of 2" in text
     assert "context_tokens: 1000" in text
+
+
+# ---------------------------------------------------------------------------
+# Page ranges and visible ids (paginate-telegram-models 1.1)
+# ---------------------------------------------------------------------------
+
+
+def _numbered(count: int) -> tuple:
+    return tuple(_model(f"m{i:02d}", "pa", context_tokens=100) for i in range(count))
+
+
+@pytest.mark.parametrize(
+    "count,first_range,first_ids",
+    [(1, "1–1 of 1", 1), (20, "1–20 of 20", 20), (21, "1–20 of 21", 20), (27, "1–20 of 27", 20)],
+)
+def test_first_page_shows_its_range_and_its_visible_ids(
+    tmp_path: Path, count: int, first_range: str, first_ids: int,
+) -> None:
+    env = build(tmp_path, cache_models=_numbered(count))
+    from telegram_formatter import render_models_catalog
+
+    result = render_models_catalog(env.registry.view())
+
+    assert f"Showing {first_range}" in result.text
+    assert result.shown_model_ids == tuple(f"pa/m{i:02d}" for i in range(first_ids))
+    assert (result.start, result.end) == (0, first_ids)
+    assert "more models available" not in result.text
+
+
+@pytest.mark.parametrize("count,second_range", [(21, "21–21 of 21"), (27, "21–27 of 27")])
+def test_second_page_starts_after_the_first_pages_last_rendered_entry(
+    tmp_path: Path, count: int, second_range: str,
+) -> None:
+    env = build(tmp_path, cache_models=_numbered(count))
+    from telegram_formatter import render_models_catalog
+
+    view = env.registry.view()
+    first = render_models_catalog(view)
+    second = render_models_catalog(view, start=first.end)
+
+    assert f"Showing {second_range}" in second.text
+    assert second.shown_model_ids == tuple(f"pa/m{i:02d}" for i in range(20, count))
+    assert second.end == count
+    assert ADVISORY in second.text and "pa: fresh" in second.text
+    assert "Selection: active (automatic, unsaved)" in second.text
 
 
 def test_advisory_label_survives_the_compact_layout(tmp_path: Path) -> None:
@@ -390,3 +435,212 @@ def test_refresh_callback_keeps_an_unresolved_notice(tmp_path: Path) -> None:
     asyncio.run(telegram_callbacks.cb_models_refresh(iface, cb_update, ctx))
 
     assert html.escape(env.registry.selection_notice) in query.edit_message_text.await_args.args[0]
+
+
+# ---------------------------------------------------------------------------
+# Uneven pages under pressure (paginate-telegram-models 1.3)
+# ---------------------------------------------------------------------------
+
+
+def _walk(view: object, **kwargs: object) -> list:
+    """Render pages forward until exhaustion; fails on a page that makes no progress."""
+    from telegram_formatter import render_models_catalog
+
+    pages = []
+    start = 0
+    while True:
+        page = render_models_catalog(view, start=start, **kwargs)  # type: ignore[arg-type]
+        pages.append(page)
+        assert page.end > page.start, f"page at {start} rendered no entry"
+        if page.end >= len(view.models):  # type: ignore[attr-defined]
+            return pages
+        start = page.end
+
+
+def _pressure_env(tmp_path: Path) -> Env:
+    long_name = "<é&世界>" * 40
+    connections = tuple(_provider_config(f"provider-{n:02d}-" + "x" * 116) for n in range(25))
+    models = tuple(
+        _model(
+            f"{long_name}-{i:02d}", conn.name, context_tokens=10**9, input_tokens=10**9, output_tokens=10**9,
+            vision=True, tool_calling=False, reasoning=None, display_name=f"Name & <{i}> {long_name}",
+        )
+        for i, conn in enumerate(connections * 2)
+    )
+    return build(tmp_path, connections, cache_models=models, corrupt_pref=True, corrupt_cache=False)
+
+
+PRESSURE_KWARGS = {"refresh_failed": True, "cache_notice": "c" * 300, "selection_notice": "s<&>" * 60}
+
+
+def test_every_pressure_page_fits_the_telegram_budget(tmp_path: Path) -> None:
+    view = _pressure_env(tmp_path).registry.view()
+
+    pages = _walk(view, **PRESSURE_KWARGS)
+
+    assert all(len(page.text) <= TELEGRAM_RENDERED_LIMIT for page in pages)
+    assert all(1 <= len(page.shown_model_ids) <= 20 for page in pages)
+
+
+def test_forward_walk_concatenates_to_the_ordered_inventory(tmp_path: Path) -> None:
+    view = _pressure_env(tmp_path).registry.view()
+
+    pages = _walk(view, **PRESSURE_KWARGS)
+
+    assert [mid for page in pages for mid in page.shown_model_ids] == [m.id for m in view.models]
+
+
+def test_walking_back_restores_the_exact_recorded_boundaries(tmp_path: Path) -> None:
+    from telegram_formatter import render_models_catalog
+
+    view = _pressure_env(tmp_path).registry.view()
+    pages = _walk(view, **PRESSURE_KWARGS)
+
+    back = [render_models_catalog(view, start=page.start, **PRESSURE_KWARGS) for page in reversed(pages)]
+
+    assert [(p.start, p.end, p.text) for p in reversed(back)] == [(p.start, p.end, p.text) for p in pages]
+
+
+def test_uneven_ordinary_pages_show_ranges_that_chain(tmp_path: Path) -> None:
+    models = tuple(
+        _model(f"m{i:02d}", "pa", context_tokens=100, display_name=("Wide " * 30).strip() if i % 3 == 0 else None)
+        for i in range(45)
+    )
+    view = build(tmp_path, cache_models=models).registry.view()
+
+    pages = _walk(view)
+
+    ranges = [(page.start + 1, page.end) for page in pages]
+    assert all(f"Showing {first}–{last} of 45" in page.text for page, (first, last) in zip(pages, ranges))
+    assert ranges[-1][1] == 45 and all(a[1] + 1 == b[0] for a, b in zip(ranges, ranges[1:]))
+
+
+# ---------------------------------------------------------------------------
+# Failed refresh keeps last-good pages (paginate-telegram-models 4.3)
+# ---------------------------------------------------------------------------
+
+
+def _two_provider_env(tmp_path: Path, *, pref: str) -> Env:
+    """45 cached candidates across two providers; later discovery fails for ``pb`` (or both)."""
+    connections = (_provider_config("pa"), _provider_config("pb"))
+    records = tuple(_model(f"m{i:02d}", "pa") for i in range(25)) + tuple(
+        _model(f"m{i:02d}", "pb", display_name=f"pb-m{i:02d}") for i in range(20)
+    )
+    kwargs = {"saved": "pa/m01"} if pref == "saved" else {"corrupt_pref": True} if pref == "corrupt" else {}
+    return build(tmp_path, connections, cache_models=records, **kwargs)
+
+
+def _fail(env: Env, *providers: str) -> None:
+    for pid in providers:
+        env.discovery.responses[pid] = RuntimeError(f"boom {SECRET}")
+
+
+def _open_then_next(env: Env, args: list[str]) -> tuple[str, object, str, object]:
+    iface = _make_iface(model_registry=env.registry)
+    update, ctx, captured = _make_command_update()
+    ctx.args = args
+    asyncio.run(cmd_models(iface, update, ctx))
+    nxt = next(b.callback_data for row in captured["reply_markup"].inline_keyboard for b in row if b.text == "Next →")
+    cb_update, query = _make_callback_update(nxt)
+    asyncio.run(telegram_callbacks.cb_models_nav(iface, cb_update, ctx))
+    return (
+        captured["text"], captured["reply_markup"],
+        query.edit_message_text.await_args.args[0], query.edit_message_text.await_args.kwargs["reply_markup"],
+    )
+
+
+def _pref_state(env: Env) -> tuple:
+    return env.registry.view().active_model_id, env.pref_path.read_bytes() if env.pref_path.exists() else None
+
+
+ROUTES = [pytest.param([], id="automatic"), pytest.param(["refresh"], id="forced")]
+PREFS = ["saved", "absent", "corrupt"]
+
+
+@pytest.mark.parametrize("args", ROUTES)
+@pytest.mark.parametrize("failing", [("pb",), ("pa", "pb")], ids=["partial", "total"])
+def test_failed_refresh_keeps_stale_candidates_selectable_on_later_pages(tmp_path: Path, args: list, failing: tuple) -> None:
+    env = _two_provider_env(tmp_path, pref="absent")
+    _fail(env, *failing)
+
+    _, _, page_two, markup = _open_then_next(env, args)
+
+    assert "pb: stale" in page_two and "Showing 21–40 of 45" in page_two
+    assert "Select: pb-m14" in [b.text for row in markup.inline_keyboard for b in row]
+
+
+@pytest.mark.parametrize("args", ROUTES)
+def test_unpersisted_refresh_notice_stays_on_every_page_without_detail(tmp_path: Path, args: list) -> None:
+    env = _two_provider_env(tmp_path, pref="absent")
+    env.registry._cache.write = _raise_oserror  # type: ignore[method-assign]
+
+    page_one, _, page_two, _ = _open_then_next(env, args)
+
+    assert "Refresh was not saved" in page_one and "Refresh was not saved" in page_two
+    assert SECRET not in page_one + page_two and "disk full" not in page_one + page_two
+
+
+@pytest.mark.parametrize("args", ROUTES)
+@pytest.mark.parametrize("pref", PREFS)
+def test_failed_refresh_leaves_the_preference_alone(tmp_path: Path, args: list, pref: str) -> None:
+    env = _two_provider_env(tmp_path, pref=pref)
+    before = _pref_state(env)
+    _fail(env, "pa", "pb")
+
+    _open_then_next(env, args)
+
+    assert _pref_state(env) == before
+
+
+@pytest.mark.parametrize("args", ROUTES)
+@pytest.mark.parametrize("pref", PREFS)
+def test_total_failure_on_an_empty_cache_offers_refresh_only(tmp_path: Path, args: list, pref: str) -> None:
+    kwargs = {"saved": "pa/m01"} if pref == "saved" else {"corrupt_pref": True} if pref == "corrupt" else {}
+    env = build(tmp_path, **kwargs)
+    before = _pref_state(env)
+    _fail(env, "pa")
+    iface = _make_iface(model_registry=env.registry)
+    update, ctx, captured = _make_command_update()
+    ctx.args = args
+
+    asyncio.run(cmd_models(iface, update, ctx))
+
+    assert GUIDANCE in captured["text"] and "pa: stale" in captured["text"]
+    assert [b.text for row in captured["reply_markup"].inline_keyboard for b in row] == ["🔄 Refresh"]
+    assert _pref_state(env) == before
+
+
+# ---------------------------------------------------------------------------
+# Recovery after failure (paginate-telegram-models 4.4)
+# ---------------------------------------------------------------------------
+
+
+def test_forced_refresh_after_recovery_waits_for_a_deliberate_button(tmp_path: Path) -> None:
+    env = build(tmp_path, corrupt_pref=True)
+    before = env.pref_path.read_bytes()
+    _fail(env, "pa")
+    iface = _make_iface(model_registry=env.registry)
+    update, ctx, _ = _make_command_update()
+    ctx.args = ["refresh"]
+    asyncio.run(cmd_models(iface, update, ctx))
+    env.discovery.responses["pa"] = _inventory("pa", pa_models("m1", "m2"))
+    update, ctx, captured = _make_command_update()
+    ctx.args = ["refresh"]
+    asyncio.run(cmd_models(iface, update, ctx))
+    assert env.pref_path.read_bytes() == before and env.registry.view().active_model_id is None
+    select = next(b.callback_data for row in captured["reply_markup"].inline_keyboard for b in row if b.text == "Select: m2")
+    cb_update, _query = _make_callback_update(select)
+
+    asyncio.run(telegram_callbacks.cb_model_select(iface, cb_update, ctx))
+
+    assert env.registry.view().active_model_id == "pa/m2" and b"pa/m2" in env.pref_path.read_bytes()
+
+
+def test_refresh_and_paging_leave_an_admitted_run_on_its_model(tmp_path: Path) -> None:
+    env = build(tmp_path, cache_models=_numbered(25), saved="pa/m03")
+    running = env.registry.admit()
+    _fail(env, "pa")
+
+    _open_then_next(env, ["refresh"])
+
+    assert running.model.id == "pa/m03" and env.registry.view(running).pinned_model == running.model

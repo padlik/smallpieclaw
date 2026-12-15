@@ -29,6 +29,7 @@ SESSION_BUSY_TEXT = "⚠️ Agent is busy. Wait for the current operation to fin
 if TYPE_CHECKING:
     from model_registry import EffortState, ModelRegistry
     from telegram_formatter import CatalogRenderResult
+    from telegram_models_browse import CatalogSnapshot
     from telegram_interface import TelegramInterface
 
     assert TelegramInterface
@@ -135,7 +136,7 @@ async def cmd_help(iface: "TelegramInterface", update: Update, ctx: ContextTypes
         "  /status   — agent status, uptime, token usage\n"
         "  /context  — show estimated input tokens and compaction threshold\n"
         "  /tools    — list available tools\n"
-        "  /models  — list and switch LLM models\n"
+        "  /models  — browse and switch LLM models (/models refresh to refresh now)\n"
         "  /effort  — show or set the active model's reasoning effort (/effort &lt;choice&gt;)\n"
         "  /mode    — set creativity mode (default / planner / explorer / resilient)\n"
         "  /mcp     — manage MCP servers (list / on / off / info)\n"
@@ -1420,42 +1421,48 @@ async def cmd_memory(iface: "TelegramInterface", update: Update, ctx: ContextTyp
         await update.effective_message.reply_text(text[i:i + chunk_size], parse_mode=ParseMode.HTML)
 
 
-async def _render_models_catalog(registry: "ModelRegistry") -> "CatalogRenderResult":
-    """Refresh all providers off the event loop, then render the sanitized view.
+async def _capture_models_catalog(registry: "ModelRegistry", *, refresh: bool) -> "CatalogSnapshot":
+    """Optionally refresh all providers off the event loop, then capture one snapshot.
 
     Neither failure path ever mutates catalog state or fabricates success:
 
     - An exception escaping the registry boundary (not one of its own
       whitelisted codes) is logged at a fixed, safe category only — no
       exception message, type, repr, or traceback — and the last known
-      view is rendered with a visible "refresh failed unexpectedly" notice.
+      view is captured with a visible "refresh failed unexpectedly" notice.
     - A refresh that completed but could not persist
-      (``RefreshReport.persisted is False``) is rendered with a distinct
-      "not persisted" notice. Both cases render the registry's current,
+      (``RefreshReport.persisted is False``) is captured with a distinct
+      "not persisted" notice. Both cases capture the registry's current,
       unchanged `CatalogView` — never a guessed or re-derived one.
     """
-    from telegram_formatter import render_models_catalog
+    from telegram_models_browse import CatalogSnapshot
 
     refresh_failed = False
     refresh_not_saved = False
-    try:
-        report = await asyncio.to_thread(registry.refresh)
-    except Exception:
-        refresh_failed = True
-        logger.warning("model catalog refresh raised an unexpected error; showing the last known catalog")
-    else:
-        if not report.persisted:
-            refresh_not_saved = True
+    if refresh:
+        try:
+            report = await asyncio.to_thread(registry.refresh)
+        except Exception:
+            refresh_failed = True
+            logger.warning("model catalog refresh raised an unexpected error; showing the last known catalog")
+        else:
+            if not report.persisted:
+                refresh_not_saved = True
     view = registry.view()
     # The registry's selection notice is a construction-time constant. Once a successful select
     # has replaced the unusable preference the runtime state is saved-and-active (a failed save
     # changes neither), so only then is the notice stale; the cache notice is never gated.
     resolved = view.active_model_id is not None and view.remembered_model_id == view.active_model_id
-    return render_models_catalog(
+    return CatalogSnapshot(
         view, refresh_failed=refresh_failed, refresh_not_saved=refresh_not_saved,
         cache_notice=registry.cache_notice,
         selection_notice=None if resolved else registry.selection_notice,
     )
+
+
+async def _render_models_catalog(registry: "ModelRegistry", *, refresh: bool = True) -> "CatalogRenderResult":
+    """Capture (refreshing by default) and render page one of the catalog."""
+    return (await _capture_models_catalog(registry, refresh=refresh)).render()
 
 
 async def _render_models_catalog_text(registry: "ModelRegistry") -> str:
@@ -1472,49 +1479,91 @@ def _principal_id(value: object) -> int | None:
 
 def _models_catalog_keyboard(
     iface: "TelegramInterface",
-    registry: "ModelRegistry",
+    snapshot: "CatalogSnapshot",
     result: "CatalogRenderResult",
     *,
     user_id: object,
     chat_id: object,
+    nav_token: str | None = None,
+    page: int = 0,
 ) -> InlineKeyboardMarkup:
-    """Build the `/models` keyboard: Refresh, then one opaque Select control
-    per shown model, bound to `user_id`/`chat_id`.
+    """Build the `/models` keyboard: Refresh, available ``← Previous``/``Next →``
+    controls, then one opaque Select control per visible entry, bound to
+    `user_id`/`chat_id`.
 
-    Fails closed: without a token cache or a valid user and chat id, only the
-    Refresh button is rendered — tokens are never minted for a shared or
-    placeholder principal.
+    Select controls come from the captured snapshot's visible entries, never a
+    second registry lookup. Fails closed: without a token cache or a valid
+    user and chat id, no Select control is minted for a shared or placeholder
+    principal; without browse state no navigation control is offered.
     """
     from telegram_formatter import MODELS_REFRESH_CALLBACK
+    from telegram_models_browse import nav_callback
 
     rows = [[InlineKeyboardButton("🔄 Refresh", callback_data=MODELS_REFRESH_CALLBACK)]]
+    if nav_token is not None:
+        nav_row = []
+        if page > 0:
+            nav_row.append(InlineKeyboardButton("← Previous", callback_data=nav_callback(nav_token, page - 1)))
+        if result.end < len(snapshot.view.models):
+            nav_row.append(InlineKeyboardButton("Next →", callback_data=nav_callback(nav_token, page + 1)))
+        if nav_row:
+            rows.append(nav_row)
     token_cache = getattr(iface, "model_selection_tokens", None)
     user = _principal_id(user_id)
     chat = _principal_id(chat_id)
-    if token_cache is not None and user is not None and chat is not None and result.shown_model_ids:
-        view = registry.view()
-        records_by_id = {record.id: record for record in view.models}
-        for model_id in result.shown_model_ids:
-            record = records_by_id.get(model_id)
-            if record is None:
-                continue
-            callback_data = token_cache.issue(model_id, user_id=user, chat_id=chat)
+    if token_cache is not None and user is not None and chat is not None:
+        for record in snapshot.view.models[result.start:result.end]:
+            callback_data = token_cache.issue(record.id, user_id=user, chat_id=chat)
             label = f"Select: {record.display_name[:40]}"
             rows.append([InlineKeyboardButton(label, callback_data=callback_data)])
     return InlineKeyboardMarkup(rows)
 
 
+def _open_catalog_page_one(
+    iface: "TelegramInterface", snapshot: "CatalogSnapshot", *, user_id: object, chat_id: object,
+) -> tuple["CatalogRenderResult", InlineKeyboardMarkup, str | None]:
+    """Render page one with fresh browse state; returns the unbound browse token too."""
+    from telegram_models_browse import browse_store
+
+    result = snapshot.render()
+    user = _principal_id(user_id)
+    chat = _principal_id(chat_id)
+    token = None
+    if user is not None and chat is not None:
+        token, state = browse_store(iface).open(snapshot, user_id=user, chat_id=chat)
+        state.record_page(0, result)
+    keyboard = _models_catalog_keyboard(iface, snapshot, result, user_id=user_id, chat_id=chat_id, nav_token=token)
+    return result, keyboard, token
+
+
 @_require_auth
 async def cmd_models(iface: "TelegramInterface", update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
-    """Show the provider model catalog with refresh and opaque selection buttons."""
+    """Show the cached provider model catalog with refresh and opaque selection buttons.
+
+    The exact ``refresh`` argument forces a refresh of every configured
+    provider, bypassing the automatic-attempt cooldown. Otherwise providers
+    are refreshed first only when the cached view needs it (empty inventory,
+    or a provider without a recent UTC last success) and the cooldown allows
+    it. Any other argument opens the catalog like plain `/models`.
+    """
+    from telegram_models_browse import browse_store, needs_automatic_refresh, refresh_gate, utc_now
+
     registry = iface.model_registry
-    result = await _render_models_catalog(registry)
-    keyboard = _models_catalog_keyboard(
-        iface, registry, result,
+    now = getattr(iface, "models_utc_now", utc_now)()
+    forced = list(getattr(ctx, "args", None) or []) == ["refresh"]
+    # The gate is reserved synchronously, before the first await, so
+    # overlapping opens cannot both start an automatic attempt.
+    refresh = forced or (needs_automatic_refresh(registry.view(), now) and refresh_gate(iface).try_reserve())
+    snapshot = await _capture_models_catalog(registry, refresh=refresh)
+    result, keyboard, token = _open_catalog_page_one(
+        iface, snapshot,
         user_id=getattr(getattr(update, "effective_user", None), "id", None),
         chat_id=getattr(getattr(update, "effective_chat", None), "id", None),
     )
-    await update.effective_message.reply_text(result.text, parse_mode=ParseMode.HTML, reply_markup=keyboard)
+    sent = await update.effective_message.reply_text(result.text, parse_mode=ParseMode.HTML, reply_markup=keyboard)
+    message_id = _principal_id(getattr(sent, "message_id", None))
+    if token is not None and message_id is not None:
+        browse_store(iface).bind(token, message_id)
 
 
 def _effort_remainder(message: Any) -> str:

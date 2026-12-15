@@ -143,3 +143,36 @@ def test_failed_refresh_does_not_repair_corrupt_preference(tmp_path: Path) -> No
     message = query.edit_message_text.await_args.args[0]
     assert GUIDANCE in message and SECRET not in message
     assert env.pref_path.read_bytes() == before and env.registry.view().active_model_id is None
+
+
+@pytest.mark.parametrize(
+    "args", [["refresh", "now"], ["refresh-all"], ["select", "pa/m2"]], ids=["refresh-now", "refresh-all", "select"],
+)
+def test_near_refresh_arguments_never_select(tmp_path: Path, args: list[str]) -> None:
+    """Only the exact `refresh` argument is special; near misses open like plain `/models`."""
+    env = build(tmp_path, cache_models=pa_models("m1", "m2"))
+    before = (env.registry.view().active_model_id, env.pref_path.exists())
+    iface = _make_iface(model_registry=env.registry)
+    update, ctx, captured = _make_command_update()
+    ctx.args = args
+
+    asyncio.run(cmd_models(iface, update, ctx))
+
+    assert "Showing 1–2 of 2" in captured["text"]
+    assert (env.registry.view().active_model_id, env.pref_path.exists()) == before
+
+
+def test_exact_refresh_argument_bypasses_the_cooldown(tmp_path: Path) -> None:
+    from telegram_models_browse import AutomaticRefreshGate
+
+    env = build(tmp_path, cache_models=pa_models("m1", "m2"))
+    iface = _make_iface(model_registry=env.registry)
+    iface.models_refresh_gate = AutomaticRefreshGate(clock=lambda: 5.0)
+    iface.models_refresh_gate.try_reserve()
+    calls = len(env.discovery.calls)
+    update, ctx, _captured = _make_command_update()
+    ctx.args = ["refresh"]
+
+    asyncio.run(cmd_models(iface, update, ctx))
+
+    assert len(env.discovery.calls) == calls + 1

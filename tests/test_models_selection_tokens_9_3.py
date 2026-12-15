@@ -316,3 +316,92 @@ def test_failed_save_keeps_valid_prior_bytes_and_active_selection_without_succes
     assert world.state() == before
     assert "Switched to" not in message and "✅" not in message
     assert CANARY_KEY not in message and CANARY_URL not in message and "disk full" not in message
+
+
+# ---------------------------------------------------------------------------
+# Selecting from a later page (paginate-telegram-models 3.5)
+# ---------------------------------------------------------------------------
+
+LONG_UPSTREAM = "zz/ünï-模型/" + "y" * 150
+
+
+def later_page_world(tmp_path: Path) -> World:
+    return World(tmp_path, models(*(f"m{i:02d}" for i in range(25))) + (_model(LONG_UPSTREAM, "pa"),))
+
+
+def page_two(world: World) -> object:
+    """Open `/models` and tap ``Next →`` through the real handlers; returns page two's keyboard."""
+    _, keyboard = world.mint()
+    update, query = _make_callback_update(token_for(keyboard, "Next →"))
+    asyncio.run(telegram_callbacks.cb_models_nav(world.iface, update, MagicMock()))
+    return query.edit_message_text.await_args.kwargs["reply_markup"]
+
+
+@pytest.mark.parametrize("label,selector", [("m22", "pa/m22"), ("y" * 20, f"pa/{LONG_UPSTREAM}")], ids=["short", "long"])
+def test_select_from_a_later_page_persists_the_visible_candidate(tmp_path: Path, label: str, selector: str) -> None:
+    world = later_page_world(tmp_path)
+
+    message = world.press(token_for(page_two(world), label))
+
+    assert "Switched to" in message and world.registry.view().active_model_id == selector
+    assert world.pref_bytes() == f'model = "{selector}"\n'.encode()
+
+
+def test_later_page_candidate_removed_from_the_cache_still_selects(tmp_path: Path) -> None:
+    world = later_page_world(tmp_path)
+    token = token_for(page_two(world), "m22")
+    world.drop_from_cache("m00")
+
+    assert "Switched to" in world.press(token) and world.registry.view().active_model_id == "pa/m22"
+
+
+def test_every_later_page_payload_is_opaque_and_short(tmp_path: Path) -> None:
+    world = later_page_world(tmp_path)
+
+    datas = [button.callback_data for row in page_two(world).inline_keyboard for button in row]
+
+    assert all(len(data.encode("utf-8")) <= 64 and data.isascii() and "pa/" not in data for data in datas)
+    assert sum(data.startswith(CALLBACK_PREFIX) for data in datas) == 6
+
+
+@pytest.mark.parametrize("case", ["expired", "unknown"])
+def test_dead_later_page_token_reopens_without_change(tmp_path: Path, case: str) -> None:
+    now = [100.0]
+    world = later_page_world(tmp_path)
+    world.iface.model_selection_tokens = SelectionTokenCache(ttl_seconds=60.0, clock=lambda: now[0])
+    token = token_for(page_two(world), "m22")
+    if case == "expired":
+        now[0] += 60.0
+    else:
+        token = token[:-1] + ("x" if token[-1] != "x" else "y")
+    before = world.state()
+
+    message = world.press(token)
+
+    assert REOPEN in message and "Switched to" not in message and world.state() == before
+
+
+def test_raw_legacy_callback_after_paging_changes_nothing(tmp_path: Path) -> None:
+    world = later_page_world(tmp_path)
+    page_two(world)
+    before = world.state()
+    update, query = _make_callback_update("model:pa/m22")
+
+    asyncio.run(telegram_callbacks.cb_model_switch(world.iface, update, MagicMock()))
+
+    assert REOPEN in query.edit_message_text.await_args.args[0] and world.state() == before
+
+
+def test_later_page_persistence_failure_keeps_the_prior_selection(tmp_path: Path) -> None:
+    world = later_page_world(tmp_path)
+    token = token_for(page_two(world), "m22")
+    before = world.state()
+
+    def fail(_selector: str) -> None:
+        raise OSError("disk full")
+
+    world.preference.write = fail
+
+    message = world.press(token)
+
+    assert "Switched to" not in message and world.state() == before

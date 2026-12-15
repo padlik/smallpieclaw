@@ -684,8 +684,6 @@ def _format_catalog_model_compact(record: "ModelRecord", active_model_id: str | 
     )
 
 
-_SHOWN_PLACEHOLDER = "{SHOWN}"
-
 
 def _catalog_header_lines(
     view: "CatalogView", *, refresh_failed: bool, refresh_not_saved: bool,
@@ -761,11 +759,11 @@ _MODELS_ADVISORY = "(effective metadata, advisory only)"
 _EMPTY_CACHE_GUIDANCE = "No models are cached yet. Tap 🔄 Refresh, then choose one with its button."
 
 
-def _models_header_template(total: int) -> str:
-    """Model-section header: always advisory-labelled; empty cache adds static guidance."""
+def _models_header(total: int, first: int, last: int) -> str:
+    """Model-section header: advisory-labelled; ``Showing X–Y of N`` or empty-cache guidance."""
     if not total:
         return f"<b>Models</b> {_MODELS_ADVISORY} (none discovered)\n{_EMPTY_CACHE_GUIDANCE}"
-    return f"<b>Models</b> {_MODELS_ADVISORY} ({_SHOWN_PLACEHOLDER} shown of {total} total)"
+    return f"<b>Models</b> {_MODELS_ADVISORY} — Showing {first}–{last} of {total}"
 
 
 def _fit_lines(lines: list[str], budget: int) -> list[str]:
@@ -793,6 +791,10 @@ class CatalogRenderResult:
 
     text: str
     shown_model_ids: tuple[str, ...]
+    #: Index of the first rendered entry in ``view.models``.
+    start: int = 0
+    #: One past the last rendered entry; the next page starts here.
+    end: int = 0
 
 
 def format_models_catalog(
@@ -812,10 +814,15 @@ def format_models_catalog(
 
 def render_models_catalog(
     view: "CatalogView", *, refresh_failed: bool = False, refresh_not_saved: bool = False,
-    cache_notice: str | None = None, selection_notice: str | None = None,
+    cache_notice: str | None = None, selection_notice: str | None = None, start: int = 0,
 ) -> CatalogRenderResult:
-    """Render a sanitized `CatalogView` as read-only HTML, and report which
-    model ids were actually displayed (task 8.2 shared seam).
+    """Render one page of a sanitized `CatalogView` as read-only HTML, and
+    report which model ids were actually displayed (task 8.2 shared seam).
+
+    The page begins at entry ``start`` and holds at most 20 complete entries;
+    the result's ``end`` is where the next page begins (advance by the number
+    actually rendered). Room for at least one compact entry is reserved before
+    provider details are fitted, so every nonempty page makes progress.
 
     Only whitelisted `CatalogView`/`ProviderState`/`ModelRecord` fields are
     used — never raw connections, credentials, or provider exception text.
@@ -846,19 +853,22 @@ def render_models_catalog(
     providers_header_worst = _providers_header_worst_case(provider_total)
 
     model_total = len(view.models)
-    candidates = view.models[:_MODELS_DISPLAY_CAP]
-    models_header = _models_header_template(model_total)
-    model_trailer_worst = (
-        f"\n\n…+{model_total} more models available ({model_total} total)" if model_total else ""
-    )
+    start = min(max(start, 0), model_total)
+    candidates = view.models[start:start + _MODELS_DISPLAY_CAP]
+    # Worst-case header: every range number is at most as long as the total.
+    models_header = _models_header(model_total, model_total, model_total)
 
     provider_trailer_worst = (
         f"\n…+{provider_total} more providers not shown ({provider_total} total)" if provider_total else ""
     )
     scaffold = "\n".join(header_lines + ["", providers_header_worst, "", models_header])
-    provider_budget = (
-        TELEGRAM_RENDERED_LIMIT - len(scaffold) - len(provider_trailer_worst) - len(model_trailer_worst)
+    # Reserve room for at least one compact entry before optional provider
+    # details, so every nonempty page makes forward progress.
+    entry_reserve = (
+        len(_COMPACT_LEGEND) + len(_format_catalog_model_compact(candidates[0], view.active_model_id)) + 2
+        if candidates else 0
     )
+    provider_budget = TELEGRAM_RENDERED_LIMIT - len(scaffold) - len(provider_trailer_worst) - entry_reserve
     kept_providers = _fit_lines(provider_lines_all, provider_budget)
     providers_shown = len(kept_providers)
 
@@ -869,11 +879,12 @@ def render_models_catalog(
         prefix_text += f"\n…+{provider_total - providers_shown} more providers not shown ({provider_total} total)"
     prefix_text += "\n"
 
-    model_budget = TELEGRAM_RENDERED_LIMIT - len(prefix_text) - len(models_header) - len(model_trailer_worst)
+    model_budget = TELEGRAM_RENDERED_LIMIT - len(prefix_text) - len(models_header)
 
     verbose_blocks = [_format_catalog_model(record, view.active_model_id) for record in candidates]
     verbose_body = "\n".join(line for block in verbose_blocks for line in block)
-    if (len(verbose_body) if verbose_body else 0) <= model_budget:
+    # The body follows the header after one newline, so it counts too.
+    if (len(verbose_body) + 1 if verbose_body else 0) <= model_budget:
         shown_models = len(candidates)
         body_text = verbose_body
     else:
@@ -885,13 +896,11 @@ def render_models_catalog(
         ]
         body_text = "\n".join(body_lines)
 
-    text = prefix_text + models_header.replace(_SHOWN_PLACEHOLDER, str(shown_models))
+    text = prefix_text + _models_header(model_total, start + 1, start + shown_models)
     if body_text:
         text += "\n" + body_text
-    if model_total > shown_models:
-        text += f"\n\n…+{model_total - shown_models} more models available ({model_total} total)"
     shown_model_ids = tuple(record.id for record in candidates[:shown_models])
-    return CatalogRenderResult(text, shown_model_ids)
+    return CatalogRenderResult(text, shown_model_ids, start, start + shown_models)
 
 
 def _fit_blocks(blocks: list[list[str]], budget: int) -> list[list[str]]:

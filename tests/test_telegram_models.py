@@ -195,7 +195,9 @@ def _make_command_update(user_id: int = 42):
     async def _reply(text, **kwargs):
         captured["text"] = text
         captured["reply_markup"] = kwargs.get("reply_markup")
-        return MagicMock()
+        sent = MagicMock()
+        sent.message_id = 5000
+        return sent
 
     mock_message = MagicMock()
     mock_message.reply_text = AsyncMock(side_effect=_reply)
@@ -216,7 +218,7 @@ def _make_command_update(user_id: int = 42):
     return update, ctx, captured
 
 
-def _make_callback_update(data: str, user_id: int = 42, chat_id: int = 1001):
+def _make_callback_update(data: str, user_id: int = 42, chat_id: int = 1001, message_id: int = 5000):
     query = MagicMock()
     query.data = data
     query.answer = AsyncMock()
@@ -226,6 +228,7 @@ def _make_callback_update(data: str, user_id: int = 42, chat_id: int = 1001):
     query.message = MagicMock()
     query.message.chat = MagicMock()
     query.message.chat.id = chat_id
+    query.message.message_id = message_id
 
     update = MagicMock()
     update.callback_query = query
@@ -247,7 +250,7 @@ def _get_cb_model_select():
 
 def _selection_buttons(markup) -> list[str]:
     """Non-refresh callback_data strings, in render order."""
-    return [b for b in _flatten_buttons(markup) if b != "models_refresh"]
+    return [b for b in _flatten_buttons(markup) if b != "models_refresh" and not b.startswith("modelsnav:")]
 
 
 def _button_callback_data(markup, *, label_contains: str) -> str:
@@ -278,6 +281,16 @@ def _reported_shown_and_total(text: str) -> tuple[int, int]:
     match = _SHOWN_HEADER_RE.search(text)
     assert match, f"expected a '(N shown of M total)' header, found none in: {text[:200]!r}"
     return int(match.group(1)), int(match.group(2))
+
+
+_RANGE_RE = re.compile(r"Showing (\d+)–(\d+) of (\d+)")
+
+
+def _reported_range(text: str) -> tuple[int, int, int]:
+    """Return ``(first, last, total)`` from the page's ``Showing X–Y of N`` line."""
+    match = _RANGE_RE.search(text)
+    assert match, f"expected a 'Showing X–Y of N' range, found none in: {text[:200]!r}"
+    return int(match.group(1)), int(match.group(2)), int(match.group(3))
 
 
 def _complete_entries(text: str, candidate_ids: list[str]) -> list[str]:
@@ -436,7 +449,7 @@ class TestRegistryBackedCatalog:
 
         assert expected in captured["text"]
 
-    def test_entry_count_is_capped_near_twenty_with_overflow_noted(self, tmp_path: Path):
+    def test_entry_count_is_capped_at_twenty_with_the_range_shown(self, tmp_path: Path):
         p = _provider_config("p")
         models = tuple(_model(f"model-{i:02d}", "p", context_tokens=100) for i in range(25))
         registry, _, discovery = _make_registry(tmp_path, (p,))
@@ -449,12 +462,9 @@ class TestRegistryBackedCatalog:
         text = captured["text"]
         shown = sum(1 for i in range(25) if f"p/model-{i:02d}" in text)
         assert shown == 20, "exactly ~20 ordinary entries must render, not fewer"
-        assert "25" in text, "the real total must still be visible even when the list is capped"
-        assert any(word in text for word in ("more", "overflow", "+5")), (
-            "an explicit overflow note must accompany the cap"
-        )
+        assert _reported_range(text) == (1, 20, 25), "the range and real total must accompany the cap"
 
-    def test_no_generic_pagination_buttons_appear(self, tmp_path: Path):
+    def test_first_page_offers_next_without_previous(self, tmp_path: Path):
         p = _provider_config("p")
         models = tuple(_model(f"model-{i:02d}", "p", context_tokens=100) for i in range(25))
         registry, _, discovery = _make_registry(tmp_path, (p,))
@@ -464,10 +474,8 @@ class TestRegistryBackedCatalog:
         update, ctx, captured = _make_command_update()
         asyncio.run(cmd_models(iface, update, ctx))
 
-        buttons = _flatten_buttons(captured["reply_markup"])
-        assert not any("page" in (b or "").lower() for b in buttons)
-        assert "models_refresh" in buttons
-        assert all(b == "models_refresh" or b.startswith("modelsel:") for b in buttons)
+        labels = [btn.text for row in captured["reply_markup"].inline_keyboard for btn in row]
+        assert "Next →" in labels and "← Previous" not in labels and "🔄 Refresh" in labels
 
     def test_selection_buttons_reject_legacy_callback_shape_and_leak_no_canonical_id(self, tmp_path: Path):
         """Selection controls (task 8.2) must never reuse the legacy `model:<name>`
@@ -867,15 +875,10 @@ class TestCompleteEntriesUnderMessageLimit:
 
         candidate_ids = [f"p/model-{i:02d}" for i in range(25)]
         complete = _complete_entries(text, candidate_ids)
-        reported_shown, reported_total = _reported_shown_and_total(text)
+        first, last, reported_total = _reported_range(text)
 
-        assert reported_total == 25
-        assert reported_shown == 20, "ordinary fully-populated entries must actually reach the ~20 cap"
-        assert len(complete) == reported_shown, (
-            "the header's shown count must match the number of ACTUALLY complete entries, "
-            f"not a pre-truncation estimate: header said {reported_shown}, found {len(complete)} complete"
-        )
-        assert str(25 - reported_shown) in text, "the explicit remainder count must be visible"
+        assert (first, last, reported_total) == (1, 20, 25), "ordinary entries must actually reach the 20 cap"
+        assert complete == candidate_ids[:20], "the range must match the ACTUALLY complete entries"
 
     def test_aggregate_pressure_multiple_providers_long_identifiers_no_partial_entries(self, tmp_path: Path):
         providers = tuple(_provider_config(f"prov{n}") for n in range(3))
@@ -908,15 +911,13 @@ class TestCompleteEntriesUnderMessageLimit:
             for i in range(10)
         ]
         complete = _complete_entries(text, candidate_ids)
-        reported_shown, reported_total = _reported_shown_and_total(text)
+        first, last, reported_total = _reported_range(text)
 
-        assert reported_total == 30
+        assert (first, reported_total) == (1, 30)
         assert len(complete) >= 1, "at least one fully complete entry must survive the pressure case"
-        assert len(complete) == reported_shown, (
-            "with long labels the layout may truthfully show fewer than 20, but the header "
-            f"count must match reality: header said {reported_shown}, found {len(complete)} complete"
+        assert complete == candidate_ids[:last], (
+            "with long labels the layout may truthfully show fewer than 20, but the range must match reality"
         )
-        assert str(30 - reported_shown) in text, "the explicit remainder must reflect the real shown count"
 
 
 class TestProviderSectionBudgeted:
@@ -1302,3 +1303,655 @@ class TestModelSelectionCallback:
         for cb in selection:
             assert cb.startswith("modelsel:")
         assert "models_refresh" in _flatten_buttons(markup)
+
+
+# ---------------------------------------------------------------------------
+# Cache-aware open (paginate-telegram-models 2.1)
+# ---------------------------------------------------------------------------
+
+from datetime import datetime, timedelta, timezone  # noqa: E402
+
+OPEN_NOW = datetime(2026, 12, 15, 12, 0, 0, tzinfo=timezone.utc)
+
+
+def _iso(moment: datetime) -> str:
+    return moment.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _seeded(tmp_path: Path, ages: dict, *, models: bool = True):
+    """Registry whose cache records each provider's last success ``ages[pid]`` before OPEN_NOW."""
+    connections = tuple(_provider_config(pid) for pid in ages)
+    states = tuple(
+        ProviderState(pid, "openai", _iso(OPEN_NOW - age), "fresh") for pid, age in ages.items() if age is not None
+    )
+    records = tuple(_model("m1", pid) for pid, age in ages.items() if age is not None) if models else ()
+    registry, stores, discovery = _make_registry(
+        tmp_path, connections, seed_document=CatalogDocument(1, 1, states, records),
+    )
+    for pid in ages:
+        discovery.responses[pid] = _inventory(pid, (_model("m1", pid),), last_success_at=_iso(OPEN_NOW))
+    return registry, stores, discovery
+
+
+def _open(registry, *, now: datetime = OPEN_NOW, iface=None):
+    iface = iface or _make_iface(model_registry=registry)
+    iface.models_utc_now = lambda: now
+    update, ctx, captured = _make_command_update()
+    asyncio.run(cmd_models(iface, update, ctx))
+    return iface, captured
+
+
+class TestCacheAwareOpen:
+    """Plain `/models` refreshes only when the cache is empty or a provider is too old."""
+
+    def test_fresh_providers_open_without_discovery(self, tmp_path: Path):
+        registry, _, discovery = _seeded(tmp_path, {"pa": timedelta(hours=1), "pb": timedelta(hours=2)})
+
+        _open(registry)
+
+        assert discovery.calls == []
+
+    def test_exactly_twenty_four_hours_does_not_qualify(self, tmp_path: Path):
+        registry, _, discovery = _seeded(tmp_path, {"pa": timedelta(hours=24), "pb": timedelta(hours=1)})
+
+        _open(registry)
+
+        assert discovery.calls == []
+
+    def test_just_over_twenty_four_hours_refreshes_every_provider_once(self, tmp_path: Path):
+        registry, _, discovery = _seeded(tmp_path, {"pa": timedelta(hours=24, seconds=1), "pb": timedelta(hours=1)})
+
+        _open(registry)
+
+        assert sorted(c.provider_id for c in discovery.calls) == ["pa", "pb"]
+
+    def test_provider_without_a_last_success_refreshes_every_provider(self, tmp_path: Path):
+        registry, _, discovery = _seeded(tmp_path, {"pa": timedelta(hours=1), "pb": None})
+
+        _open(registry)
+
+        assert sorted(c.provider_id for c in discovery.calls) == ["pa", "pb"]
+
+    def test_empty_inventory_refreshes_despite_recent_successes(self, tmp_path: Path):
+        registry, _, discovery = _seeded(tmp_path, {"pa": timedelta(hours=1), "pb": timedelta(hours=1)}, models=False)
+
+        _open(registry)
+
+        assert sorted(c.provider_id for c in discovery.calls) == ["pa", "pb"]
+
+    def test_no_configured_providers_skips_discovery_and_shows_guidance(self, tmp_path: Path):
+        registry, stores, discovery = _make_registry(tmp_path, ())
+        before = stores.snapshot()
+
+        _, captured = _open(registry)
+
+        assert stores.snapshot() == before
+        assert "No models are cached yet" in captured["text"]
+
+    def test_a_later_failure_keeps_the_earlier_last_success(self, tmp_path: Path):
+        registry, _, discovery = _seeded(tmp_path, {"pa": timedelta(hours=30)})
+        discovery.responses["pa"] = RuntimeError("down")
+
+        _open(registry)
+
+        (state,) = registry.view().providers
+        assert state.last_success_at == _iso(OPEN_NOW - timedelta(hours=30)) and len(discovery.calls) == 1
+
+
+@pytest.mark.parametrize("stamp", [None, "not-a-time", "2026-12-15T11:00:00"])
+def test_unusable_timestamp_needs_automatic_refresh(stamp):
+    from model_registry import CatalogView
+    from telegram_models_browse import needs_automatic_refresh
+
+    providers = (
+        ProviderState("pa", "openai", _iso(OPEN_NOW - timedelta(hours=1)), "fresh"),
+        ProviderState("pb", "openai", stamp, "fresh"),
+    )
+    view = CatalogView(1, None, None, "no_selection", providers, (_model("m1", "pa"),))
+
+    assert needs_automatic_refresh(view, OPEN_NOW) is True
+
+
+# ---------------------------------------------------------------------------
+# Automatic-attempt cooldown (paginate-telegram-models 2.3)
+# ---------------------------------------------------------------------------
+
+
+class _Clock:
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def _gated_iface(registry, clock: _Clock):
+    from telegram_models_browse import AutomaticRefreshGate
+
+    iface = _make_iface(model_registry=registry)
+    iface.models_refresh_gate = AutomaticRefreshGate(clock=clock)
+    return iface
+
+
+def _attempts(discovery) -> int:
+    return sum(1 for call in discovery.calls if call.provider_id == "pa")
+
+
+def _empty_after(kind: str, tmp_path: Path):
+    """A never-succeeded catalog whose automatic attempt fails, partly fails, or succeeds empty."""
+    registry, stores, discovery = _make_registry(tmp_path, (_provider_config("pa"), _provider_config("pb")))
+    failure = RuntimeError("down")
+    discovery.responses["pa"] = failure if kind in ("failed", "partial") else _inventory("pa")
+    discovery.responses["pb"] = failure if kind == "failed" else _inventory("pb")
+    return registry, discovery
+
+
+class TestAutomaticAttemptCooldown:
+
+    @pytest.mark.parametrize("kind", ["failed", "partial", "empty"])
+    def test_reopening_within_sixty_seconds_makes_no_new_attempt(self, tmp_path: Path, kind: str):
+        registry, discovery = _empty_after(kind, tmp_path)
+        clock = _Clock()
+        iface = _gated_iface(registry, clock)
+        _open(registry, iface=iface)
+        clock.now += 59.999
+
+        _, captured = _open(registry, iface=iface)
+
+        assert _attempts(discovery) == 1
+        assert "No models are cached yet" in captured["text"]
+
+    @pytest.mark.parametrize("kind", ["failed", "partial", "empty"])
+    def test_another_user_reopening_within_sixty_seconds_makes_no_new_attempt(self, tmp_path: Path, kind: str):
+        registry, discovery = _empty_after(kind, tmp_path)
+        clock = _Clock()
+        iface = _gated_iface(registry, clock)
+        iface.allowed_ids = {42, 43}
+        _open(registry, iface=iface)
+        clock.now += 30
+        update, ctx, _captured = _make_command_update(user_id=43)
+        iface.models_utc_now = lambda: OPEN_NOW
+
+        asyncio.run(cmd_models(iface, update, ctx))
+
+        assert _attempts(discovery) == 1
+
+    @pytest.mark.parametrize("kind", ["failed", "partial", "empty"])
+    def test_exactly_sixty_seconds_later_one_new_attempt_runs(self, tmp_path: Path, kind: str):
+        registry, discovery = _empty_after(kind, tmp_path)
+        clock = _Clock()
+        iface = _gated_iface(registry, clock)
+        _open(registry, iface=iface)
+        clock.now += 60
+
+        _open(registry, iface=iface)
+
+        assert _attempts(discovery) == 2
+
+    def test_overlapping_opens_make_one_attempt(self, tmp_path: Path):
+        registry, discovery = _empty_after("failed", tmp_path)
+        iface = _gated_iface(registry, _Clock())
+        iface.models_utc_now = lambda: OPEN_NOW
+        first, ctx, _ = _make_command_update()
+        second, _, _ = _make_command_update()
+
+        async def both() -> None:
+            await asyncio.gather(cmd_models(iface, first, ctx), cmd_models(iface, second, ctx))
+
+        asyncio.run(both())
+
+        assert _attempts(discovery) == 1
+
+
+# ---------------------------------------------------------------------------
+# Browse state (paginate-telegram-models 3.1)
+# ---------------------------------------------------------------------------
+
+
+def _browse_catalog(tmp_path: Path, count: int = 45):
+    registry, stores, discovery = _make_registry(tmp_path, (_provider_config("p"),))
+    discovery.responses["p"] = _inventory("p", tuple(_model(f"m{i:02d}", "p") for i in range(count)))
+    return registry, stores, discovery
+
+
+def _nav(iface, data: str, **scope):
+    import telegram_callbacks
+
+    update, query = _make_callback_update(data, **scope)
+    asyncio.run(telegram_callbacks.cb_models_nav(iface, update, MagicMock()))
+    return query
+
+
+def _alert_text(query) -> str:
+    call = query.answer.await_args
+    return (call.args[0] if call.args else call.kwargs.get("text")) or ""
+
+
+class TestBrowseStateRejection:
+
+    def test_navigation_callback_is_opaque_and_short(self, tmp_path: Path):
+        registry, _, _ = _browse_catalog(tmp_path)
+        iface = _make_iface(model_registry=registry)
+
+        _, markup = _mint_via_cmd_models(iface)
+
+        data = _button_callback_data(markup, label_contains="Next →")
+        assert len(data.encode("utf-8")) <= 64 and "p/m" not in data
+
+    @pytest.mark.parametrize("scope", [{"user_id": 43}, {"chat_id": 1002}, {"message_id": 5001}])
+    def test_foreign_navigation_neither_edits_nor_selects(self, tmp_path: Path, scope: dict):
+        registry, stores, _ = _browse_catalog(tmp_path)
+        iface = _make_iface(model_registry=registry)
+        iface.allowed_ids = {42, 43}
+        _, markup = _mint_via_cmd_models(iface)
+        before = stores.snapshot(), registry.view().active_model_id
+
+        query = _nav(iface, _button_callback_data(markup, label_contains="Next →"), **scope)
+
+        query.edit_message_text.assert_not_awaited()
+        assert (stores.snapshot(), registry.view().active_model_id) == before
+
+    def test_foreign_navigation_leaves_the_owners_view_usable(self, tmp_path: Path):
+        registry, _, _ = _browse_catalog(tmp_path)
+        iface = _make_iface(model_registry=registry)
+        iface.allowed_ids = {42, 43}
+        _, markup = _mint_via_cmd_models(iface)
+        data = _button_callback_data(markup, label_contains="Next →")
+        _nav(iface, data, user_id=43)
+
+        query = _nav(iface, data)
+
+        assert "Showing 21–" in query.edit_message_text.await_args.args[0]
+
+    def test_unknown_navigation_asks_to_reopen_without_editing(self, tmp_path: Path):
+        registry, _, _ = _browse_catalog(tmp_path)
+        iface = _make_iface(model_registry=registry)
+
+        query = _nav(iface, "modelsnav:AAAAAAAAAAAAAAAAAAAAAA:1")
+
+        query.edit_message_text.assert_not_awaited()
+        assert "/models" in _alert_text(query)
+
+    def test_expired_navigation_asks_to_reopen_without_editing(self, tmp_path: Path):
+        from telegram_models_browse import BrowseStore
+
+        registry, _, _ = _browse_catalog(tmp_path)
+        iface = _make_iface(model_registry=registry)
+        clock = _Clock()
+        iface.models_browse = BrowseStore(clock=clock)
+        _, markup = _mint_via_cmd_models(iface)
+        clock.now += iface.models_browse.ttl_seconds
+
+        query = _nav(iface, _button_callback_data(markup, label_contains="Next →"))
+
+        query.edit_message_text.assert_not_awaited()
+        assert "/models" in _alert_text(query)
+
+    def test_browse_state_is_bounded(self, tmp_path: Path):
+        from telegram_models_browse import BrowseStore
+
+        registry, _, _ = _browse_catalog(tmp_path)
+        iface = _make_iface(model_registry=registry)
+        iface.models_browse = BrowseStore(max_entries=2)
+        _, oldest = _mint_via_cmd_models(iface)
+        _mint_via_cmd_models(iface)
+        _mint_via_cmd_models(iface)
+
+        query = _nav(iface, _button_callback_data(oldest, label_contains="Next →"))
+
+        query.edit_message_text.assert_not_awaited()
+
+
+# ---------------------------------------------------------------------------
+# Walking pages (paginate-telegram-models 3.3)
+# ---------------------------------------------------------------------------
+
+
+def _labels(markup) -> list[str]:
+    return [btn.text for row in markup.inline_keyboard for btn in row]
+
+
+def _walk_catalog(iface, markup, label: str, steps: int):
+    """Tap ``label`` ``steps`` times; returns (text, markup, query) of each landed page."""
+    pages = []
+    for _ in range(steps):
+        query = _nav(iface, _button_callback_data(markup, label_contains=label))
+        text = query.edit_message_text.await_args.args[0]
+        markup = query.edit_message_text.await_args.kwargs["reply_markup"]
+        pages.append((text, markup, query))
+    return pages
+
+
+class TestWalkingPages:
+
+    def test_next_walks_first_middle_last_with_available_controls(self, tmp_path: Path):
+        registry, _, _ = _browse_catalog(tmp_path, count=45)
+        iface = _make_iface(model_registry=registry)
+        _, markup = _mint_via_cmd_models(iface)
+
+        pages = _walk_catalog(iface, markup, "Next →", 2)
+
+        assert [_reported_range(text) for text, _, _ in pages] == [(21, 40, 45), (41, 45, 45)]
+        assert "← Previous" in _labels(pages[0][1]) and "Next →" in _labels(pages[0][1])
+        assert "← Previous" in _labels(pages[1][1]) and "Next →" not in _labels(pages[1][1])
+
+    def test_previous_restores_the_earlier_pages(self, tmp_path: Path):
+        registry, _, _ = _browse_catalog(tmp_path, count=45)
+        iface = _make_iface(model_registry=registry)
+        first_text, markup = _mint_via_cmd_models(iface)
+        forward = _walk_catalog(iface, markup, "Next →", 2)
+
+        back = _walk_catalog(iface, forward[-1][1], "← Previous", 2)
+
+        assert [text for text, _, _ in back] == [forward[0][0], first_text]
+        assert "← Previous" not in _labels(back[-1][1])
+
+    def test_navigation_acknowledges_and_edits_the_same_message(self, tmp_path: Path):
+        registry, _, _ = _browse_catalog(tmp_path)
+        iface = _make_iface(model_registry=registry)
+        _, markup = _mint_via_cmd_models(iface)
+
+        ((_, _, query),) = _walk_catalog(iface, markup, "Next →", 1)
+
+        query.answer.assert_awaited()
+        query.edit_message_text.assert_awaited_once()
+
+    def test_select_buttons_cover_only_the_visible_page(self, tmp_path: Path):
+        registry, _, _ = _browse_catalog(tmp_path, count=45)
+        iface = _make_iface(model_registry=registry)
+        _, markup = _mint_via_cmd_models(iface)
+
+        ((_, page_two, _),) = _walk_catalog(iface, markup, "Next →", 1)
+
+        assert [label for label in _labels(page_two) if label.startswith("Select: ")] == [
+            f"Select: m{i:02d}" for i in range(20, 40)
+        ]
+
+    def test_inventory_change_mid_walk_keeps_the_captured_snapshot(self, tmp_path: Path):
+        registry, _, discovery = _browse_catalog(tmp_path, count=45)
+        iface = _make_iface(model_registry=registry)
+        _, markup = _mint_via_cmd_models(iface)
+        discovery.responses["p"] = _inventory("p", (_model("only", "p"),))
+        registry.refresh()
+
+        pages = _walk_catalog(iface, markup, "Next →", 2)
+
+        assert [_reported_range(text) for text, _, _ in pages] == [(21, 40, 45), (41, 45, 45)]
+        assert "Select: m44" in _labels(pages[-1][1]) and "p/only" not in pages[-1][0]
+
+    @pytest.mark.parametrize("label,steps", [("Next →", 2), ("← Previous", 1)])
+    def test_navigation_never_contacts_providers_or_changes_selection(self, tmp_path: Path, label: str, steps: int):
+        from models_dev_cache import ModelsDevCache
+        from models_dev_catalog import ModelsDevCatalog
+        from models_dev_fetch import FetchResult
+
+        public_fetches: list[object] = []
+
+        def fetch(previous):
+            public_fetches.append(previous)
+            return FetchResult("failed", None, None)
+
+        stores = ModelStores.at(tmp_path)
+        discovery = FakeDiscovery()
+        discovery.responses["p"] = _inventory("p", tuple(_model(f"m{i:02d}", "p") for i in range(45)))
+        public = ModelsDevCatalog(ModelsDevCache(tmp_path / "models-dev.json"), fetch=fetch)
+        registry = stores.registry({"p": _provider_config("p")}, discovery, _resolve, public_catalog=public)
+        iface = _make_iface(model_registry=registry)
+        _, markup = _mint_via_cmd_models(iface)
+        if label == "← Previous":
+            markup = _walk_catalog(iface, markup, "Next →", 1)[0][1]
+        counts = (len(discovery.calls), len(public_fetches))
+        before = (stores.snapshot(), registry.view().active_model_id)
+
+        _walk_catalog(iface, markup, label, steps)
+
+        assert (len(discovery.calls), len(public_fetches)) == counts and counts[1] >= 1
+        assert (stores.snapshot(), registry.view().active_model_id) == before
+
+
+# ---------------------------------------------------------------------------
+# Manual refresh (paginate-telegram-models 4.1)
+# ---------------------------------------------------------------------------
+
+
+def _fresh_browse(tmp_path: Path, count: int = 45):
+    """A fresh 45-candidate cache (no automatic refresh needed) with a cooling-down gate."""
+    connections = (_provider_config("p"),)
+    state = ProviderState("p", "openai", _iso(OPEN_NOW - timedelta(hours=1)), "fresh")
+    records = tuple(_model(f"m{i:02d}", "p") for i in range(count))
+    registry, stores, discovery = _make_registry(
+        tmp_path, connections, seed_document=CatalogDocument(1, 1, (state,), records),
+    )
+    discovery.responses["p"] = _inventory("p", records + (_model("new", "p"),), last_success_at=_iso(OPEN_NOW))
+    iface = _gated_iface(registry, _Clock())
+    iface.models_refresh_gate.try_reserve()  # an automatic attempt just started: cooldown in effect
+    iface.models_utc_now = lambda: OPEN_NOW
+    return registry, stores, discovery, iface
+
+
+def _command(iface, args: list[str]):
+    update, ctx, captured = _make_command_update()
+    ctx.args = args
+    asyncio.run(cmd_models(iface, update, ctx))
+    return captured
+
+
+class TestManualRefresh:
+
+    def test_exact_refresh_argument_forces_discovery_on_fresh_inventory(self, tmp_path: Path):
+        registry, _, discovery, iface = _fresh_browse(tmp_path)
+
+        captured = _command(iface, ["refresh"])
+
+        assert len(discovery.calls) == 1
+        assert _reported_range(captured["text"]) == (1, 20, 46)
+
+    @pytest.mark.parametrize("args", [["refresh", "now"], ["refresh-all"], ["select", "p/m30"], ["REFRESH"]])
+    def test_other_arguments_open_like_plain_models(self, tmp_path: Path, args: list[str]):
+        registry, stores, discovery, iface = _fresh_browse(tmp_path)
+        plain = _command(iface, [])["text"]
+        before = (stores.snapshot(), registry.view().active_model_id)
+
+        captured = _command(iface, args)
+
+        assert discovery.calls == [] and captured["text"] == plain
+        assert (stores.snapshot(), registry.view().active_model_id) == before
+
+    def test_refresh_button_from_a_later_page_forces_discovery_and_returns_to_page_one(self, tmp_path: Path):
+        import telegram_callbacks
+
+        registry, _, discovery, iface = _fresh_browse(tmp_path)
+        _, markup = _mint_via_cmd_models(iface)
+        later = _walk_catalog(iface, markup, "Next →", 1)[0][1]
+        update, query = _make_callback_update("models_refresh")
+
+        asyncio.run(telegram_callbacks.cb_models_refresh(iface, update, MagicMock()))
+
+        assert len(discovery.calls) == 1
+        assert later is not None and _reported_range(query.edit_message_text.await_args.args[0]) == (1, 20, 46)
+
+    def test_refresh_replaces_the_messages_browse_state(self, tmp_path: Path):
+        import telegram_callbacks
+
+        registry, _, _, iface = _fresh_browse(tmp_path)
+        _, markup = _mint_via_cmd_models(iface)
+        old_next = _button_callback_data(markup, label_contains="Next →")
+        update, query = _make_callback_update("models_refresh")
+        asyncio.run(telegram_callbacks.cb_models_refresh(iface, update, MagicMock()))
+        new_next = _button_callback_data(query.edit_message_text.await_args.kwargs["reply_markup"], label_contains="Next →")
+
+        stale, fresh = _nav(iface, old_next), _nav(iface, new_next)
+
+        stale.edit_message_text.assert_not_awaited()
+        assert _reported_range(fresh.edit_message_text.await_args.args[0]) == (21, 40, 46)
+
+    def test_refresh_keeps_already_issued_select_tokens(self, tmp_path: Path):
+        import telegram_callbacks
+
+        registry, _, _, iface = _fresh_browse(tmp_path)
+        _, markup = _mint_via_cmd_models(iface)
+        select = _button_callback_data(markup, label_contains="Select: m05")
+        update, _query = _make_callback_update("models_refresh")
+        asyncio.run(telegram_callbacks.cb_models_refresh(iface, update, MagicMock()))
+        update, query = _make_callback_update(select)
+
+        asyncio.run(telegram_callbacks.cb_model_select(iface, update, MagicMock()))
+
+        assert registry.view().active_model_id == "p/m05"
+
+
+@pytest.mark.parametrize(
+    "data",
+    ["modelsnav:AAAAAAAAAAAAAAAAAAAAAA:²", "modelsnav:AAAAAAAAAAAAAAAAAAAAAA:\ud800", "modelsnav:AAAA\ud800:1", "modelsnav:AAAAAAAAAAAAAAAAAAAAAA:١"],
+    ids=["superscript", "surrogate-page", "surrogate-token", "arabic-digit"],
+)
+def test_malformed_navigation_callback_is_rejected_without_editing(tmp_path: Path, data: str):
+    registry, _, _ = _browse_catalog(tmp_path)
+    iface = _make_iface(model_registry=registry)
+    _mint_via_cmd_models(iface)
+
+    query = _nav(iface, data)
+
+    query.edit_message_text.assert_not_awaited()
+    assert "/models" in _alert_text(query)
+
+
+# ---------------------------------------------------------------------------
+# Same-message coordination and the page newline budget (panel fixes)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("name_len", range(155, 165))
+def test_later_verbose_page_counts_the_body_newline_in_the_limit(name_len: int):
+    from model_registry import CatalogView
+    from telegram_formatter import render_models_catalog
+
+    names = {20: "x" * name_len}
+    records = tuple(_model(f"m{i:02d}", "p", display_name=names.get(i, "x" * 159)) for i in range(29))
+    view = CatalogView(
+        1, None, None, "none", (ProviderState("p", "openai", "2026-10-01T12:00:00Z", "fresh"),), records,
+    )
+
+    result = render_models_catalog(view, start=20)
+
+    assert len(result.text) <= 4096
+    assert result.start == 20 and result.end > 20
+
+
+class _BlockingDiscovery(FakeDiscovery):
+    """Discovery double whose next fetch parks until the test releases it."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        import threading
+
+        self.entered = threading.Event()
+        self.release = threading.Event()
+        self.block = False
+
+    def fetch(self, connection):
+        if self.block:
+            self.entered.set()
+            assert self.release.wait(5)
+        return super().fetch(connection)
+
+
+async def _yield_once() -> None:
+    """Give other ready tasks one scheduler turn (no timer involved)."""
+    turn = asyncio.get_running_loop().create_future()
+    asyncio.get_running_loop().call_soon(turn.set_result, None)
+    await turn
+
+
+class TestSameMessageCoordination:
+
+    def test_stale_navigation_cannot_overwrite_a_refresh_in_progress(self, tmp_path: Path):
+        import telegram_callbacks
+
+        registry, _, _, iface = _fresh_browse(tmp_path)
+        _, markup = _mint_via_cmd_models(iface)
+        old_next = _button_callback_data(markup, label_contains="Next →")
+        refresh_update, refresh_query = _make_callback_update("models_refresh")
+        nav_update, nav_query = _make_callback_update(old_next)
+
+        async def scenario():
+            editing, finish = asyncio.Event(), asyncio.Event()
+
+            async def slow_edit(*_args, **_kwargs):
+                editing.set()
+                await finish.wait()
+
+            refresh_query.edit_message_text = AsyncMock(side_effect=slow_edit)
+            refresh = asyncio.create_task(telegram_callbacks.cb_models_refresh(iface, refresh_update, MagicMock()))
+            await editing.wait()
+            nav = asyncio.create_task(telegram_callbacks.cb_models_nav(iface, nav_update, MagicMock()))
+            for _ in range(5):
+                await _yield_once()  # let navigation reach the coordination point
+            finish.set()
+            await asyncio.gather(refresh, nav)
+
+        asyncio.run(scenario())
+
+        nav_query.edit_message_text.assert_not_awaited()
+        assert "/models" in _alert_text(nav_query)
+
+    def test_earlier_refresh_cannot_overwrite_a_later_selection_on_the_same_message(self, tmp_path: Path):
+        import telegram_callbacks
+
+        connections = (_provider_config("p"),)
+        state = ProviderState("p", "openai", _iso(OPEN_NOW - timedelta(hours=1)), "fresh")
+        records = tuple(_model(f"m{i:02d}", "p") for i in range(45))
+        stores = ModelStores.at(tmp_path)
+        stores.cache.write(CatalogDocument(1, 1, (state,), records))
+        discovery = _BlockingDiscovery()
+        discovery.responses["p"] = _inventory("p", records, last_success_at=_iso(OPEN_NOW))
+        registry = stores.registry({c.name: c for c in connections}, discovery, _resolve)
+        iface = _gated_iface(registry, _Clock())
+        iface.models_utc_now = lambda: OPEN_NOW
+        _, markup = _mint_via_cmd_models(iface)
+        select = _button_callback_data(markup, label_contains="Select: m05")
+        refresh_update, refresh_query = _make_callback_update("models_refresh")
+        select_update, select_query = _make_callback_update(select)
+        discovery.block = True
+
+        async def scenario():
+            refresh = asyncio.create_task(telegram_callbacks.cb_models_refresh(iface, refresh_update, MagicMock()))
+            assert await asyncio.to_thread(discovery.entered.wait, 5)
+            await telegram_callbacks.cb_model_select(iface, select_update, MagicMock())
+            discovery.release.set()
+            await refresh
+
+        asyncio.run(scenario())
+
+        assert registry.view().active_model_id == "p/m05"
+        assert "Switched to" in select_query.edit_message_text.await_args.args[0]
+        refresh_query.edit_message_text.assert_not_awaited()
+
+    def test_refresh_tapped_first_but_delayed_in_ack_cannot_overwrite_a_later_selection(self, tmp_path: Path):
+        import telegram_callbacks
+
+        registry, _, discovery, iface = _fresh_browse(tmp_path)
+        _, markup = _mint_via_cmd_models(iface)
+        select = _button_callback_data(markup, label_contains="Select: m05")
+        refresh_update, refresh_query = _make_callback_update("models_refresh")
+        select_update, select_query = _make_callback_update(select)
+
+        async def scenario():
+            acking, release = asyncio.Event(), asyncio.Event()
+
+            async def slow_ack(*_args, **_kwargs):
+                acking.set()
+                await release.wait()
+
+            refresh_query.answer = AsyncMock(side_effect=slow_ack)
+            refresh = asyncio.create_task(telegram_callbacks.cb_models_refresh(iface, refresh_update, MagicMock()))
+            await acking.wait()
+            await telegram_callbacks.cb_model_select(iface, select_update, MagicMock())
+            release.set()
+            await refresh
+
+        asyncio.run(scenario())
+
+        assert registry.view().active_model_id == "p/m05"
+        assert "Switched to" in select_query.edit_message_text.await_args.args[0]
+        refresh_query.edit_message_text.assert_not_awaited()
