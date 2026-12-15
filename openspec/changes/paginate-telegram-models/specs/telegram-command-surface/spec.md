@@ -21,7 +21,7 @@ Authorized `/models` SHALL page through all cached candidates in place and selec
 - **THEN** the message shows only the first page's complete candidate entries, provider freshness, and the active selection marked saved or automatic
 - **AND** the message shows the displayed range and total as `Showing X–Y of N`
 - **AND** navigation controls offer only available directions, so the first page carries no `← Previous`
-- **AND** each page shows per-provider fresh/stale status and the saved or unsaved automatic active choice even when uncached
+- **AND** each page shows the saved or unsaved automatic active choice even when uncached, and shows per-provider fresh/stale status for the provider rows that fit; if any provider rows are omitted to fit the message budget, the page reports how many were omitted
 - **AND** capabilities and limits SHALL be labelled advisory, not budgets or a callability promise
 - **AND** no general pagination framework is introduced
 
