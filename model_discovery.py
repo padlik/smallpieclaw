@@ -11,6 +11,8 @@ from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 
+import agent_logging
+
 from model_registry import ModelMetadata, ModelRecord
 from model_settings import ModelSettingsError, _identity, _provider_id, _safe_string
 
@@ -27,12 +29,46 @@ _DISCOVERY_BUDGET_S = 120  # cooperative per-connection elapsed budget (not a ha
 
 
 class ModelDiscoveryError(RuntimeError):
-    """Safe discovery failure exposing only a stable error code."""
+    """Safe discovery failure exposing a stable error code and safe facts.
 
-    def __init__(self, code: str) -> None:
+    ``http_status`` is the provider's HTTP status when a response was received;
+    ``cause`` is the class name of the converted exception. Neither the
+    exception message nor the request URL is retained.
+    """
+
+    def __init__(
+        self, code: str, *, http_status: int | None = None, cause: str | None = None,
+    ) -> None:
         """Initialize without retaining an HTTP exception or sensitive URL."""
         self.code = code
+        self.http_status = http_status
+        self.cause = cause
         super().__init__(f"model discovery {code.replace('_', ' ')}")
+
+
+def _request_failed(provider_id: str, exc: BaseException) -> ModelDiscoveryError:
+    """Log the cause of a failed provider request and return the safe error.
+
+    The WARNING carries ``provider``, ``error_type``, ``http_status`` and the
+    standard reason phrase for that status (when a response was received)
+    and ``cause`` — never the exception message, server text or the URL.
+    """
+    status = getattr(getattr(exc, "response", None), "status_code", None)
+    http_status = status if isinstance(status, int) and not isinstance(status, bool) else None
+    cause = type(exc).__name__
+    fields: dict[str, Any] = {"provider": provider_id, "cause": cause}
+    if http_status is not None:
+        reason = httpx.codes.get_reason_phrase(http_status)
+        if reason:
+            fields["reason"] = reason
+    agent_logging.log_failure(
+        __name__,
+        "Model discovery request failed",
+        agent_logging.FailureInfo("provider_request_failed", http_status, ""),
+        with_message=False,
+        **fields,
+    )
+    return ModelDiscoveryError("provider_request_failed", http_status=http_status, cause=cause)
 
 
 @dataclass(frozen=True)
@@ -93,12 +129,13 @@ class ModelDiscovery:
         headers = _auth_headers(adapter, api_key)
         try:
             raw_models = self._fetch_pages(
-                adapter, endpoint, headers, getattr(connection, "request_timeout", None), deadline,
+                provider_id, adapter, endpoint, headers,
+                getattr(connection, "request_timeout", None), deadline,
             )
         except ModelDiscoveryError:
             raise
-        except Exception:
-            raise ModelDiscoveryError("provider_request_failed") from None
+        except Exception as exc:
+            raise _request_failed(provider_id, exc) from None
 
         # Whole raw candidates are checked for the resolved credential before any
         # structural check runs or any field is discarded or normalized.
@@ -125,8 +162,8 @@ class ModelDiscovery:
         return remaining
 
     def _fetch_pages(
-        self, adapter: str, endpoint: str, headers: dict[str, str], timeout: float | None,
-        deadline: float,
+        self, provider_id: str, adapter: str, endpoint: str, headers: dict[str, str],
+        timeout: float | None, deadline: float,
     ) -> list[dict[str, Any]]:
         rows: list[dict[str, Any]] = []
         url = endpoint
@@ -166,8 +203,8 @@ class ModelDiscovery:
                     response.close()
             except ModelDiscoveryError:
                 raise
-            except Exception:
-                raise ModelDiscoveryError("provider_request_failed") from None
+            except Exception as exc:
+                raise _request_failed(provider_id, exc) from None
             if adapter in {"openai", "anthropic"}:
                 if not isinstance(payload, dict) or not isinstance(payload.get("data"), list):
                     raise ModelDiscoveryError("invalid_response")

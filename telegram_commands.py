@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import agent_logging
 import functools
 import html
 import io
@@ -35,6 +36,28 @@ if TYPE_CHECKING:
     assert TelegramInterface
 
 logger = logging.getLogger(__name__)
+
+
+def _log_ui_failure(
+    msg: str, exc: BaseException, *, level: int = logging.WARNING, **fields: object
+) -> None:
+    """Record a handled command failure with ``error_type``/``err`` as fields (design D8)."""
+    agent_logging.log_failure(
+        __name__, msg, agent_logging.classify_failure(exc), level=level, **fields
+    )
+
+
+def _log_class_only(msg: str, exc: BaseException) -> None:
+    """Record a handled registry failure by ``error_type`` only (design D8).
+
+    Registry causes may carry credential, path or provider detail, so the
+    exception message is never formatted or logged. When ``error_type`` is
+    a registry code, the exception class is added as ``cause``.
+    """
+    failure = agent_logging.classify_failure(exc, with_message=False)
+    cause = type(exc).__name__
+    fields = {"cause": cause} if failure.error_type != cause else {}
+    agent_logging.log_failure(__name__, msg, failure, with_message=False, **fields)
 
 
 def _require_auth(fn):
@@ -458,7 +481,7 @@ async def _report_worker_outcome(
     try:
         await iface._safe_edit(status_msg, text)
     except Exception as exc:  # noqa: BLE001 - best effort; the cancellation must propagate
-        logger.warning("Could not report session command outcome: %s", exc)
+        _log_ui_failure("Could not report session command outcome", exc)
 
 
 @_require_auth
@@ -793,8 +816,8 @@ def _apply_mode(iface: "TelegramInterface", new_mode: str) -> None:
     if getattr(iface, "agent", None) is not None:
         try:
             iface.agent.creativity_mode = new_mode
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as exc:  # noqa: BLE001
+            _log_ui_failure("Live agent mode update failed", exc)
 
 
 def _current_mode(iface: "TelegramInterface") -> str:
@@ -1302,6 +1325,7 @@ async def cmd_show_ctx(iface: "TelegramInterface", update: Update, ctx: ContextT
     try:
         prompt, tokens = iface.agent.build_system_prompt()
     except Exception as exc:
+        _log_ui_failure("System prompt could not be built for /show_ctx", exc)
         await update.effective_message.reply_text(f"Error building context: {exc}")
         return
     buf = io.BytesIO(prompt.encode("utf-8"))
@@ -1428,13 +1452,16 @@ async def _capture_models_catalog(registry: "ModelRegistry", *, refresh: bool) -
 
     - An exception escaping the registry boundary (not one of its own
       whitelisted codes) is logged at a fixed, safe category only — no
-      exception message, type, repr, or traceback — and the last known
-      view is captured with a visible "refresh failed unexpectedly" notice.
+      exception message, type, repr, or traceback (``error_type`` is the
+      fixed ``catalog_refresh_failed``) — and the last known view is captured with a visible "refresh failed unexpectedly" notice.
+    - Each stale provider of a completed refresh is logged once with its
+      specific code, HTTP status and cause class (``log_refresh_failures``).
     - A refresh that completed but could not persist
       (``RefreshReport.persisted is False``) is captured with a distinct
       "not persisted" notice. Both cases capture the registry's current,
       unchanged `CatalogView` — never a guessed or re-derived one.
     """
+    from model_registry import log_refresh_failures
     from telegram_models_browse import CatalogSnapshot
 
     refresh_failed = False
@@ -1444,8 +1471,15 @@ async def _capture_models_catalog(registry: "ModelRegistry", *, refresh: bool) -
             report = await asyncio.to_thread(registry.refresh)
         except Exception:
             refresh_failed = True
-            logger.warning("model catalog refresh raised an unexpected error; showing the last known catalog")
+            # Contract: nothing derived from the exception (not even its class) is logged.
+            agent_logging.log_failure(
+                __name__,
+                "model catalog refresh raised an unexpected error; showing the last known catalog",
+                agent_logging.FailureInfo("catalog_refresh_failed", None, ""),
+                with_message=False,
+            )
         else:
+            log_refresh_failures(report, __name__)
             if not report.persisted:
                 refresh_not_saved = True
     view = registry.view()
@@ -1659,10 +1693,10 @@ async def cmd_effort(iface: "TelegramInterface", update: Update, ctx: ContextTyp
             elif exc.code == "persistence_failed":
                 text = _EFFORT_SAVE_FAILED
             else:
-                logger.warning("effort selection failed unexpectedly")
+                _log_class_only("effort selection failed unexpectedly", exc)
                 text = _EFFORT_UNKNOWN_TEXT
-        except Exception:  # contain any ordinary failure; the outcome is unknown
-            logger.warning("effort selection failed unexpectedly")
+        except Exception as exc:  # contain any ordinary failure; the outcome is unknown
+            _log_class_only("effort selection failed unexpectedly", exc)
             text = _EFFORT_UNKNOWN_TEXT
         else:
             text = render_effort_saved(view.active_model_id, choice, recovered=result.status == "recovered")

@@ -9,7 +9,6 @@ admission, and session ownership through waiter cancellation.
 """
 
 import asyncio
-import logging
 import threading
 from unittest.mock import AsyncMock, MagicMock
 
@@ -526,19 +525,22 @@ async def test_cancel_before_dispatch_aborts_without_worker_and_offers_this_turn
 
 
 @pytest.mark.asyncio
-async def test_cleanup_error_during_cancellation_is_logged_and_cancellation_wins(caplog):
+async def test_cleanup_error_during_cancellation_is_logged_and_cancellation_wins():
     iface = _session_iface()
     iface._end_turn = AsyncMock(side_effect=RuntimeError("cleanup failed"))
     owner = make_update(42, "first")
     reached, _release = pause_replies(owner, "🔄 Processing")
     turn = asyncio.create_task(iface._run_agent_task(owner, make_ctx(), "first"))
     await asyncio.wait_for(reached.wait(), BARRIER_TIMEOUT)
-    with caplog.at_level(logging.ERROR, logger="telegram_interface"):
+    from structlog.testing import capture_logs
+
+    with capture_logs() as logs:
         turn.cancel()
         await _expect_cancelled(turn)
     assert not iface._session_busy()
-    logged = [r for r in caplog.records if r.exc_info and isinstance(r.exc_info[1], RuntimeError)]
-    assert len(logged) == 1 and "cleanup failed" in str(logged[0].exc_info[1])
+    logged = [r for r in logs if r.get("event") == "Turn cleanup failed while cancelling"]
+    assert len(logged) == 1
+    assert (logged[0]["error_type"], logged[0]["err"]) == ("RuntimeError", "cleanup failed")
 
 
 @pytest.mark.asyncio

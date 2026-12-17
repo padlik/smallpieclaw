@@ -26,6 +26,7 @@ import sys
 import time
 from typing import TYPE_CHECKING, Callable, Optional, Protocol
 
+import agent_logging
 from nsjail_handoff import (
     NSJAIL_CONFIG_LOAD_EXIT,
     ConfigLoadTracker,
@@ -36,11 +37,23 @@ from outcome_utils import with_execution
 from builtin_tools.patterns import _is_dangerous_shell
 from builtin_tools.text_utils import _truncate_tail
 from builtin_tools.text_utils import redact_vault_secrets
+from secret_masking import masking_needles
 
 if TYPE_CHECKING:
     from builtin_executor import BuiltinExecutor
 
 logger = logging.getLogger(__name__)
+
+
+def _log_tool_failure(
+    msg: str, exc: BaseException, *, level: int = logging.WARNING,
+    with_message: bool = True, **fields: object,
+) -> None:
+    """Record a handled built-in tool failure with ``error_type``/``err`` as fields (design D8)."""
+    agent_logging.log_failure(
+        __name__, msg, agent_logging.classify_failure(exc, with_message=with_message),
+        level=level, with_message=with_message, **fields,
+    )
 
 
 class _SupportsClose(Protocol):
@@ -211,7 +224,8 @@ class _ShellArtifactLog:
             return
         try:
             self._fh.write(text)
-        except OSError:
+        except OSError as exc:
+            _log_tool_failure("Shell artifact log write failed; artifact disabled", exc)
             self.disable()
 
     def disable(self) -> None:
@@ -390,7 +404,9 @@ def _config_load_failure_result(
 
 def _prep_refusal(step: str, exc: BaseException) -> dict:
     """Sanitized refusal for a failure preparing the nsjail launch (before any launch)."""
-    logger.error("nsjail: launch preparation failed at %s (%s)", step, type(exc).__name__)
+    _log_tool_failure(
+        "nsjail launch preparation failed", exc, level=logging.ERROR, with_message=False, step=step
+    )
     return {
         "success": False,
         "output": "",
@@ -432,10 +448,14 @@ def _annotate_setup_failure(result: dict, use_scope: bool) -> dict:
             "nsjail printed no diagnostics; check the agent log for this trace "
             "(log_query) and the nsjail installation."
         )
-    logger.warning(
-        "nsjail reported failure: type=%s mode=%s exit=%s stderr=%s artifact=%s",
-        result.get("error_type"), mode, result.get("exit_code"),
-        "present" if has_stderr else "empty", "yes" if has_artifact else "no",
+    agent_logging.log_failure(
+        __name__,
+        f"nsjail reported failure: mode={mode} exit={result.get('exit_code')} "
+        f"stderr={'present' if has_stderr else 'empty'} artifact={'yes' if has_artifact else 'no'}",
+        agent_logging.classify_failure(result, with_message=False),
+        with_message=False,
+        mode=mode, exit_code=result.get("exit_code"),
+        stderr="present" if has_stderr else "empty", artifact=has_artifact,
     )
     annotated = dict(result)
     annotated["nsjail_launch_mode"] = mode
@@ -459,7 +479,10 @@ def _launcher_start_failure(nsjail_cmd: list[str], exc: OSError) -> dict:
         detail = f"{name} ({exc.errno}): {exc.strerror or os.strerror(exc.errno)}"
     else:
         detail = type(exc).__name__
-    logger.error("nsjail: could not start %s: %s", launcher, detail)
+    _log_tool_failure(
+        "nsjail launcher could not start", exc, level=logging.ERROR, with_message=False,
+        launcher=launcher, detail=detail,
+    )
     if launcher == "systemd-run":
         suggestion = (
             "The systemd-run scope wrapper could not be started, so the command did "
@@ -485,7 +508,7 @@ def _launcher_start_failure(nsjail_cmd: list[str], exc: OSError) -> dict:
 
 def _config_handoff_refusal(exc: NsjailConfigHandoffError) -> dict:
     """Return the fail-closed result for a failed anonymous config handoff."""
-    logger.error("nsjail: %s", exc)
+    _log_tool_failure("nsjail config handoff failed", exc, level=logging.ERROR)
     return {
         "success": False,
         "output": "",
@@ -692,10 +715,21 @@ class ShellTools:
         if timeout is None:
             return with_execution(_invalid_timeout(), "refused")
         args = {**args, "timeout": timeout}
-        result = self._run_shell_nsjail(args, caller_tag=caller_tag)
+        result = self._mask_result(self._run_shell_nsjail(args, caller_tag=caller_tag))
         # Only established non-starts are refusals; anything else may have run.
         disposition = "refused" if result.get("error_type") in _NOT_STARTED_TYPES else "executed"
         return with_execution(result, disposition)
+
+    def _mask_result(self, result: dict) -> dict:
+        """Mask every shared-registry value in the returned ``output``/``error`` text."""
+        needles = masking_needles(self._owner)
+        if not needles:
+            return result
+        masked = dict(result)
+        for key in ("output", "error"):
+            if isinstance(masked.get(key), str):
+                masked[key] = redact_vault_secrets(masked[key], needles)
+        return masked
 
     def _open_shell_log(self, caller_tag: str = "", conv_id: str = "") -> tuple[Optional[_SupportsWriteClose], Optional[str]]:
         """Open a run-specific artifact log file for incremental writing.
@@ -726,7 +760,7 @@ class ShellTools:
             fh = os.fdopen(fd, "w", encoding="utf-8", errors="replace")
             return fh, path
         except OSError as exc:
-            logger.warning("Built-in shell: cannot open artifact log: %s", exc)
+            _log_tool_failure("Shell artifact log could not be opened", exc)
             return None, None
 
     def _finalize_shell_log(self, fh, path: Optional[str], total_chars: int,
@@ -771,11 +805,8 @@ class ShellTools:
                 os.replace(path, unique_path)
                 path = unique_path
             except OSError as exc:
-                logger.warning(
-                    "Built-in shell: cannot relocate artifact to %s: %s; "
-                    "leaving in session_logs",
-                    dest_dir,
-                    exc,
+                _log_tool_failure(
+                    "Shell artifact could not be relocated; left in session_logs", exc, path=dest_dir
                 )
         else:
             logger.warning(
@@ -785,7 +816,7 @@ class ShellTools:
 
         logger.info("Built-in shell: full output (%d chars) saved to %s",
                     total_chars, path)
-        _secrets = getattr(self._owner, '_vault_secrets', [])
+        _secrets = masking_needles(self._owner)
         if _secrets:
             _REDACT_SIZE_LIMIT = 10 * 1024 * 1024  # 10 MB
             try:
@@ -815,7 +846,12 @@ class ShellTools:
                 except OSError:
                     pass
                 os.replace(_tmp, path)
-            except OSError:
+            except OSError as exc:
+                _log_tool_failure(
+                    "Shell artifact redaction rewrite failed; artifact kept without file-level redaction",
+                    exc,
+                    path=path,
+                )
                 try:
                     os.unlink(_tmp)
                 except OSError:
@@ -905,7 +941,7 @@ class ShellTools:
             try:
                 os.close(config_fd)
             except OSError as exc:
-                logger.warning("nsjail: failed to close config descriptor %d: %s", config_fd, exc)
+                _log_tool_failure("nsjail config descriptor close failed", exc, fd=config_fd)
 
     def _run_launcher(self, args: dict, nsjail_cmd: list[str], *, caller_tag: str = "",
                       conv_id: str = "",

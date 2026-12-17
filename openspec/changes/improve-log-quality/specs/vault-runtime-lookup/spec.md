@@ -2,17 +2,9 @@
 
 ### Requirement: Built-in tool `secret_get` retrieves vault values
 
-The application MUST provide a `secret_get` built-in tool that reads a value from the startup vault snapshot by key and returns it to the agent. A key held in `[values]` MUST be returned without user confirmation. Every other key — a `[secrets]` key or a key the vault does not contain — MUST require user confirmation before its value or its absence is revealed. The returned value MUST NOT appear in any log record; lifecycle records carry the key only.
+The application MUST provide a `secret_get` built-in tool that reads a value from the startup vault snapshot by key and returns it to the agent. Every other key — a `[secrets]` key or a key the vault does not contain — MUST require user confirmation before its value or its absence is revealed.
 
 Feature: Vault runtime lookup
-Rule: Plain settings in `[values]` are returned directly. For any key not in `[values]`, `secret_get` requires user confirmation BEFORE revealing whether the key exists or what it holds; only `[values]` membership is checked before confirmation, so the agent cannot probe which secret names exist.
-
-#### Scenario: Agent requests a plain value
-- **GIVEN** the vault contains `[values]` with `OLLAMA_HOST = "http://localhost:11434"`
-- **AND** the agent calls `secret_get` with `key = "OLLAMA_HOST"`
-- **WHEN** the tool is dispatched
-- **THEN** no confirmation is requested
-- **AND** the tool returns `"http://localhost:11434"` in the `output` field with `success = true`
 
 #### Scenario: Agent requests a vault value
 - **GIVEN** the vault contains `[secrets]` with `API_TOKEN = "tok-abcdef"`
@@ -42,14 +34,36 @@ Rule: Plain settings in `[values]` are returned directly. For any key not in `[v
 - **THEN** the built-in executor returns `requires_confirmation = True` whether or not the key exists in `[secrets]`
 - **AND** the Telegram approval dialog shows the key name without the value and without indicating whether the key exists
 
-#### Scenario: Retrieved values are not logged
-- **GIVEN** the agent retrieves `OLLAMA_HOST` from `[values]` and `API_TOKEN` from `[secrets]`
-- **WHEN** the tool lifecycle records are written
-- **THEN** each record carries the key name only
-- **AND** no log record contains either value
-
 #### Scenario: Lookup uses the startup snapshot
 - **GIVEN** the application has started and the operator then changes `API_TOKEN` in the vault file
 - **WHEN** the agent retrieves `API_TOKEN` with approval
 - **THEN** the tool returns the value loaded at startup
 - **AND** the vault file is not opened
+
+## ADDED Requirements
+
+### Requirement: Plain values are returned without confirmation
+
+For `secret_get`, a key held in `[values]` MUST be returned without user confirmation.
+
+Feature: Vault runtime lookup
+Rule: Plain settings in `[values]` are returned directly. For any key not in `[values]`, `secret_get` requires user confirmation BEFORE revealing whether the key exists or what it holds; only `[values]` membership is checked before confirmation, so the agent cannot probe which secret names exist.
+
+#### Scenario: Agent requests a plain value
+- **GIVEN** the vault contains `[values]` with `OLLAMA_HOST = "http://localhost:11434"`
+- **AND** the agent calls `secret_get` with `key = "OLLAMA_HOST"`
+- **WHEN** the tool is dispatched
+- **THEN** no confirmation is requested
+- **AND** the tool returns `"http://localhost:11434"` in the `output` field with `success = true`
+
+### Requirement: Retrieved vault values are never logged
+
+The value returned by `secret_get` MUST NOT appear in any log record; lifecycle records carry the key only.
+
+Feature: Vault runtime lookup
+
+#### Scenario: Retrieved values are not logged
+- **GIVEN** the agent retrieves `OLLAMA_HOST` from `[values]` and `API_TOKEN` from `[secrets]`
+- **WHEN** the tool lifecycle records are written
+- **THEN** each record carries the key name only
+- **AND** no log record contains either value

@@ -168,6 +168,9 @@ def test_terminal_fault_emits_one_class_only_diagnostic(
     message = records[0].getMessage()
     assert "sa-diag-once" in message and "ValueError" in message
     assert records[0].exc_info is None
+    # 9.6: the facts are also fields (ExtraAdder carries them into the store).
+    assert records[0].error_type == "ValueError"
+    assert records[0].agent_id == "sa-diag-once"
     assert SECRET not in caplog.text
     assert future.exception() is error
     assert runner.close.call_count == 1

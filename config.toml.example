@@ -18,9 +18,17 @@
 # Not independently configurable — derived from XDG env vars, same as all other
 # agent storage paths.
 #
-# Vault format (TOML — plain key = "value" pairs):
+# Vault format (TOML; every value a string, each key in one section only):
+#   [secrets]                       # masked in logs; secret_get asks for confirmation
 #   OPENAI_API_KEY = "sk-..."
 #   OLLAMA_API_KEY = "ollama-cloud-key"
+#   [values]                        # plain settings; secret_get returns them directly
+#   JIRA_BASE_URL = "https://jira.example.com"
+# sec:KEY resolves a key from either section. The vault is read once at
+# startup: restart after editing it. Other tables, keys outside the sections
+# mixed with sections, duplicate keys and non-string values stop startup.
+# A legacy vault of only top-level keys still works (all keys are [secrets])
+# and logs one warning per start.
 #
 # For values with a prefix (e.g. Bearer tokens in MCP headers), put the
 # full header value in the vault and reference it directly:
@@ -143,7 +151,7 @@ agent_name = "piclaw"
 max_retries = 4
 retry_delay = 2.0
 # Agent home directory. Defaults to ~/<agent_name> when omitted or empty.
-# The vault path is independent and defaults to ~/.local/share/<agent_name>/secrets.toml.
+# The vault path is independent: always ~/.local/state/<agent_name>/secrets.toml.
 # agent_home = "~/piclaw"
 # DEPRECATED no-op (kept so existing config files keep loading): former interactive
 # step limit. The react loop no longer enforces a step gate — the agent runs until
@@ -231,10 +239,10 @@ enabled = true
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Vault (file-backed key-value store for secrets)
-# The vault is a TOML file where each top-level key maps to a string secret.
-# The agent can reference vault keys with the sec: prefix in any string config
-# value, and the secret_get built-in tool can retrieve values at runtime
-# (requires user confirmation).
+# The vault is a TOML file with [secrets] and [values] sections (see the top of
+# this file). The agent can reference vault keys with the sec: prefix in any
+# string config value. The secret_get built-in returns [values] keys directly
+# and asks for confirmation before returning anything else.
 # ─────────────────────────────────────────────────────────────────────────────
 [vault]
 type = "file"
@@ -353,6 +361,10 @@ checkpoint_enabled = true
 # timeout   = 30
 # [mcp_servers.headers]
 # Authorization = "env:MY_AUTH_HEADER"    # set MY_AUTH_HEADER="Bearer sk-..." in env
+# Note: every MCP `env` and `headers` value is masked as a secret in logs,
+# shell output and log_query/log_detail results (read-time masking has no
+# minimum length). Short ordinary values such as "1" or "info" can redact
+# unrelated output; keep only credentials here.
 
 # Example: HTTP MCP server with OAuth 2.0 (authorization-code + PKCE flow)
 # This example uses Google's Gmail MCP (https://gmailmcp.googleapis.com/mcp/v1).

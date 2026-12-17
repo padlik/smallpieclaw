@@ -433,7 +433,9 @@ def test_state_write_fault_is_contained(
         return handle
 
     monkeypatch.setattr(builtins, "open", faulty_open)
-    with caplog.at_level(logging.WARNING, logger="scheduler"):
+    from structlog.testing import capture_logs
+
+    with caplog.at_level(logging.WARNING, logger="scheduler"), capture_logs() as logs:
         sched, paths, toml_path = _construct(tmp_path, _ALPHA_TOML, state=seed)
     try:
         seed_bytes = json.dumps(seed, indent=2).encode("utf-8")
@@ -443,10 +445,11 @@ def test_state_write_fault_is_contained(
         assert paths.scheduler_state.read_bytes() == seed_bytes
         assert toml_path.read_bytes() == _ALPHA_TOML.encode("utf-8")
         assert any(
-            f"Could not serialize scheduler state ({error_type.__name__})" in r.getMessage()
-            for r in caplog.records
+            r["event"] == "Could not serialize scheduler state; state not saved"
+            and r["error_type"] == error_type.__name__
+            for r in logs
         )
-        assert _SECRET not in caplog.text
+        assert _SECRET not in caplog.text and _SECRET not in repr(logs)
         assert [job["tag"] for job in sched.list_jobs()] == ["alpha"]
 
         armed[0] = False

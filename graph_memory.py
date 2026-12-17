@@ -48,6 +48,7 @@ import httpx
 from providers._errors import LLMError
 
 if TYPE_CHECKING:
+    from vault import VaultSnapshot
     from config_schema import AgentConfig, AppConfig
     from model_registry import RunModel
 
@@ -1480,12 +1481,14 @@ class GraphPrerequisites:
     embedding_model: str
 
 
-def _require_embeddings(app_cfg: AppConfig, vault_file: str | None) -> None:
+def _require_embeddings(
+    app_cfg: AppConfig, vault_file: str | None, vault: VaultSnapshot | None = None,
+) -> None:
     """Validate explicit embedding settings purely; builds no client or transport."""
     from embedding_client import validate_embedding_settings
 
     try:
-        validate_embedding_settings(app_cfg.embeddings, vault_file)
+        validate_embedding_settings(app_cfg.embeddings, vault_file, vault=vault)
     except ValueError as exc:
         raise GraphPrerequisiteError(
             "embedding_unavailable",
@@ -1499,12 +1502,17 @@ _GRAPH_PROVIDER_ID = "graph-extraction"
 _GRAPH_REQUEST_TIMEOUT = 120.0
 
 
-def _resolve_extraction_credential(source: str, vault_file: str | None) -> str:
+def _resolve_extraction_credential(
+    source: str, vault_file: str | None, *, vault: VaultSnapshot | None = None,
+) -> str:
     """Resolve the extraction API key reference for the graph client only.
+
+    ``sec:`` references come from the boot-time *vault* snapshot; *vault_file*
+    is the adapter for callers without one.
 
     Errors name the config field and never the reference, variable or value.
     """
-    from config_schema import _expand_value, _load_vault
+    from config_schema import _expand_value, _vault_snapshot
 
     unavailable = GraphPrerequisiteError(
         "extraction_credential_unavailable",
@@ -1512,8 +1520,10 @@ def _resolve_extraction_credential(source: str, vault_file: str | None) -> str:
         "graph_memory.extraction_api_key and its environment variable or vault entry",
     )
     try:
-        vault = _load_vault(vault_file) if source.startswith("sec:") and vault_file else None
-        resolved = _expand_value(source, path="graph_memory.extraction_api_key", vault=vault)
+        values = None
+        if source.startswith("sec:") and (vault is not None or vault_file):
+            values = _vault_snapshot(vault, vault_file).as_mapping()
+        resolved = _expand_value(source, path="graph_memory.extraction_api_key", vault=values)
     except Exception:  # noqa: BLE001 - resolver errors may embed a reference or path
         raise unavailable from None
     if not isinstance(resolved, str) or not resolved.strip():
@@ -1525,6 +1535,7 @@ def resolve_graph_startup(
     app_cfg: AppConfig,
     *,
     vault_file: str | None = None,
+    vault: VaultSnapshot | None = None,
 ) -> GraphPrerequisites:
     """Build the private graph extraction pin from explicit settings only.
 
@@ -1554,7 +1565,7 @@ def resolve_graph_startup(
                 "graph_memory.extraction_base_url must be the official https://ollama.com "
                 "origin when graph_memory.extraction_provider is ollama",
             )
-    api_key = _resolve_extraction_credential(graph.extraction_api_key, vault_file)
+    api_key = _resolve_extraction_credential(graph.extraction_api_key, vault_file, vault=vault)
     record = ModelRecord(
         id=graph.extraction_model,
         provider_id=_GRAPH_PROVIDER_ID,
@@ -1570,7 +1581,7 @@ def resolve_graph_startup(
         api_key=api_key,
     )
     pin = RunModel(record, connection, 0, 0)
-    _require_embeddings(app_cfg, vault_file)
+    _require_embeddings(app_cfg, vault_file, vault)
     return GraphPrerequisites(pin, app_cfg.embeddings.provider, app_cfg.embeddings.model)
 
 

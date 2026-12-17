@@ -23,6 +23,7 @@ from model_registry import DEFAULT_EFFORT_CHOICE, EffortState, bounded_selector_
 from model_registry import effort_choice_key  # exact rendered-key rule, no copy
 
 if TYPE_CHECKING:
+    from agent_logging import StartupSummary
     from model_registry import CatalogView, ModelRecord, ProviderState
     from models_dev_schema import TokenBudget
 
@@ -1012,3 +1013,35 @@ def render_effort_rejected(choice: str, state: EffortState) -> str:
         f"Choices: {_effort_choice_tokens(tuple(state.choices))}\n"
         "Send /effort to see current choices."
     )
+
+
+_DIGEST_MAX_LINES = 10
+_DIGEST_MAX_LINE_CHARS = 200
+
+
+def format_startup_digest(summary: "StartupSummary | None") -> str | None:
+    """Render the plain-text startup digest (design D11), or ``None`` when clean.
+
+    The header uses the full counters; lines group the retained (already
+    masked) records by ``(logger, msg)`` in first-occurrence order, each at
+    most 200 characters with its ``×count`` suffix, at most 10 lines, then
+    ``…and K more (see logs)`` for the remaining groups.
+    """
+    if summary is None or (summary.warnings == 0 and summary.errors == 0):
+        return None
+    groups: dict[tuple[str, str], int] = {}
+    for record in summary.records:
+        key = (str(record.get("logger") or "?"), str(record.get("msg") or ""))
+        groups[key] = groups.get(key, 0) + 1
+    lines = [f"⚠️ Started with {summary.warnings} warning(s), {summary.errors} error(s)"]
+    for (logger_name, msg), count in list(groups.items())[:_DIGEST_MAX_LINES]:
+        suffix = f" ×{count}"
+        body = " ".join(f"{logger_name}: {msg}".split())
+        room = _DIGEST_MAX_LINE_CHARS - len(suffix)
+        if len(body) > room:
+            body = body[: room - 1] + "…"
+        lines.append(body + suffix)
+    remaining = len(groups) - _DIGEST_MAX_LINES
+    if remaining > 0:
+        lines.append(f"…and {remaining} more (see logs)")
+    return "\n".join(lines)

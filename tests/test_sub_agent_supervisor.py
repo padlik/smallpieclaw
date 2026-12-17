@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import contextlib
 import re
+import json
 import threading
 from contextlib import ExitStack
 from dataclasses import FrozenInstanceError
@@ -2383,8 +2384,8 @@ class TestTerminalPrecedence:
 
             assert caught.value is cancel
             assert record.signal_result.call_count == 1
-            lifecycle = [c for c in info.call_args_list if "done |" in c.args[0]]
-            assert len(lifecycle) == 1
+            # D9 removed the success prose line; the child's RUN_END records completion.
+            assert not [c for c in info.call_args_list if "done |" in str(c.args[0])]
             assert h.result_log_cb.call_count == 1
             assert h.completion_cb.call_count == 1
             assert h.finish_cb.call_count == 1
@@ -3111,3 +3112,258 @@ class TestMcpUncertaintyCancelIsolation:
         req_a.retire()
         req_b.retire()
         assert handle.live_requests == 0
+
+
+# ---------------------------------------------------------------------------
+# improve-log-quality 6.4 — parent_call_id correlation
+# ---------------------------------------------------------------------------
+
+class TestParentCallIdCorrelation:
+    def test_child_run_carries_spawning_call_id_and_own_call_ids(self, tmp_path):
+        import structlog
+
+        import agent_logging
+        from builtin_executor import _save_context
+
+        seen: dict = {}
+
+        class _CorrelationRunner(FakeRunner):
+            def run(self, task):
+                seen["run_begin"] = structlog.contextvars.get_contextvars()
+                with agent_logging.call_scope() as own_call_id:
+                    seen["own_call_id"] = own_call_id
+                    seen["in_call"] = structlog.contextvars.get_contextvars()
+                return "done"
+
+        runner = _CorrelationRunner(agent_id="sa-corr")
+        supervisor = SubAgentSupervisor(max_subagents=1)
+        done = threading.Event()
+        try:
+            with agent_logging.call_scope("c1a2b3c4d5e6"):
+                agent_logging.bind_step(3)
+                request = SubmissionRequest(
+                    task="t", response_format="text", label="on-demand",
+                    context_key=None, factory=lambda **_k: runner, factory_kwargs={},
+                    data_dir=str(tmp_path), save_context=_save_context,
+                )
+                supervisor.submit(
+                    request, SupervisionOptions(notify=False, finish_cb=lambda _t: done.set()),
+                )
+            assert done.wait(timeout=5.0)
+        finally:
+            supervisor.shutdown(graceful_timeout=1.0)
+            structlog.contextvars.clear_contextvars()
+
+        assert request.parent_call_id == "c1a2b3c4d5e6"
+        assert seen["run_begin"]["parent_call_id"] == "c1a2b3c4d5e6"
+        assert "call_id" not in seen["run_begin"]
+        assert "step" not in seen["run_begin"]
+        assert seen["in_call"]["call_id"] == seen["own_call_id"] != "c1a2b3c4d5e6"
+        assert seen["in_call"]["parent_call_id"] == "c1a2b3c4d5e6"
+
+
+# ---------------------------------------------------------------------------
+# improve-log-quality 9.6 — failed/cancelled terminal records carry the cause
+# ---------------------------------------------------------------------------
+
+class TestTerminalRecordCause:
+    """Failed and cancelled sub-agent records carry ``error_type``/``err`` as fields."""
+
+    @staticmethod
+    def _terminal(runner) -> dict:
+        from structlog.testing import capture_logs
+
+        h = _QueuedHarness(None)
+        request, options = h.request(runner, scheduled=True), h.options()
+        with patch.object(h.supervisor._pool, "submit", return_value=MagicMock()):
+            h.supervisor.submit(request, options)
+        record = get_registry().get(runner.agent_id)
+        try:
+            with capture_logs() as logs:
+                h.supervisor._run_and_notify(request, options, runner, record)
+        finally:
+            h.supervisor._pool.shutdown(wait=True)
+        (terminal,) = [r for r in logs if r.get("agent_id") == runner.agent_id]
+        return terminal
+
+    def test_raised_failure_record(self) -> None:
+        runner = FakeRunner(agent_id="sa-raise")
+        runner.run = MagicMock(side_effect=RuntimeError("synthetic run failure"))
+        record = self._terminal(runner)
+        assert record["event"] == "Sub-agent run failed"
+        assert record["log_level"] == "error"
+        assert (record["error_type"], record["err"]) == ("RuntimeError", "synthetic run failure")
+        assert record["model"] == "test-model" and "elapsed_s" in record
+
+    def test_failure_result_record(self) -> None:
+        runner = FakeRunner(agent_id="sa-result", result="❌ synthetic terminal failure")
+        record = self._terminal(runner)
+        assert record["event"] == "Sub-agent run failed"
+        assert record["error_type"] == "runtime_failure"
+        assert record["err"] == "❌ synthetic terminal failure"
+
+    def test_structured_failure_result_record(self) -> None:
+        payload = json.dumps({"success": False, "error": "synthetic structured", "error_type": "timeout"})
+        runner = FakeRunner(agent_id="sa-json", result=payload)
+        record = self._terminal(runner)
+        assert (record["error_type"], record["err"]) == ("timeout", "synthetic structured")
+
+    def test_cancelled_record(self) -> None:
+        runner = FakeRunner(agent_id="sa-cancel", result="[Cancelled]")
+        record = self._terminal(runner)
+        assert record["event"] == "Sub-agent run cancelled"
+        assert record["log_level"] == "info"
+        assert record["error_type"] == "cancelled" and record["err"]
+
+
+class TestSupervisorHandledFailureFields:
+    """9.6 per-site D8 tests: handled supervisor faults carry ``error_type`` as a field."""
+
+    @staticmethod
+    def _one(logs: list[dict], event: str) -> dict:
+        matches = [r for r in logs if r.get("event") == event]
+        assert len(matches) == 1, [r.get("event") for r in logs]
+        return matches[0]
+
+    @staticmethod
+    def _run(h, runner, options) -> list[dict]:
+        from structlog.testing import capture_logs
+
+        request = h.request(runner, scheduled=True)
+        with patch.object(h.supervisor._pool, "submit", return_value=MagicMock()):
+            h.supervisor.submit(request, options)
+        record = get_registry().get(runner.agent_id)
+        try:
+            with capture_logs() as logs:
+                h.supervisor._run_and_notify(request, options, runner, record)
+        finally:
+            h.supervisor._pool.shutdown(wait=True)
+        return logs
+
+    def test_rollback_stage_failure(self) -> None:
+        from structlog.testing import capture_logs
+
+        h = _QueuedHarness(None)
+        runner = FakeRunner(agent_id="sa-rb")
+        runner.close = MagicMock(side_effect=RuntimeError("synthetic close"))
+        with capture_logs() as logs:
+            h.supervisor._rollback_rejected(h.request(runner), runner)
+        record = self._one(logs, "Sub-agent submission rollback stage failed")
+        assert (record["stage"], record["agent_id"], record["error_type"]) == (
+            "runner.close", "sa-rb", "RuntimeError"
+        )
+
+    def test_context_save_failure(self) -> None:
+        import dataclasses
+
+        from structlog.testing import capture_logs
+
+        h = _QueuedHarness(None)
+        runner = FakeRunner(agent_id="sa-ctx")
+        request = dataclasses.replace(
+            h.request(runner),
+            context_key="k1",
+            save_context=MagicMock(side_effect=OSError("synthetic save")),
+        )
+        with capture_logs() as logs:
+            SubAgentSupervisor._context_saver(request, runner)()
+        record = self._one(logs, "Sub-agent context save failed")
+        assert (record["context_key"], record["error_type"], record["err"]) == (
+            "k1", "OSError", "synthetic save"
+        )
+
+    def test_cleanup_stage_failure(self) -> None:
+        h = _QueuedHarness(None)
+        h.finish_cb.side_effect = RuntimeError("synthetic finish")
+        logs = self._run(h, FakeRunner(agent_id="sa-clean"), h.options())
+        record = self._one(logs, "Sub-agent cleanup stage failed")
+        assert (record["stage"], record["agent_id"], record["error_type"]) == (
+            "finish_cb", "sa-clean", "RuntimeError"
+        )
+
+    def test_owned_cleanup_signal_failure(self) -> None:
+        h = _QueuedHarness(None)
+        h.supervisor._signal_owned_cleanup = MagicMock(side_effect=RuntimeError("synthetic signal"))
+        logs = self._run(h, FakeRunner(agent_id="sa-sig"), h.options())
+        record = self._one(logs, "Sub-agent owned cleanup signal failed")
+        assert (record["agent_id"], record["error_type"]) == ("sa-sig", "RuntimeError")
+
+    def test_completion_handoff_failure(self) -> None:
+        h = _QueuedHarness(None)
+        h.completion_cb.side_effect = RuntimeError("synthetic handoff")
+        logs = self._run(h, FakeRunner(agent_id="sa-hand"), h.options())
+        record = self._one(logs, "Sub-agent completion handoff failed")
+        assert (record["error_type"], record["err"]) == ("RuntimeError", "synthetic handoff")
+
+    def test_result_log_callback_failure(self) -> None:
+        h = _QueuedHarness(None)
+        h.result_log_cb.side_effect = RuntimeError("synthetic result log")
+        logs = self._run(h, FakeRunner(agent_id="sa-rlog"), h.options())
+        record = self._one(logs, "Sub-agent result log callback failed")
+        assert (record["error_type"], record["err"]) == ("RuntimeError", "synthetic result log")
+
+    def test_cancelled_entry_terminal_stage_failure(self) -> None:
+        from structlog.testing import capture_logs
+
+        h = _QueuedHarness(None)
+        runner = FakeRunner(agent_id="sa-term")
+        request = h.request(runner, scheduled=True)
+        options = h.options()
+        with patch.object(h.supervisor._pool, "submit", return_value=MagicMock()):
+            h.supervisor.submit(request, options)
+        record = get_registry().get(runner.agent_id)
+        entry = SimpleNamespace(request=request, options=options, runner=runner, record=record)
+        h.supervisor._finalize_terminal = MagicMock(side_effect=RuntimeError("synthetic terminal"))
+        try:
+            with capture_logs() as logs:
+                h.supervisor._finalize_cancelled_entry(entry)
+        finally:
+            h.supervisor._pool.shutdown(wait=True)
+        rec = self._one(logs, "Sub-agent terminal stage failed")
+        assert (rec["agent_id"], rec["error_type"]) == ("sa-term", "RuntimeError")
+
+    def test_shutdown_terminal_cleanup_failure(self) -> None:
+        from structlog.testing import capture_logs
+
+        supervisor = SubAgentSupervisor(max_subagents=1)
+        future = MagicMock()
+        future.cancelled.return_value = True
+        entry = SimpleNamespace(
+            future=future, runner=SimpleNamespace(agent_id="sa-sd"),
+            record=MagicMock(),
+        )
+        supervisor._entries["sa-sd"] = entry
+        supervisor._finalize_cancelled_entry = MagicMock(side_effect=RuntimeError("synthetic sd"))
+        with capture_logs() as logs:
+            supervisor.shutdown(graceful_timeout=0)
+        rec = self._one(logs, "Shutdown: sub-agent terminal cleanup failed")
+        assert (rec["agent_id"], rec["error_type"]) == ("sa-sd", "RuntimeError")
+
+
+class TestDuplicateLifecycleProseRemoved:
+    """Task 10.1 (D9): RUN_BEGIN/RUN_END carry the data these prose lines duplicated."""
+
+    def test_successful_spawn_logs_no_done_line(self, tmp_path):
+        h = _QueuedHarness(tmp_path)
+        runner = FakeRunner(agent_id="sa-done1")
+        request, options, record = TestTerminalPrecedence._worker(h, runner)
+        try:
+            with patch("sub_agent_supervisor.logger.info") as info:
+                h.supervisor._run_and_notify(request, options, runner, record)
+            assert record.status == "done"
+            assert not [c for c in info.call_args_list if "done |" in str(c.args[0])]
+        finally:
+            h.supervisor._pool.shutdown(wait=True)
+
+    def test_runner_run_logs_no_starting_or_done_line(self):
+        from agent_controller import SubAgentRunner
+
+        runner = SubAgentRunner.__new__(SubAgentRunner)
+        runner._agent = MagicMock()
+        runner._agent.run.return_value = "ok"
+        runner._log = MagicMock()
+        runner._model_id = "m"
+        runner.context_key = None
+        assert runner.run("t") == "ok"
+        messages = [str(c.args[0]) for c in runner._log.info.call_args_list]
+        assert not [m for m in messages if m.startswith(("Starting (model", "Done in"))]

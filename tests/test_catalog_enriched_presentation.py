@@ -471,3 +471,29 @@ def test_compact_legend_describes_the_quoting_convention() -> None:
     """The legend states that quoted values are literal advertised names."""
     assert "'name'=literal advertised value" in _COMPACT_LEGEND
     assert "\n" not in _COMPACT_LEGEND
+
+
+# ---------------------------------------------------------------------------
+# improve-log-quality 8.2 — /models shows the specific stale code
+# ---------------------------------------------------------------------------
+
+def test_models_shows_provider_stale_with_specific_discovery_code(tmp_path: Path) -> None:
+    from model_discovery import ModelDiscoveryError
+
+    class _Unauthorized(Discovery):
+        def fetch(self, connection):
+            raise ModelDiscoveryError(
+                "provider_request_failed", http_status=401, cause="HTTPStatusError",
+            )
+
+    records = (_provider_record("openai", "gpt-model-00"),)
+    registry, _, _ = _build(
+        tmp_path, (Conn("openai", "openai"),), records,
+        _catalog({"openai": {"gpt-model-00": TYPICAL_PUBLIC}}), _Unauthorized(),
+    )
+
+    registry.refresh()
+    text = render_models_catalog(registry.view()).text
+
+    assert "openai: stale (provider_request_failed)" in text
+    assert "discovery_failed" not in text

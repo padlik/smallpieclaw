@@ -14,11 +14,12 @@ import json
 import logging
 import os
 import re
+import sys
 import threading
 import time
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field, replace as dataclass_replace
-from typing import TYPE_CHECKING, Callable, Optional
+from typing import TYPE_CHECKING, Any, Callable, Optional
 
 import httpx
 
@@ -33,6 +34,7 @@ from confirmation import ConfirmationManager
 from context_manager import (
     CompactionFailedError,
     _active_model,
+    log_threshold_exceeded,
     maybe_compact,
     validate_native_history,
 )
@@ -62,6 +64,9 @@ from trace_context import new_trace_id
 
 from tool_formatting import (
     _compact_args_repr,
+    failure_err_text,
+    masked_args_repr,
+    masked_preview,
     _tool_icon,
     fmt_tool_brief,
     fmt_tool_call,
@@ -82,6 +87,29 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
 
 logger = logging.getLogger(__name__)
 slog = agent_logging.get_logger(__name__)
+
+
+def _log_handled(
+    msg: str,
+    exc: BaseException,
+    *,
+    level: int = logging.WARNING,
+    with_message: bool = True,
+    **fields: Any,
+) -> None:
+    """Record a handled-and-continued failure with ``error_type`` as a field (design D8).
+
+    Sites whose exception text may carry provider/MCP credentials pass
+    ``with_message=False`` and keep the class only.
+    """
+    agent_logging.log_failure(
+        __name__,
+        msg,
+        agent_logging.classify_failure(exc, with_message=with_message),
+        level=level,
+        with_message=with_message,
+        **fields,
+    )
 
 # Case-insensitive fragments that indicate an LLM context-window / context-length
 # overflow when present in an HTTP 400/413 response body.
@@ -189,7 +217,10 @@ def _format_parent_context(ctx: ReactContext) -> str:
         for key, value in truncated.items():
             lines.append(f"  {key}: {value}")
         return "\n".join(lines)
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
+        _log_handled(
+            "Parent context could not be formatted", exc, level=logging.DEBUG, with_message=False
+        )
         return ""
 
 
@@ -703,6 +734,22 @@ class _LoopState:
     # Milestone notification double-fire guard (T4): the step number last
     # notified, so non-advancing iterations do not send duplicate pings.
     _last_notified_step: int = -1
+    # RUN_END counters: tool calls dispatched by this run (the plan action
+    # counts as one call) and how many of them failed.
+    tool_calls: int = 0
+    tool_failures: int = 0
+    # Model requests sent for this run's turns (one per LLM_CALL record).
+    llm_calls: int = 0
+    # Set when a finish action is accepted; RUN_END reports outcome "done".
+    finished: bool = False
+    # The context-size compaction warning is logged at most once per run (D9).
+    compaction_warned: bool = False
+
+    def count_tool_call(self, success: bool) -> None:
+        """Count one finished tool call (or plan) for RUN_END."""
+        self.tool_calls += 1
+        if not success:
+            self.tool_failures += 1
 
 
 @dataclass
@@ -854,8 +901,8 @@ def _save_recovery_checkpoint(
             or not hasattr(store, "recovery_available")
             or bool(store.recovery_available(ctx.trace_id, ctx.checkpoint_owner))
         )
-    except OSError:
-        logger.warning("Recovery checkpoint could not be written", exc_info=True)
+    except OSError as exc:
+        _log_handled("Recovery checkpoint could not be written", exc, exc_info=True)
         return False
 
 
@@ -917,7 +964,12 @@ def _ownerless_tool_defs_by_server(ctx: ReactContext, builtin_names: set[str]) -
     """
     try:
         return group_tool_defs_by_server(ctx._tool_defs, None, ctx.mcp_manager, builtin_names)
-    except Exception:  # noqa: BLE001 — a count must always be produced
+    except Exception as exc:  # noqa: BLE001 — a count must always be produced
+        _log_handled(
+            "Ownerless tool-definition grouping failed; counting all as unknown",
+            exc,
+            with_message=False,
+        )
         definitions = ctx._tool_defs or []
         if not definitions:
             return {"builtin": 0}
@@ -940,9 +992,10 @@ def _tool_defs_by_server_for_context(ctx: ReactContext) -> dict[str, int]:
             builtin_names,
         )
     except Exception as exc:  # noqa: BLE001
-        logger.warning(
-            "tool-def ownership grouping failed (%s); counting the complete definitions "
-            "without ownership lookup", type(exc).__name__,
+        _log_handled(
+            "Tool-definition ownership grouping failed; counting without ownership lookup",
+            exc,
+            with_message=False,
         )
         return _ownerless_tool_defs_by_server(ctx, builtin_names)
 
@@ -1018,7 +1071,7 @@ def _assemble_system_prompt(
             else:
                 logger.debug("Graph memory context: no relevant data found")
         except Exception as _gm_exc:
-            logger.debug("Graph memory context failed: %s", _gm_exc)
+            _log_handled("Graph memory context failed", _gm_exc, level=logging.DEBUG)
 
     strategies_section = ""
     if ctx.strategy_memory is not None:
@@ -1105,8 +1158,8 @@ def _ensure_tool_defs(
         )
     except Exception as _btd_exc:  # noqa: BLE001
         # The exception text may carry provider/MCP credentials; log only its type.
-        logger.warning(
-            "build_tool_definitions failed (%s) — MCP tools skipped", type(_btd_exc).__name__,
+        _log_handled(
+            "build_tool_definitions failed; MCP tools skipped", _btd_exc, with_message=False
         )
         tool_defs = build_tool_definitions(mcp_manager=None, **view_kwargs)
     # Startup-unavailable built-ins are removed after assembly (collisions intact).
@@ -1118,7 +1171,7 @@ def _ensure_tool_defs(
     ctx._tool_defs_tokens = 0
 
 
-def _normalize_shorthand_action(action_obj: dict) -> dict:
+def _normalize_shorthand_action(action_obj: dict, *, needles: tuple[str, ...] = ()) -> dict:
     """Normalize shorthand action keys to canonical form. Returns the (possibly mutated) dict."""
     action = action_obj.get("action", "")
     if action not in _BUILTIN_NAMES:
@@ -1134,12 +1187,26 @@ def _normalize_shorthand_action(action_obj: dict) -> dict:
                 else:
                     logger.warning("Shorthand action '%s' args parsed to non-dict type %s — wrapping in _raw", action, type(parsed).__name__, )
                     shorthand_args = {"_raw": shorthand_args}
-            except (ValueError, TypeError):
-                logger.warning("Shorthand action '%s' args is a non-JSON string — wrapping in _raw: %s", action, shorthand_args[:200], )
+            except (ValueError, TypeError) as exc:
+                _log_handled(
+                    "Shorthand action args is not JSON; wrapping in _raw",
+                    exc,
+                    action=action,
+                    args_preview=masked_preview(shorthand_args, needles, 200),
+                )
                 shorthand_args = {"_raw": shorthand_args}
     else:
         shorthand_args = {k: v for k, v in action_obj.items() if k != "action"}
     return {"action": "tool", "tool": action, "args": shorthand_args}
+
+
+def _log_step_without_action(step: int, reason: str) -> None:
+    """Log a step that ended without an accepted action (design D8).
+
+    ``reason`` is ``unparseable_response``, ``rejected_action`` or
+    ``empty_response``; the model's reply text is never part of the record.
+    """
+    slog.warning("Step ended without an accepted action", step=step, reason=reason)
 
 
 def _handle_non_json(state: _LoopState, turn: _Turn) -> str:
@@ -1150,6 +1217,7 @@ def _handle_non_json(state: _LoopState, turn: _Turn) -> str:
     the limit) or returns the sentinel ``_RE_PROMPT`` so the caller can continue.
     """
     state.json_fail_streak += 1
+    _log_step_without_action(state.step, "unparseable_response")
     logger.warning(
         "LLM returned non-JSON (step %d, streak %d, ~%d chars):\n--- BEGIN ---\n%s\n--- END ---",
         state.step, state.json_fail_streak, len(turn.raw), turn.raw[:1000],
@@ -1174,7 +1242,9 @@ def _handle_non_json(state: _LoopState, turn: _Turn) -> str:
     return _RE_PROMPT
 
 
-def _action_from_turn(turn: _Turn, state: _LoopState) -> tuple[dict, Callable[[str], None]]:
+def _action_from_turn(
+    turn: _Turn, state: _LoopState, *, ctx: Optional[ReactContext] = None,
+) -> tuple[dict, Callable[[str], None]]:
     """Extract the action dict and result sink from a parsed LLM turn.
 
     For native tool calls, maps supported tool names (plan/finish/tool) into the
@@ -1202,7 +1272,7 @@ def _action_from_turn(turn: _Turn, state: _LoopState) -> tuple[dict, Callable[[s
         raise ValueError("non-json")  # caller should run _handle_non_json
     state.json_fail_streak = 0
     state.messages.append({"role": "assistant", "content": turn.raw})
-    action_obj = _normalize_shorthand_action(action_obj)
+    action_obj = _normalize_shorthand_action(action_obj, needles=_log_needles(ctx))
     return action_obj, _result_sink(state)
 
 
@@ -1237,6 +1307,29 @@ def _summarize_on_pin(ctx: ReactContext, prompt: str) -> str:
     return text
 
 
+def _log_compaction_failure(failure: CompactionFailedError) -> None:
+    """Log a failed automatic compaction with its cause (design D8).
+
+    A summary request failure carries the failing exception's class as
+    ``error_type`` and its message as ``err`` (masked by the logging chain);
+    an empty summary or invalid candidate carries its reason as both.
+    """
+    cause = failure.__cause__
+    if isinstance(cause, Exception):
+        info = agent_logging.classify_failure(cause)
+    else:
+        info = agent_logging.FailureInfo(failure.reason, None, failure.reason.replace("_", " "))
+    if not info.message:
+        info = agent_logging.FailureInfo(info.error_type, info.http_status, failure.reason)
+    agent_logging.log_failure(
+        __name__,
+        "Automatic compaction failed: the original history is sent unchanged and "
+        "automatic compaction is disabled for the rest of this run",
+        info,
+        reason=failure.reason,
+    )
+
+
 def _prepare_request(
     ctx: ReactContext,
     state: _LoopState,
@@ -1261,22 +1354,25 @@ def _prepare_request(
     total = estimate_messages_tokens(
         state.messages, system, model=_active_model(ctx.llm),
     ) + tool_defs_tokens
+
+    def _warn_once(total_tokens: int, threshold: int) -> None:
+        if not state.compaction_warned:
+            state.compaction_warned = True
+            log_threshold_exceeded(total_tokens, threshold)
+
     try:
         compacted, goal_idx = maybe_compact(
             state.messages, system, ctx.llm,
             goal_idx=state.goal_idx, input_tokens=total,
             threshold=ctx.compaction_threshold_tokens, summarize=summarize,
+            threshold_warning=_warn_once,
         )
     except CompactionFailedError as failure:
         if ctx.cancel_event.is_set():
             raise LLMCancelledError("cancelled") from None
         # The original history is sent; further automatic attempts are off for this run.
         state.auto_compaction_disabled = True
-        logger.warning(
-            "Automatic compaction failed (%s, %s): the original history is sent "
-            "unchanged and automatic compaction is disabled for the rest of this run",
-            failure.reason, failure.cause_type,
-        )
+        _log_compaction_failure(failure)
         return
     if compacted is not state.messages:
         if ctx.cancel_event.is_set():  # cancelled before publication: publish nothing
@@ -1355,6 +1451,7 @@ def _request_turn(
                             state.messages, tools=ctx._tool_defs, system=system,
                             progress_cb=progress,
                         )
+                        state.llm_calls += 1
                     except NotImplementedError:
                         if attempt.outbound_attempts != attempts_before:
                             raise
@@ -1364,21 +1461,27 @@ def _request_turn(
                         native = False
                         linearized_messages = _linearize_native_turns(state.messages)
                         continue
+                    except BaseException:
+                        state.llm_calls += 1
+                        raise
                     if response.is_tool_call and response.tool_calls:
                         tool_calls = response.tool_calls
                     elif response.text:
                         raw = response.text
                         text_from_native = True
                     else:
+                        _log_step_without_action(state.step, "empty_response")
                         raise LLMEmptyResponseError("empty response")
                     return _Turn(tool_calls, raw, text_from_native, None, linearized_messages)
                 if linearized_messages is None:
                     linearized_messages = _linearize_native_turns(state.messages)
+                state.llm_calls += 1
                 raw = ctx.llm.chat(
                     linearized_messages, system=system, progress_cb=progress, json_mode=True,
                 )
             if raw.strip():
                 return _Turn([], raw, False, None, linearized_messages)
+            _log_step_without_action(state.step, "empty_response")
             empty_count += 1
             if empty_count <= 2 and attempt.can_retry_automatically():
                 progress(f"⏳ Empty LLM response, retrying ({empty_count}/2)…")
@@ -1493,6 +1596,7 @@ def _dispatch_action(
                 return None
         result = _finish_run(ctx, action_obj, user_goal)
         state.action_accepted = True
+        state.finished = True
         return result
 
     if action == "tool":
@@ -1510,6 +1614,7 @@ def _dispatch_action(
             outcome = _dispatch_tool(ctx, action_obj, progress)
         _duration_ms = (time.time() - _t0) * 1000
         outcome, disposition = consume_execution(outcome)
+        state.count_tool_call(bool(outcome.get("success", False)))
         _emit_tool_trace(
             ctx, tool_name, args, success=outcome.get("success", False),
             duration_ms=_duration_ms,
@@ -1592,10 +1697,11 @@ def _dispatch_action(
             return None
         plan_data = action_obj.get("plan", {})
         plan_disposition: list[str] = ["unknown"]
-        result_msg, new_max_steps, _ = _run_plan(
+        result_msg, new_max_steps, plan_success = _run_plan(
             ctx, plan_data, state.max_steps, progress,
             on_disposition=plan_disposition.append,
         )
+        state.count_tool_call(plan_success)
         if new_max_steps is not None:
             state.max_steps = max(state.step, min(int(new_max_steps), _ABSOLUTE_PLAN_CEILING))
         sink(result_msg)
@@ -1655,20 +1761,21 @@ def _run_single_step(
             return _StepResult(should_continue=True)
 
     state.step += 1
+    agent_logging.bind_step(state.step)
     state.last_action_time = time.time()
 
     active_model = ctx.llm.llm_cfg.get("model", "?")
     agent_logging.log_event(
         agent_logging.LogEvent.STEP_BEGIN, "step begin",
-        level=logging.INFO, logger=slog, step=state.step,
+        level=logging.DEBUG, logger=slog, step=state.step,
         model=active_model,
     )
 
     if ctx.on_step:
         try:
             ctx.on_step(state.step)
-        except Exception:
-            logger.debug("on_step callback failed", exc_info=True)
+        except Exception as exc:
+            _log_handled("on_step callback failed", exc, level=logging.DEBUG, step=state.step)
     progress(f"⚙️ Thinking… (step {state.step})")
 
     if ctx._tool_defs_by_server is None:
@@ -1676,9 +1783,11 @@ def _run_single_step(
             ctx._tool_defs_by_server = _tool_defs_by_server_for_context(ctx)
             ctx._tool_defs_tokens = sum(ctx._tool_defs_by_server.values())
         except Exception as exc:  # noqa: BLE001
-            logger.warning(
-                "tool-def grouping failed (%s); counting the complete definitions "
-                "without ownership lookup", type(exc).__name__,
+            _log_handled(
+                "Tool-definition grouping failed; counting without ownership lookup",
+                exc,
+                with_message=False,
+                step=state.step,
             )
             ctx._tool_defs_by_server = _ownerless_tool_defs_by_server(ctx, set())
             ctx._tool_defs_tokens = sum(ctx._tool_defs_by_server.values())
@@ -1695,7 +1804,13 @@ def _run_single_step(
                 return _StepResult(early_return=mcp_uncertain_result())
             return _StepResult(early_return="[Cancelled]")
         except (LLMError, httpx.HTTPError) as exc:
-            logger.warning("Request preparation failed at step %d: %s", state.step, _classify_llm_error(exc).type)
+            _log_handled(
+                "Request preparation failed",
+                exc,
+                with_message=False,
+                step=state.step,
+                category=_classify_llm_error(exc).type,
+            )
             return _StepResult(early_return=_handle_llm_error(
                 ctx, state, _classify_llm_error(exc), progress, _get_user_goal(state),
             ))
@@ -1714,7 +1829,7 @@ def _run_single_step(
         state.messages = turn.linearized_messages
 
     try:
-        action_obj, sink = _action_from_turn(turn, state)
+        action_obj, sink = _action_from_turn(turn, state, ctx=ctx)
     except ValueError:
         err_msg = _handle_non_json(state, turn)
         if err_msg == _RE_PROMPT:
@@ -1734,29 +1849,32 @@ def _run_single_step(
                 ctx, state, system,
                 tool_defs_by_server=_tool_defs_by_server,
             )
-        except Exception:
-            logger.warning("context snapshot publication failed", exc_info=True)
+        except Exception as exc:
+            _log_handled("Context snapshot publication failed", exc, step=state.step)
         return _StepResult(early_return=final)
 
     # Dispatch sets this marker only after accepting a valid action and recording
     # its result. Corrective refusals such as finish-veto keep the request alive.
     if state.action_accepted:
         state.attempt_state = None
+    elif not state.operator_cancelled:
+        # Refused or unknown actions (finish veto, scheduled plan refusal, ...).
+        _log_step_without_action(state.step, "rejected_action")
 
     if state.operator_cancelled:
         return _StepResult(should_continue=False)
 
     agent_logging.log_event(
         agent_logging.LogEvent.STEP_END, "step end",
-        level=logging.INFO, logger=slog, step=state.step,
+        level=logging.DEBUG, logger=slog, step=state.step,
     )
     try:
         _publish_context_snapshot(
             ctx, state, system,
             tool_defs_by_server=_tool_defs_by_server,
         )
-    except Exception:
-        logger.warning("context snapshot publication failed", exc_info=True)
+    except Exception as exc:
+        _log_handled("Context snapshot publication failed", exc, step=state.step)
     return _StepResult(should_continue=True)
 
 
@@ -1804,6 +1922,46 @@ def _register_turn(ctx: ReactContext) -> None:
         supervisor.register_active_turn(ctx.turn_id)
 
 
+def _run_begin_fields(ctx: ReactContext, user_goal: str) -> dict[str, Any]:
+    """Return RUN_BEGIN fields: model, provider, goal, label (and job if scheduled).
+
+    ``goal`` is passed whole; masking and the shared length cap apply later
+    in the logging chain (emitters never truncate before masking).
+    """
+    cfg = ctx.llm.llm_cfg
+    fields: dict[str, Any] = {
+        "model": cfg.get("model", "?"),
+        "goal": user_goal,
+        "label": ctx.label,
+    }
+    provider = cfg.get("provider_id") or cfg.get("provider")
+    if provider:
+        fields["provider"] = provider
+    if getattr(ctx.builtin_executor, "scheduled", False) is True:
+        # A scheduled run's label is its job tag.
+        fields["job"] = ctx.label
+    return fields
+
+
+def _run_outcome(
+    ctx: ReactContext, state: Optional[_LoopState], error: Optional[BaseException],
+) -> str:
+    """Classify how a run ended for RUN_END: ``done``, ``cancelled`` or ``failed``.
+
+    ``done`` needs an accepted finish action; an operator cancel (or a
+    cancellation exception) is ``cancelled``; every other ending — LLM
+    failure guidance, unparseable output, may-have-run uncertainty or an
+    escaping exception — is ``failed``.
+    """
+    if error is None and state is not None and state.finished:
+        return "done"
+    if isinstance(error, LLMCancelledError) or ctx.cancel_event.is_set():
+        return "cancelled"
+    if error is None and state is not None and state.operator_cancelled:
+        return "cancelled"
+    return "failed"
+
+
 def _react_loop_owned(
     ctx: ReactContext,
     user_goal: str,
@@ -1814,12 +1972,10 @@ def _react_loop_owned(
     """Run the loop; the public wrapper owns all setup and cleanup exceptions."""
     run_start = time.time()
     _ctx_tokens = agent_logging.bind_run_context(trace=ctx.trace_id, agent=ctx.label)
-    active_model = ctx.llm.llm_cfg.get("model", "?")
     agent_logging.log_event(
         agent_logging.LogEvent.RUN_BEGIN, "run begin", level=logging.INFO, logger=slog,
-        model=active_model, goal=user_goal[:80],
+        **_run_begin_fields(ctx, user_goal),
     )
-
     def _progress(msg: str):
         if progress_callback:
             progress_callback(msg)
@@ -1867,7 +2023,7 @@ def _react_loop_owned(
             try:
                 ctx.graph_memory_writer.enqueue(user_goal, source="chat")
             except Exception as _gw_exc:  # noqa: BLE001
-                logger.debug("Graph memory enqueue failed: %s", _gw_exc)
+                _log_handled("Graph memory enqueue failed", _gw_exc, level=logging.DEBUG)
 
         _ensure_tool_defs(ctx, model_catalog_view=request_view)
 
@@ -1905,8 +2061,10 @@ def _react_loop_owned(
                 try:
                     ctx.milestone_notify_fn(state.step)
                     state._last_notified_step = state.step
-                except Exception:
-                    logger.debug("milestone_notify failed", exc_info=True)
+                except Exception as exc:
+                    _log_handled(
+                        "Milestone notification failed", exc, level=logging.DEBUG, step=state.step
+                    )
 
         # Only the operator-cancel path reaches this return (should_continue=False).
         ctx.memory.record_event("Task cancelled by operator")
@@ -1924,8 +2082,10 @@ def _react_loop_owned(
                     ctx.checkpoint_store.delete(ctx.trace_id)
                 else:
                     ctx.checkpoint_store.delete(ctx.trace_id, owner=ctx.checkpoint_owner)
-            except (OSError, RuntimeError):
-                logger.warning("Cancelled-run checkpoint cleanup was blocked; preserving recovery data")
+            except (OSError, RuntimeError) as exc:
+                _log_handled(
+                    "Cancelled-run checkpoint cleanup was blocked; preserving recovery data", exc
+                )
         # Canonical turn-drain boundary: the depth-0 turn cancels and awaits its
         # owned on-demand children here, publishing drain progress. Grants and
         # staged tokens are cleared by the caller only after this returns, and
@@ -1942,22 +2102,26 @@ def _react_loop_owned(
                             "__DRAINING__:"
                             + ",".join(agent_id for agent_id, _status in draining)
                         )
-                    except Exception:  # noqa: BLE001
-                        logger.warning("draining progress publication failed", exc_info=True)
+                    except Exception as exc:  # noqa: BLE001
+                        _log_handled("Draining progress publication failed", exc)
                 try:
                     drain_errors = supervisor.drain_owned_children(
                         ctx.turn_id, cancel=True
                     )
                 except Exception as drain_exc:  # noqa: BLE001
+                    _log_handled("Turn drain failed", drain_exc, level=logging.ERROR)
                     drain_errors = [f"turn drain failed: {drain_exc}"]
                 for drain_error in drain_errors:
-                    logger.error("sub-agent lifecycle cleanup failed: %s", drain_error)
+                    agent_logging.log_failure(
+                        __name__,
+                        "Sub-agent lifecycle cleanup failed",
+                        agent_logging.FailureInfo("drain_error", None, str(drain_error)),
+                        level=logging.ERROR,
+                    )
                     try:
                         _progress(f"__DRAIN_ERROR__:{drain_error}")
-                    except Exception:  # noqa: BLE001
-                        logger.warning(
-                            "drain error progress publication failed", exc_info=True
-                        )
+                    except Exception as exc:  # noqa: BLE001
+                        _log_handled("Drain error progress publication failed", exc)
             finally:
                 supervisor.unregister_active_turn(ctx.turn_id)
         if ctx.context_monitor is not None:
@@ -1965,8 +2129,8 @@ def _react_loop_owned(
                 last = ctx.context_monitor.read()
                 if last is not None:
                     ctx.context_monitor.publish(dataclass_replace(last, is_live=False))
-            except Exception:
-                logger.warning("context snapshot publication failed", exc_info=True)
+            except Exception as exc:
+                _log_handled("Final context snapshot publication failed", exc)
         agent_logging.log_event(
             agent_logging.LogEvent.RUN_END,
             "run end",
@@ -1975,6 +2139,10 @@ def _react_loop_owned(
             model=ctx.llm.llm_cfg.get("model", "?"),
             steps=state.step if state is not None else 0,
             dur_ms=int((time.time() - run_start) * 1000),
+            tool_calls=state.tool_calls if state is not None else 0,
+            tool_failures=state.tool_failures if state is not None else 0,
+            llm_calls=state.llm_calls if state is not None else 0,
+            outcome=_run_outcome(ctx, state, sys.exc_info()[1]),
         )
         agent_logging.reset_run_context(_ctx_tokens)
 
@@ -2039,47 +2207,60 @@ def _run_plan(
     _t0 = time.time()
     plan_success = True
     _trace_disposition = "unknown"
-    progress("📋 Executing plan…")
-    logger.info("plan | description: %s", plan_data.get("description", "")[:60])
-    try:
-        reject_generation_controls(plan_data)
-        steps_raw = plan_data.get("steps", [])
-        steps = [
-            PlanStep(
-                id=s["id"],
-                tool=s["tool"],
-                args=s.get("args", {}),
-                depends_on=s.get("depends_on", []),
-                description=s.get("description", ""),
+    # The plan is one tool call (tool = "plan"): its call_id is bound while the
+    # plan runs, so step and diagnostic runs record it as parent_call_id.
+    with _tool_span(
+        "plan", args={"description": plan_data.get("description", "")}, ctx=ctx,
+    ) as plan_span:
+        progress("📋 Executing plan…")
+        logger.info(
+            "plan | description: %s",
+            masked_preview(str(plan_data.get("description", "")), _log_needles(ctx), 60),
+        )
+        try:
+            reject_generation_controls(plan_data)
+            steps_raw = plan_data.get("steps", [])
+            steps = [
+                PlanStep(
+                    id=s["id"],
+                    tool=s["tool"],
+                    args=s.get("args", {}),
+                    depends_on=s.get("depends_on", []),
+                    description=s.get("description", ""),
+                )
+                for s in steps_raw
+            ]
+            plan = ExecutionPlan(
+                description=plan_data.get("description", ""),
+                steps=steps,
+                timeout=plan_data.get("timeout", 300),
             )
-            for s in steps_raw
-        ]
-        plan = ExecutionPlan(
-            description=plan_data.get("description", ""),
-            steps=steps,
-            timeout=plan_data.get("timeout", 300),
-        )
-        executor = PlanExecutor(
-            max_concurrent=ctx.max_subagents, work_tracker=ctx.plan_work_tracker,
-            mcp_uncertainty=ctx.mcp_uncertainty,
-        )
-        plan_result, plan_disposition = consume_execution(
-            executor.execute(plan, ctx, progress_cb=progress)
-        )
-        _trace_disposition = plan_disposition
-        if on_disposition is not None:
-            on_disposition(plan_disposition)
-        logger.info("plan | completed | results: %d", len(plan_result.get("results", {})))
-        if max_steps > old_max_steps:
-            max_steps = old_max_steps + 10
-            if max_steps > _ABSOLUTE_PLAN_CEILING:
-                max_steps = _ABSOLUTE_PLAN_CEILING
-            logger.info("plan | adjusted max_steps to %d after completion", max_steps)
-        result_msg = f"Plan execution results:\n{json.dumps(plan_result, ensure_ascii=False, indent=2)}"
-    except Exception as exc:
-        plan_success = False
-        result_msg = f"Plan execution failed: {type(exc).__name__}: {exc}"
-        logger.error(result_msg)
+            executor = PlanExecutor(
+                max_concurrent=ctx.max_subagents, work_tracker=ctx.plan_work_tracker,
+                mcp_uncertainty=ctx.mcp_uncertainty,
+            )
+            plan_result, plan_disposition = consume_execution(
+                executor.execute(plan, ctx, progress_cb=progress)
+            )
+            _trace_disposition = plan_disposition
+            if on_disposition is not None:
+                on_disposition(plan_disposition)
+            logger.info("plan | completed | results: %d", len(plan_result.get("results", {})))
+            if max_steps > old_max_steps:
+                max_steps = old_max_steps + 10
+                if max_steps > _ABSOLUTE_PLAN_CEILING:
+                    max_steps = _ABSOLUTE_PLAN_CEILING
+                logger.info("plan | adjusted max_steps to %d after completion", max_steps)
+            result_msg = f"Plan execution results:\n{json.dumps(plan_result, ensure_ascii=False, indent=2)}"
+        except Exception as exc:
+            plan_success = False
+            result_msg = f"Plan execution failed: {type(exc).__name__}: {exc}"
+            _log_handled("Plan execution failed", exc, level=logging.ERROR)
+        plan_span.record({
+            "success": plan_success,
+            "exit_code": 0 if plan_success else -1,
+            "error": "" if plan_success else result_msg,
+        })
 
     _duration_ms = (time.time() - _t0) * 1000
     _emit_tool_trace(ctx, "plan", plan_data, success=plan_success, duration_ms=_duration_ms,
@@ -2147,10 +2328,17 @@ def _finish_run(
             _thread.start()
             logger.debug("Strategy extraction thread started")
         except Exception as _se_exc:  # noqa: BLE001
-            logger.debug("Strategy extraction start failed: %s", _se_exc)
+            _log_handled("Strategy extraction start failed", _se_exc, level=logging.DEBUG)
     if ctx.working:
         ctx.working.clear()
     return result
+
+
+def _log_needles(ctx: Optional[ReactContext]) -> tuple[str, ...]:
+    """Return the shared masking set's log needles for *ctx* (empty without one)."""
+    registry = getattr(getattr(ctx, "builtin_executor", None), "_secret_registry", None)
+    log_needles = getattr(registry, "log_needles", None)
+    return tuple(log_needles()) if callable(log_needles) else ()
 
 
 def _emit_tool_lifecycle(
@@ -2159,6 +2347,8 @@ def _emit_tool_lifecycle(
     outcome_or_exc: object,
     *,
     auth_recheck: Optional[tuple[ReactContext, str]] = None,
+    span_fields: Optional[dict[str, Any]] = None,
+    needles: tuple[str, ...] = (),
 ) -> Optional[dict]:
     """Emit matching TOOL_END or TOOL_FAILED events for a completed tool call.
 
@@ -2168,23 +2358,33 @@ def _emit_tool_lifecycle(
     lifecycle events to ``slog``, and returns the final outcome dict when an
     outcome was supplied, or ``None`` when an exception was supplied.
 
+    ``span_fields`` (``tool``, ``args`` and ``server`` for MCP tools) are
+    repeated on the closing record. Failures add ``exit_code``, ``error_type``,
+    ``http_status`` (when known) and a never-empty ``err``; result payloads are
+    never logged.
+
     For MCP calls, pass ``auth_recheck=(ctx, tool_name)`` so that the helper can
     translate an MCP auth failure into the standard error result dict before
     emitting TOOL_FAILED.
     """
+    fields = dict(span_fields or {"tool": tool_name})
     dur_ms = int((time.perf_counter() - start) * 1000)
     if isinstance(outcome_or_exc, BaseException):
         # Only TOOL_FAILED here — an additional ERROR event would double-count
-        # the same failure for anything aggregating agent.jsonl by event_type.
+        # the same failure for anything aggregating the store by event_type.
+        failure = agent_logging.classify_failure(outcome_or_exc)
+        status = {} if failure.http_status is None else {"http_status": failure.http_status}
         agent_logging.log_event(
             agent_logging.LogEvent.TOOL_FAILED,
             f"tool failed: {tool_name}",
             level=logging.ERROR,
             logger=slog,
-            tool=tool_name,
+            **fields,
             dur_ms=dur_ms,
-            exit=-1,
-            err=str(outcome_or_exc),
+            exit_code=-1,
+            error_type=failure.error_type,
+            err=failure.message or "exit_code=-1; no error text",
+            **status,
         )
         return None
 
@@ -2200,20 +2400,24 @@ def _emit_tool_lifecycle(
             f"tool end: {tool_name}",
             level=logging.INFO,
             logger=slog,
-            tool=tool_name,
+            **fields,
             dur_ms=dur_ms,
-            exit=outcome.get("exit_code", 0),
+            exit_code=outcome.get("exit_code", 0),
         )
     else:
+        failure = agent_logging.classify_failure(outcome)
+        status = {} if failure.http_status is None else {"http_status": failure.http_status}
         agent_logging.log_event(
             agent_logging.LogEvent.TOOL_FAILED,
             f"tool failed: {tool_name}",
             level=logging.ERROR,
             logger=slog,
-            tool=tool_name,
+            **fields,
             dur_ms=dur_ms,
-            exit=outcome.get("exit_code", -1),
-            err=outcome.get("error", "") or "",
+            exit_code=outcome.get("exit_code", -1),
+            error_type=failure.error_type,
+            err=failure_err_text(outcome, needles),
+            **status,
         )
     return outcome
 
@@ -2235,32 +2439,55 @@ class _ToolSpanOutcome:
 
 
 @contextmanager
-def _tool_span(tool_name: str, *, mcp_auth: Optional[tuple[ReactContext, str]] = None):
+def _tool_span(
+    tool_name: str,
+    *,
+    args: Optional[dict] = None,
+    server: str = "",
+    ctx: Optional[ReactContext] = None,
+    mcp_auth: Optional[tuple[ReactContext, str]] = None,
+):
     """Context manager emitting TOOL_START / TOOL_END / TOOL_FAILED lifecycle events.
 
     Yields a :class:`_ToolSpanOutcome`; the body must call ``record(outcome)`` so
     the span can emit the matching terminal event (or an exception can be raised
     out of the block).  For MCP tools pass ``mcp_auth=(ctx, tool_name)`` so that
     authentication failures are translated before the failure event is emitted —
-    read the translated dict from ``.outcome`` after the block exits.
+    read the translated dict from ``.outcome`` after the block exits. A fresh
+    ``call_id`` is bound for the whole span (start, body and closing record).
+
+    Every record carries ``tool``, ``args`` (compact summary of the masked
+    arguments) and, for MCP tools, ``server``.
     """
-    agent_logging.log_event(
-        agent_logging.LogEvent.TOOL_START,
-        f"tool start: {tool_name}",
-        level=logging.INFO,
-        logger=slog,
-        tool=tool_name,
-    )
-    start = time.perf_counter()
-    span = _ToolSpanOutcome()
-    try:
-        yield span
-    except Exception as exc:
-        _emit_tool_lifecycle(tool_name, start, exc)
-        raise
-    final = _emit_tool_lifecycle(tool_name, start, span.outcome, auth_recheck=mcp_auth)
-    if final is not None:
-        span.outcome = final
+    owner = ctx if ctx is not None else (mcp_auth[0] if mcp_auth is not None else None)
+    needles = _log_needles(owner)
+    span_fields: dict[str, Any] = {
+        "tool": tool_name,
+        "args": masked_args_repr(tool_name, args or {}, needles),
+    }
+    if server:
+        span_fields["server"] = server
+    with agent_logging.call_scope():
+        agent_logging.log_event(
+            agent_logging.LogEvent.TOOL_START,
+            f"tool start: {tool_name}",
+            level=logging.INFO,
+            logger=slog,
+            **span_fields,
+        )
+        start = time.perf_counter()
+        span = _ToolSpanOutcome()
+        try:
+            yield span
+        except Exception as exc:
+            _emit_tool_lifecycle(tool_name, start, exc, span_fields=span_fields, needles=needles)
+            raise
+        final = _emit_tool_lifecycle(
+            tool_name, start, span.outcome, auth_recheck=mcp_auth,
+            span_fields=span_fields, needles=needles,
+        )
+        if final is not None:
+            span.outcome = final
 
 
 def _dispatch_tool(
@@ -2344,7 +2571,12 @@ def _dispatch_tool(
     # translation only), so a scheduled-origin call can never reach the
     # operator's confirmation channel — denial is structural, not a check.
     if ctx.mcp_manager and ctx.mcp_manager.has_tool(tool_name):
-        with _tool_span(tool_name, mcp_auth=(ctx, tool_name)) as span:
+        server = ctx.mcp_manager.server_name_for_tool(tool_name)
+        with _tool_span(
+            tool_name, args=args,
+            server=server if isinstance(server, str) else "",
+            mcp_auth=(ctx, tool_name),
+        ) as span:
             span.record(ctx.mcp_manager.call_tool(
                 tool_name, args,
                 owner=ctx.mcp_uncertainty, cancel_event=ctx.cancel_event,

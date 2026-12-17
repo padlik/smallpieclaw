@@ -144,7 +144,9 @@ def _log_query_compile_where(filters: LogQueryFilters) -> tuple[str, list]:
     * ``level`` (min): ``level IN (...)`` over the ordered set of stored
       lowercase names whose numeric value is >= ``min_level``.
     * ``event_type``: ``event_type = ?``.
-    * ``tool``: ``json_extract(extra, '$.tool') = ?``.
+    * ``tool``: ``(tool = ? OR json_extract(extra, '$.tool') = ?)`` — matches
+      rows with the promoted ``tool`` column and older rows that keep the
+      tool name only inside ``extra``.
     * ``since``: ``ts >= ?`` (ISO prefix comparison).
     * ``text``: ``instr(search_text, ?) > 0`` with the casefolded needle;
       ``%``/``_`` are ordinary characters.
@@ -177,8 +179,8 @@ def _log_query_compile_where(filters: LogQueryFilters) -> tuple[str, list]:
         params.append(filters.event_type)
 
     if filters.tool:
-        parts.append("json_extract(extra, '$.tool') = ?")
-        params.append(filters.tool)
+        parts.append("(tool = ? OR json_extract(extra, '$.tool') = ?)")
+        params.extend((filters.tool, filters.tool))
 
     if filters.since:
         parts.append("ts >= ?")

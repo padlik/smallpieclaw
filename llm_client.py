@@ -85,6 +85,58 @@ def is_official_ollama_origin(base_url: str) -> bool:
         return False
 
 
+@dataclass
+class CallStats:
+    """Usage and finish reason reported during one chat invocation (LLM_END).
+
+    ``None`` means the provider did not report the value; LLM_END omits it.
+    """
+
+    tokens_in: int | None = None
+    tokens_out: int | None = None
+    finish_reason: str | None = None
+
+    def add_usage(self, prompt: int, completion: int) -> None:
+        """Add one usage report (adapters may report more than once)."""
+        self.tokens_in = (self.tokens_in or 0) + prompt
+        self.tokens_out = (self.tokens_out or 0) + completion
+
+    def end_fields(self) -> dict[str, Any]:
+        """Return the reported values as LLM_END fields, omitting absent ones."""
+        fields = {
+            "tokens_in": self.tokens_in,
+            "tokens_out": self.tokens_out,
+            "finish_reason": self.finish_reason,
+        }
+        return {key: value for key, value in fields.items() if value is not None}
+
+
+# The accumulator of the chat invocation running in this context, if any.
+_call_stats_var: contextvars.ContextVar[CallStats | None] = contextvars.ContextVar(
+    "llm_call_stats", default=None
+)
+
+
+def _log_llm_failed(
+    model: str, provider: str, dur_ms: int, exc: BaseException, category: str,
+) -> None:
+    """Emit the one LLM_FAILED that closes an LLM span; never provider text."""
+    failure = agent_logging.classify_failure(exc, with_message=False)
+    status = {} if failure.http_status is None else {"http_status": failure.http_status}
+    agent_logging.log_event(
+        agent_logging.LogEvent.LLM_FAILED,
+        f"LLM request failed: {model}",
+        level=logging.ERROR,
+        logger=slog,
+        model=model,
+        provider=provider,
+        dur_ms=dur_ms,
+        error_type=failure.error_type,
+        err=category,
+        **status,
+    )
+
+
 def _safe_llm_failure_category(exc: Exception) -> str:
     """Map classified chat failures to fixed, non-sensitive log categories."""
     if isinstance(exc, LLMCancelledError):
@@ -416,34 +468,67 @@ class LLMClient:
         mode: str,
         invoke: Callable[[], _ChatResult],
     ) -> _ChatResult:
-        """Emit one structured request event and one safe event per classified failure."""
+        """Emit LLM_CALL and exactly one closing LLM_END or LLM_FAILED.
+
+        Both records share a fresh ``call_id`` and carry ``model`` and
+        ``provider``. LLM_END adds ``dur_ms`` plus the usage and finish reason
+        collected in this invocation's :class:`CallStats` (only when reported);
+        LLM_FAILED adds ``dur_ms``, ``error_type``, ``http_status`` (when known)
+        and a fixed, non-sensitive ``err`` category — never provider text.
+        """
         model = self._run_model.model.upstream_id
+        provider = self._run_model.model.provider_id
         suffix = " (tools)" if mode == "native tools" else ""
-        agent_logging.log_event(
-            agent_logging.LogEvent.LLM_CALL,
-            f"LLM request{suffix} → {model}",
-            level=logging.INFO,
-            logger=slog,
-            model=model,
-        )
-        started = time.monotonic()
-        try:
-            return invoke()
-        except _LLM_CHAT_ERRORS as exc:
-            if not isinstance(exc, LLMCancelledError) and self._cancel_requested():
-                # A cancel that raced a failed reply is a cancellation, never a request failure.
-                raise LLMCancelledError("LLM request cancelled") from None
-            duration_ms = max(0, int((time.monotonic() - started) * 1000))
+        with agent_logging.call_scope():
             agent_logging.log_event(
-                agent_logging.LogEvent.LLM_FAILED,
-                f"LLM request failed: {model}",
-                level=logging.ERROR,
+                agent_logging.LogEvent.LLM_CALL,
+                f"LLM request{suffix} → {model}",
+                level=logging.INFO,
                 logger=slog,
                 model=model,
-                dur_ms=duration_ms,
-                err=_safe_llm_failure_category(exc),
+                provider=provider,
             )
-            raise
+            stats = CallStats()
+            stats_token = _call_stats_var.set(stats)
+            started = time.monotonic()
+            try:
+                result = invoke()
+            except _LLM_CHAT_ERRORS as exc:
+                if not isinstance(exc, LLMCancelledError) and self._cancel_requested():
+                    # A cancel that raced a failed reply is a cancellation, never a request failure.
+                    raise LLMCancelledError("LLM request cancelled") from None
+                _log_llm_failed(
+                    model, provider, self._elapsed_ms(started), exc, _safe_llm_failure_category(exc),
+                )
+                raise
+            except Exception as exc:
+                # Unexpected adapter/callback failure: close the span once by class and a
+                # fixed category, then re-raise it unchanged. A cancel that raced it is a
+                # cancellation, never a request failure, so nothing is recorded then;
+                # BaseException interruptions (cancellation) are never recorded here.
+                if not self._cancel_requested():
+                    _log_llm_failed(
+                        model, provider, self._elapsed_ms(started), exc, "unexpected_error",
+                    )
+                raise
+            finally:
+                _call_stats_var.reset(stats_token)
+            agent_logging.log_event(
+                agent_logging.LogEvent.LLM_END,
+                f"LLM reply ← {model}",
+                level=logging.INFO,
+                logger=slog,
+                model=model,
+                provider=provider,
+                dur_ms=self._elapsed_ms(started),
+                **stats.end_fields(),
+            )
+            return result
+
+    @staticmethod
+    def _elapsed_ms(started: float) -> int:
+        """Return whole milliseconds since the ``time.monotonic()`` value *started*."""
+        return max(0, int((time.monotonic() - started) * 1000))
 
     def _invoke_provider(
         self,
@@ -516,6 +601,7 @@ class LLMClient:
             mode=mode,
             send_json=lambda payload: self._send_json(payload, mode),
             track_usage=self._track_usage,
+            track_finish=self._track_finish,
             caller_tag=self._caller_tag,
             cancel_event=self._cancel_event,
             ollama_client=self._ollama_client,
@@ -799,7 +885,16 @@ class LLMClient:
             ) from None
         raise AssertionError("unreachable")
 
+    def _track_finish(self, reason: str) -> None:
+        """Record the provider's finish reason for the running invocation."""
+        stats = _call_stats_var.get()
+        if stats is not None and isinstance(reason, str) and reason:
+            stats.finish_reason = reason
+
     def _track_usage(self, prompt: int, completion: int) -> None:
+        stats = _call_stats_var.get()
+        if stats is not None:
+            stats.add_usage(prompt, completion)
         today = date.today()
         if today != self._usage_date:
             self._usage_date = today

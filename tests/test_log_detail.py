@@ -19,7 +19,9 @@ import structlog
 from builtin_tools.descriptors import BUILTIN_TOOLS
 from builtin_tools.schemas import BUILTIN_TOOL_SCHEMAS
 from config_schema import ExecutorPaths
-from sqlite_log import SCHEMA_DDL, record_to_row
+from secret_masking import SecretRegistry
+from sqlite_log import INSERT_EVENT_SQL, SCHEMA_DDL, record_to_row
+from vault import VaultSnapshot
 
 TRACE_A = "r-aaaaaaaa"
 TRACE_VALID = "r-1a2b3c4d"
@@ -34,6 +36,11 @@ def _clear_contextvars():
     structlog.contextvars.clear_contextvars()
 
 
+
+def _registry_from(vault: os.PathLike[str]) -> SecretRegistry:
+    """Shared masking set built from a test vault file (read once, as at boot)."""
+    return SecretRegistry.from_boot(VaultSnapshot.load(str(vault)))
+
 def _insert_records(path: str, records: list[dict]) -> None:
     """Create schema and insert records using the standard row layout."""
     conn = sqlite3.connect(path)
@@ -41,11 +48,7 @@ def _insert_records(path: str, records: list[dict]) -> None:
     if records:
         rows = [record_to_row(rec) for rec in records]
         conn.executemany(
-            """
-            INSERT INTO events
-            (ts, level, logger, agent, trace, prompt_id, event_type, msg, extra, search_text)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
+            INSERT_EVENT_SQL,
             rows,
         )
     conn.commit()
@@ -385,6 +388,7 @@ class TestLogDetailOversized:
         assert payload["dump_path"] == str(expected_path.resolve())
         assert json.loads(expected_path.read_text(encoding="utf-8")) == {
             **self._oversized_record(TRACE_VALID),
+            "introspection": 0,
             "id": 1,
         }
         assert sentinel.read_text(encoding="utf-8") == "outside remains unchanged"
@@ -416,6 +420,7 @@ class TestLogDetailOversized:
         assert payload["dump_path"] == str(expected_path.resolve())
         assert json.loads(expected_path.read_text(encoding="utf-8")) == {
             **self._oversized_record(TRACE_VALID),
+            "introspection": 0,
             "id": 1,
         }
         assert not outside_target.exists()
@@ -580,7 +585,7 @@ if __name__ == "__main__":
 
 
 class TestLogDetailReadTimeRedaction:
-    """log_detail redacts against the CURRENT vault, not only the ingestion snapshot."""
+    """log_detail redacts against the shared masking set, not only the ingestion pass."""
 
     SECRET = "LateAddedCred42"
 
@@ -593,7 +598,7 @@ class TestLogDetailReadTimeRedaction:
             paths=ExecutorPaths(
                 results_dir=str(tmp_path / "results"),
                 log_store_path=path,
-                vault_path=str(vault),
+                secret_registry=_registry_from(vault),
             ),
         )
 
@@ -650,7 +655,7 @@ def _query(exc, **filters) -> dict:
 
 
 class TestLogQueryReadTimeRedaction:
-    """log_query applies the same current-vault structural redaction as log_detail."""
+    """log_query applies the same shared-masking-set structural redaction as log_detail."""
 
     SECRET = "LateAddedCred42"
 
@@ -669,7 +674,7 @@ class TestLogQueryReadTimeRedaction:
         vault = tmp_path / "vault.toml"
         vault.write_text(vault_text)
         exc = make_builtin_executor(
-            paths=ExecutorPaths(log_store_path=path, vault_path=str(vault)),
+            paths=ExecutorPaths(log_store_path=path, secret_registry=_registry_from(vault)),
             max_output=1_000_000,
         )
         return exc, vault
@@ -698,13 +703,14 @@ class TestLogQueryReadTimeRedaction:
         assert payload["count"] == 1
         assert self.SECRET not in json.dumps(payload)
 
-    def test_secret_added_mid_session_is_redacted_on_next_query(
+    def test_secret_registered_mid_session_is_redacted_on_next_query(
         self, make_builtin_executor, tmp_path
     ):
-        exc, vault = self._executor(make_builtin_executor, tmp_path, 'other = "x"\n')
+        exc, _vault = self._executor(make_builtin_executor, tmp_path, 'other = "x"\n')
         assert self.SECRET in json.dumps(_query(exc, trace=TRACE_A, level="error"))
 
-        vault.write_text(f'other = "x"\nlate_key = "{self.SECRET}"\n')
+        # Vault edits need a restart; secrets obtained at run time are registered.
+        exc._secret_registry.register_secret(self.SECRET)
 
         assert self.SECRET not in json.dumps(_query(exc, trace=TRACE_A, level="error"))
 
@@ -718,7 +724,7 @@ class TestReadTimeRedactionKeepsRecordSchema:
         vault = tmp_path / "vault.toml"
         vault.write_text(secrets_toml)
         return make_builtin_executor(
-            paths=ExecutorPaths(log_store_path=path, vault_path=str(vault)),
+            paths=ExecutorPaths(log_store_path=path, secret_registry=_registry_from(vault)),
             max_output=1_000_000,
         )
 
@@ -793,7 +799,7 @@ def test_log_detail_nested_json_credential_not_recoverable(
     vault = tmp_path / "vault.toml"
     vault.write_text(f"late_key = '{secret}'\n")
     exc = make_builtin_executor(
-        paths=ExecutorPaths(log_store_path=path, vault_path=str(vault))
+        paths=ExecutorPaths(log_store_path=path, secret_registry=_registry_from(vault))
     )
 
     text = _detail(exc, 1)["record"]["msg"]
@@ -824,7 +830,7 @@ def test_log_detail_unicode_escaped_credential_not_recoverable(
     vault = tmp_path / "vault.toml"
     vault.write_text(f"late_key = '{secret}'\n")
     exc = make_builtin_executor(
-        paths=ExecutorPaths(log_store_path=path, vault_path=str(vault))
+        paths=ExecutorPaths(log_store_path=path, secret_registry=_registry_from(vault))
     )
 
     text = _detail(exc, 1)["record"]["msg"]
@@ -891,7 +897,7 @@ def _oracle_executor(make_builtin_executor, tmp_path, secret: str, msg: str):
     vault = tmp_path / "vault.toml"
     vault.write_text(f"late_key = {json.dumps(secret)}\n")
     return make_builtin_executor(
-        paths=ExecutorPaths(log_store_path=path, vault_path=str(vault)),
+        paths=ExecutorPaths(log_store_path=path, secret_registry=_registry_from(vault)),
         max_output=1_000_000,
     )
 
@@ -934,7 +940,7 @@ def test_oversized_dump_python_and_url_spellings_not_recoverable(
     vault.write_text(f"late_key = {json.dumps(secret)}\n")
     exc = make_builtin_executor(
         paths=ExecutorPaths(
-            results_dir=str(tmp_path / "results"), log_store_path=path, vault_path=str(vault)
+            results_dir=str(tmp_path / "results"), log_store_path=path, secret_registry=_registry_from(vault)
         ),
         max_output=1_000_000,
     )
@@ -1043,7 +1049,7 @@ def test_oversized_dump_round6_spellings_not_recoverable(
     vault.write_text(f"late_key = {json.dumps(secret)}\n")
     exc = make_builtin_executor(
         paths=ExecutorPaths(
-            results_dir=str(tmp_path / "results"), log_store_path=path, vault_path=str(vault)
+            results_dir=str(tmp_path / "results"), log_store_path=path, secret_registry=_registry_from(vault)
         ),
         max_output=1_000_000,
     )
@@ -1097,7 +1103,7 @@ def _malformed_executor(make_builtin_executor, tmp_path, secret: str):
     vault = tmp_path / "vault.toml"
     vault.write_text(f"late_key = {json.dumps(secret)}\n")
     return make_builtin_executor(
-        paths=ExecutorPaths(log_store_path=path, vault_path=str(vault)),
+        paths=ExecutorPaths(log_store_path=path, secret_registry=_registry_from(vault)),
         max_output=1_000_000,
     )
 
@@ -1162,7 +1168,7 @@ def test_oversized_dump_independent_percent_run_readings_not_recoverable(
     vault.write_text(f"late_key = {json.dumps(_SPLIT_SECRET)}\n")
     exc = make_builtin_executor(
         paths=ExecutorPaths(
-            results_dir=str(tmp_path / "results"), log_store_path=path, vault_path=str(vault)
+            results_dir=str(tmp_path / "results"), log_store_path=path, secret_registry=_registry_from(vault)
         ),
         max_output=1_000_000,
     )
@@ -1249,7 +1255,7 @@ def test_oversized_dump_replacement_reading_not_recoverable(
     vault.write_text(f"late_key = {json.dumps(secret)}\n")
     exc = make_builtin_executor(
         paths=ExecutorPaths(
-            results_dir=str(tmp_path / "results"), log_store_path=path, vault_path=str(vault)
+            results_dir=str(tmp_path / "results"), log_store_path=path, secret_registry=_registry_from(vault)
         ),
         max_output=1_000_000,
     )
@@ -1289,3 +1295,81 @@ def test_log_detail_malformed_percent_bytes_pass_through_without_a_replacement_s
     exc = _oracle_executor(make_builtin_executor, tmp_path, "ab12ba21", msg)
 
     assert _detail(exc, 1)["record"]["msg"] == msg
+
+
+class TestLogDetailRegistryMasking:
+    """Task 3.6: log_detail masks registry values, including runtime registrations."""
+
+    def _executor(self, make_builtin_executor, tmp_path, registry, vault_path: str = ""):
+        path = str(tmp_path / "detail.sqlite")
+        _insert_records(path, [{"ts": "2026-07-05T10:00:00", "trace": TRACE_A,
+                                "level": "error", "msg": "refresh with ya29.token-value"}])
+        return make_builtin_executor(
+            paths=ExecutorPaths(log_store_path=path, vault_path=vault_path, secret_registry=registry),
+        )
+
+    def test_token_registered_after_startup_is_masked(self, make_builtin_executor, tmp_path):
+        from secret_masking import SecretRegistry
+
+        registry = SecretRegistry()
+        exc = self._executor(make_builtin_executor, tmp_path, registry)
+        registry.register_secret("ya29.token-value")
+        assert "ya29.token-value" not in json.dumps(_detail(exc, 1))
+
+    def test_vault_file_is_not_opened(self, make_builtin_executor, tmp_path, monkeypatch):
+        import builtins
+
+        from secret_masking import SecretRegistry
+
+        vault = tmp_path / "vault.toml"
+        vault.write_text('TOKEN = "ya29.token-value"\n')
+        exc = self._executor(make_builtin_executor, tmp_path, SecretRegistry(), vault_path=str(vault))
+        opened: list[str] = []
+        real_open = builtins.open
+        monkeypatch.setattr(builtins, "open", lambda f, *a, **k: (
+            opened.append(str(f)) if str(f) == str(vault) else None) or real_open(f, *a, **k))
+        _detail(exc, 1)
+        assert opened == []
+
+
+class TestLogDetailNewColumns:
+    def test_detail_record_carries_new_columns_top_level(self, make_builtin_executor, tmp_path):
+        path = str(tmp_path / "agent_logs.sqlite")
+        _insert_records(path, [{
+            "ts": "2026-07-05T10:00:00", "level": "error", "trace": "r-aaaaaaaa",
+            "event_type": "TOOL_FAILED", "msg": "tool failed", "tool": "shell",
+            "call_id": "a1b2c3d4e5f6", "step": 3, "exit_code": 2, "err": "boom",
+        }])
+        exc = make_builtin_executor(log_store_path=path)
+
+        record = _detail(exc, 1)["record"]
+
+        assert record["call_id"] == "a1b2c3d4e5f6"
+        assert record["step"] == 3
+        assert record["exit_code"] == 2
+        assert record["introspection"] == 0
+        assert record["err"] == "boom"
+
+
+# ---------------------------------------------------------------------------
+# Task 10.2 (D10): log_detail is introspection
+# ---------------------------------------------------------------------------
+
+from tests.test_log_query import _fp, _lifecycle, _max_id, _rows_after  # noqa: E402
+
+
+class TestLogDetailIntrospection:
+    @pytest.mark.parametrize(("found", "rows"), [(True, 1), (False, 0)])
+    def test_records_marked_fingerprinted_with_rows(self, live_store, found, rows):
+        import agent_logging as al
+
+        ex, db = live_store
+        al.get_logger("synthetic").warning("seed")
+        target = _max_id(db) if found else 10**9
+        start = _max_id(db)
+        ex.execute("log_detail", {"id": target})
+        written = _rows_after(db, start)
+        assert written and all(r["introspection"] == 1 for r in written)
+        assert _lifecycle(written, "TOOL_START")["args"] == _fp({"id": target})
+        end = _lifecycle(written, "TOOL_END")
+        assert (end["args"], end["rows"]) == (_fp({"id": target}), rows)

@@ -345,3 +345,21 @@ class TestTraceGatedAuthUrlLogging:
             "no send_oauth_prompt" in rec.message and auth_url in rec.message
             for rec in caplog.records
         )
+
+
+class TestTokenWriteRecord:
+    """Task 3.7 / D9: token persistence is a DEBUG record without the scope list."""
+
+    def test_tokens_written_record_is_debug_without_scope(self, tmp_path: Path, caplog):
+        from mcp.shared.auth import OAuthToken
+
+        storage = FileTokenStorage(
+            server_name="srv", mcp_tokens_dir=tmp_path, client_id="cid", client_secret="csec",
+        )
+        with caplog.at_level(logging.DEBUG, logger="mcp_oauth"):
+            asyncio.run(storage.set_tokens(
+                OAuthToken(access_token="synthetic-access-A1", scope="read write")
+            ))
+        (record,) = [r for r in caplog.records if "tokens written to disk" in r.getMessage()]
+        assert record.levelno == logging.DEBUG
+        assert "scope" not in record.getMessage() and "read write" not in record.getMessage()

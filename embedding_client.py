@@ -8,11 +8,13 @@ from urllib.parse import urlsplit
 
 import httpx
 
+import agent_logging
 from config_schema import (
     EmbeddingsConfig,
     _expand_value,
-    _load_vault,
+    _vault_snapshot,
 )
+from vault import VaultSnapshot
 
 _SUPPORTED = frozenset({"openai", "google"})
 _REQUEST_TIMEOUT = 120.0
@@ -54,6 +56,7 @@ class EmbeddingClient:
         vault_file: str | None = None,
         http_client: httpx.Client | None = None,
         cancel_event: threading.Event | None = None,
+        vault: VaultSnapshot | None = None,
     ) -> None:
         """Resolve the four explicit settings and create an isolated transport."""
         self._cancel_event = cancel_event
@@ -64,19 +67,28 @@ class EmbeddingClient:
         self._settings: _ResolvedSettings | None = None
         self._timeout = _REQUEST_TIMEOUT
         self._unavailable_reason = ""
+        self._unavailable_error_type = ""
         try:
-            self._settings = validate_embedding_settings(embeddings, vault_file)
+            self._settings = validate_embedding_settings(embeddings, vault_file, vault=vault)
         except ValueError as exc:
+            # validate_embedding_settings raises fixed, value-free messages.
             self._unavailable_reason = str(exc)
-        except Exception:
+            self._unavailable_error_type = type(exc).__name__
+        except Exception as exc:
             # Credential resolver/config exceptions can contain a source value or
             # path; retain only an actionable category for degraded startup.
             self._unavailable_reason = "embedding settings or credential are unavailable"
+            self._unavailable_error_type = type(exc).__name__
 
     @property
     def available(self) -> bool:
         """Whether explicit embedding settings resolved to a supported adapter."""
         return self._settings is not None
+
+    @property
+    def unavailable_error_type(self) -> str:
+        """Exception class name of the settings failure (``""`` when available)."""
+        return self._unavailable_error_type
 
     @property
     def unavailable_reason(self) -> str:
@@ -149,7 +161,16 @@ class EmbeddingClient:
             return vectors
         except EmbeddingUnavailableError:
             raise
-        except Exception:
+        except Exception as exc:
+            # Transport errors can carry the URL (and a Google key in its query),
+            # so only the class and HTTP status are logged (design D8).
+            agent_logging.log_failure(
+                __name__,
+                "Embedding request failed",
+                agent_logging.classify_failure(exc, with_message=False),
+                with_message=False,
+                provider=settings.provider,
+            )
             raise EmbeddingUnavailableError(
                 "Embedding provider request failed; verify the configured embedding provider and model."
             ) from None
@@ -221,11 +242,14 @@ class EmbeddingClient:
 def validate_embedding_settings(
     embeddings: EmbeddingsConfig,
     vault_file: str | None = None,
+    *,
+    vault: VaultSnapshot | None = None,
 ) -> _ResolvedSettings:
     """Validate the four explicit embedding settings without creating any client.
 
     Pure configuration check (the credential reference is read from the
-    environment or vault, nothing else): returns the resolved private settings
+    environment or the boot-time *vault* snapshot, nothing else; *vault_file*
+    is the adapter for callers without a snapshot): returns the resolved private settings
     or raises ``ValueError`` with a fixed message that never contains a value,
     URL or credential reference.
     """
@@ -245,7 +269,7 @@ def validate_embedding_settings(
         raise ValueError(f"{names} must be configured explicitly")
     if embeddings.provider not in _SUPPORTED:
         raise ValueError("unsupported embedding adapter; configure a supported provider")
-    api_key = _resolve_credential(embeddings.api_key, vault_file)
+    api_key = _resolve_credential(embeddings.api_key, vault_file, vault)
     if not api_key.strip():
         raise ValueError("embedding credential required")
     _validate_endpoint(embeddings.base_url)
@@ -254,16 +278,28 @@ def validate_embedding_settings(
     )
 
 
-def _resolve_credential(source: str, vault_file: str | None) -> str:
+def _resolve_credential(
+    source: str, vault_file: str | None, vault: VaultSnapshot | None = None,
+) -> str:
+    """Resolve an ``env:``/``sec:`` credential reference, or return a literal."""
     if not isinstance(source, str) or not source:
         return ""
     try:
         if source.startswith("env:") or source.startswith("sec:"):
-            vault = _load_vault(vault_file) if source.startswith("sec:") and vault_file else None
-            resolved = _expand_value(source, path="embedding credential", vault=vault)
+            values = None
+            if source.startswith("sec:") and (vault is not None or vault_file):
+                values = _vault_snapshot(vault, vault_file).as_mapping()
+            resolved = _expand_value(source, path="embedding credential", vault=values)
             return resolved if isinstance(resolved, str) else ""
         return source
-    except Exception:
+    except Exception as exc:
+        # The resolver's message can contain the source value; log the class only.
+        agent_logging.log_failure(
+            __name__,
+            "Embedding credential could not be resolved",
+            agent_logging.classify_failure(exc, with_message=False),
+            with_message=False,
+        )
         raise ValueError("credential unavailable") from None
 
 

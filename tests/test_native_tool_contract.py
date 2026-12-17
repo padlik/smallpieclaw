@@ -422,7 +422,9 @@ def test_ordinary_mcp_schema_failure_falls_back_without_leaking_exception_text(
         metadata=_NATIVE_META, upstream_id="native-model",
     )
     try:
-        with caplog.at_level("DEBUG"):
+        from structlog.testing import capture_logs
+
+        with caplog.at_level("DEBUG"), capture_logs() as logs:
             result, _calls, _progress = run_react(
                 client, RecordingExecutor(), "do it",
                 mcp_manager=SimpleNamespace(get_tools=failing_tools),
@@ -434,9 +436,10 @@ def test_ordinary_mcp_schema_failure_falls_back_without_leaking_exception_text(
     assert len(captured) == 1
     assert json.loads(captured[0].content)["tools"] == _as_wire(build_tool_definitions())
     assert any(
-        r.levelname == "WARNING" and r.name == "react_loop" and "MCP tools skipped" in r.getMessage()
-        for r in caplog.records
+        r.get("log_level") == "warning" and "MCP tools skipped" in r.get("event", "")
+        for r in logs
     )
+    assert _FAKE_MCP_CANARY not in repr(logs)
     assert _FAKE_MCP_CANARY not in result
     assert _FAKE_MCP_CANARY not in caplog.text
     for record in caplog.records:

@@ -81,7 +81,7 @@ _RETENTION_INTERVAL_SECONDS: float = 24 * 3600
 # This tuple is part of the public schema contract shared with log_query and
 # the backfill CLI; callers may rely on the column ordering when mapping rows
 # to records.
-WIDE_COLUMNS: tuple[str, ...] = (
+_BASE_COLUMNS: tuple[str, ...] = (
     "ts",
     "level",
     "logger",
@@ -92,7 +92,39 @@ WIDE_COLUMNS: tuple[str, ...] = (
     "msg",
 )
 
-SCHEMA_DDL: str = """
+# Analysis columns added by the improve-log-quality change (design D7,
+# ADR-0058), with their SQLite declarations. Fresh stores create them with the
+# table; existing stores gain them in place (``_init_schema``). Old rows keep
+# NULL, except ``introspection`` whose constant default makes every row 0 or 1.
+ANALYSIS_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("boot_id", "TEXT"),
+    ("call_id", "TEXT"),
+    ("parent_call_id", "TEXT"),
+    ("step", "INTEGER"),
+    ("tool", "TEXT"),
+    ("server", "TEXT"),
+    ("model", "TEXT"),
+    ("provider", "TEXT"),
+    ("error_type", "TEXT"),
+    ("outcome", "TEXT"),
+    ("introspection", "INTEGER NOT NULL DEFAULT 0"),
+    ("dur_ms", "INTEGER"),
+    ("exit_code", "INTEGER"),
+    ("http_status", "INTEGER"),
+    ("tokens_in", "INTEGER"),
+    ("tokens_out", "INTEGER"),
+)
+
+# Full wide-column tuple: the original columns, then the analysis columns.
+WIDE_COLUMNS: tuple[str, ...] = _BASE_COLUMNS + tuple(name for name, _ in ANALYSIS_COLUMNS)
+_ANALYSIS_NAMES: tuple[str, ...] = tuple(name for name, _ in ANALYSIS_COLUMNS)
+# Analysis columns stored only when the value is an ``int`` (never ``bool``);
+# any other value stays in ``extra``. Text analysis columns take only ``str``.
+_INTEGER_COLUMNS = frozenset(name for name, decl in ANALYSIS_COLUMNS if decl.startswith("INTEGER"))
+
+_ANALYSIS_COLUMNS_DDL = "".join(f",\n    {name} {decl}" for name, decl in ANALYSIS_COLUMNS)
+
+SCHEMA_DDL: str = f"""
 CREATE TABLE IF NOT EXISTS events (
     id INTEGER PRIMARY KEY,
     ts TEXT NOT NULL,
@@ -104,22 +136,27 @@ CREATE TABLE IF NOT EXISTS events (
     event_type TEXT,
     msg TEXT,
     extra TEXT,
-    search_text TEXT NOT NULL
+    search_text TEXT NOT NULL{_ANALYSIS_COLUMNS_DDL}
 );
 CREATE INDEX IF NOT EXISTS idx_ts ON events(ts);
 CREATE INDEX IF NOT EXISTS idx_trace ON events(trace);
 CREATE INDEX IF NOT EXISTS idx_prompt_id ON events(prompt_id);
 CREATE INDEX IF NOT EXISTS idx_agent ON events(agent);
 CREATE INDEX IF NOT EXISTS idx_event_type ON events(event_type) WHERE event_type IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_boot_id ON events(boot_id) WHERE boot_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_call_id ON events(call_id) WHERE call_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_tool ON events(tool) WHERE tool IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_error_type ON events(error_type) WHERE error_type IS NOT NULL;
 """
 
 # INSERT statement for the ``events`` table. Column order matches
 # :func:`record_to_row` and is the cross-module contract shared with the
 # backfill CLI; do not reorder without updating both sites.
-INSERT_EVENT_SQL: str = """
+INSERT_EVENT_SQL: str = f"""
 INSERT INTO events
-(ts, level, logger, agent, trace, prompt_id, event_type, msg, extra, search_text)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+(ts, level, logger, agent, trace, prompt_id, event_type, msg, extra, search_text,
+ {", ".join(_ANALYSIS_NAMES)})
+VALUES ({", ".join("?" * (10 + len(_ANALYSIS_NAMES)))})
 """
 
 
@@ -147,28 +184,36 @@ def _compact_json(obj: Any) -> str:
 def record_to_row(record: dict[str, Any]) -> tuple:
     """Map a structured log record dict to an ``events`` row tuple.
 
-    Wide columns (``ts``, ``level``, ``logger``, ``agent``, ``trace``,
-    ``prompt_id``, ``event_type``, ``msg``) are extracted individually.
-    Missing wide columns become ``None``; ``ts`` and ``level`` fall back to
-    ``""`` so the ``NOT NULL`` constraints hold. Every remaining field is
-    preserved in the ``extra`` JSON column. ``search_text`` is the
-    casefolded compact-JSON serialization of the *full* original record dict.
+    The original wide columns (``ts``, ``level``, ``logger``, ``agent``,
+    ``trace``, ``prompt_id``, ``event_type``, ``msg``) are extracted as-is;
+    ``ts`` and ``level`` fall back to ``""`` so the ``NOT NULL`` constraints
+    hold. Analysis columns (:data:`ANALYSIS_COLUMNS`) are extracted only when
+    the value has the column's type: integer columns take ``int`` (never
+    ``bool``) within signed 64-bit range, text columns take ``str``; any other value stays in ``extra``.
+    A legacy ``exit`` key is stored as ``exit_code``; ``introspection``
+    defaults to 0. ``extra`` holds every remaining field and repeats no
+    column. ``search_text`` is the casefolded compact-JSON serialization of
+    the *full* original record dict.
 
     Args:
         record: Structured log record dict emitted by the structlog chain.
 
     Returns:
-        A tuple matching the ``events`` column order:
+        A tuple matching :data:`INSERT_EVENT_SQL`:
         ``(ts, level, logger, agent, trace, prompt_id, event_type, msg,
-        extra, search_text)``.
+        extra, search_text, <analysis columns in ANALYSIS_COLUMNS order>)``.
     """
     wide: dict[str, Any] = {}
     extra: dict[str, Any] = {}
     for key, value in record.items():
-        if key in WIDE_COLUMNS:
+        if key in _BASE_COLUMNS or _fits_analysis_column(key, value):
             wide[key] = value
         else:
             extra[key] = value
+    # Legacy ``exit`` (e.g. backfilled records) is stored as ``exit_code``.
+    if "exit_code" not in wide and _fits_analysis_column("exit_code", extra.get("exit")):
+        wide["exit_code"] = extra.pop("exit")
+    wide.setdefault("introspection", 0)
 
     ts = wide.get("ts") or ""
     level = wide.get("level") or ""
@@ -193,11 +238,38 @@ def record_to_row(record: dict[str, Any]) -> tuple:
         msg,
         extra_json,
         search_text,
+        *(wide.get(name) for name in _ANALYSIS_NAMES),
     )
 
 
+_INT64_MIN: int = -(2**63)
+_INT64_MAX: int = 2**63 - 1
+
+
+def _fits_analysis_column(key: str, value: Any) -> bool:
+    """Return whether *value* is stored in analysis column *key* (else ``extra``)."""
+    if key not in _ANALYSIS_NAMES:
+        return False
+    if key in _INTEGER_COLUMNS:
+        # SQLite INTEGER is signed 64-bit; a larger int would fail the batch
+        # INSERT and disable the live sink, so it stays in ``extra`` instead.
+        return type(value) is int and _INT64_MIN <= value <= _INT64_MAX
+    return isinstance(value, str)
+
+
 def _init_schema(conn: sqlite3.Connection) -> None:
-    """Create the events table and indexes on *conn*."""
+    """Create the events table and indexes on *conn*, upgrading it in place.
+
+    A store created by an earlier release lacks the analysis columns: each
+    missing one is added with ``ALTER TABLE … ADD COLUMN`` (existing rows keep
+    their values; new columns are NULL, ``introspection`` 0) before the schema
+    script creates any missing index. Idempotent.
+    """
+    existing = {row[1] for row in conn.execute("PRAGMA table_info(events)")}
+    if existing:
+        for name, decl in ANALYSIS_COLUMNS:
+            if name not in existing:
+                conn.execute(f"ALTER TABLE events ADD COLUMN {name} {decl}")
     conn.executescript(SCHEMA_DDL)
     conn.commit()
 

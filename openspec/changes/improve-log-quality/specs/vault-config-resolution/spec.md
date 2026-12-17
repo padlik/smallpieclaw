@@ -2,7 +2,7 @@
 
 ### Requirement: Config values prefixed with `sec:` resolve from vault
 
-The configuration parser MUST recognize string values that are exactly `sec:KEY_NAME` and resolve them against the vault before validation. Resolution MUST use the startup vault snapshot and MUST look the key up by bare name across both `[secrets]` and `[values]`. Provider credential resolution performed after startup (for example during a `/models` refresh) MUST use the same snapshot and MUST NOT re-read the vault file.
+The configuration parser MUST recognize string values that are exactly `sec:KEY_NAME` and resolve them against the vault before validation. Resolution MUST use the startup vault snapshot and MUST look the key up by bare name across both `[secrets]` and `[values]`.
 
 Feature: Vault config resolution
 Rule: `sec:` prefix works anywhere `env:` works, including model fields, MCP env, and MCP headers. A key resolves from whichever vault section holds it; key names are unique across sections.
@@ -61,6 +61,14 @@ Rule: `sec:` prefix works anywhere `env:` works, including model fields, MCP env
 - **AND** the vault contains `[values]` with `LOCAL_URL = "http://10.0.0.5:8080/v1"`
 - **WHEN** the application parses the configuration
 - **THEN** the provider's resolved `base_url` is `"http://10.0.0.5:8080/v1"`
+
+## ADDED Requirements
+
+### Requirement: Later credential resolution uses the startup snapshot
+
+Provider credential resolution performed after startup (for example during a `/models` refresh) MUST use the startup vault snapshot used for `sec:` resolution and MUST NOT re-read the vault file.
+
+Feature: Vault config resolution
 
 #### Scenario: Later credential resolution uses the startup snapshot
 - **GIVEN** a provider credential uses `sec:OPENAI_API_KEY` and the application has started

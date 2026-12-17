@@ -2,9 +2,9 @@
 
 ### Requirement: Structured run identity on every record
 
-Run identity — the trace id (`r-<hex>`), the agent label, the source tag, and the prompt id — MUST be present as structured fields on the log record, not only as text inside the message. Both formatters render identity from those fields. Process identity — a `boot_id` generated once per process start and the process `pid` — MUST be present on every record emitted by the process, on every thread, including records emitted outside any run.
+Run identity — the trace id (`r-<hex>`), the agent label, the source tag, and the prompt id — MUST be present as structured fields on the log record, not only as text inside the message. Both formatters render identity from those fields.
 
-Rule: Identity is ambient logging context (observability), sourced from context-local state; correctness-critical trace propagation remains explicit and unchanged. The prompt id is bound into the structlog context at `run()` start via `bind_run_context()`, alongside the existing trace/agent/run-label, and inherited by sub-agents via the existing context propagation. Process identity is constant for the process and is added by the processor chain rather than by context-local state, so worker threads carry it without explicit binding.
+Rule: Identity is ambient logging context (observability), sourced from context-local state; correctness-critical trace propagation remains explicit and unchanged.
 
 #### Scenario: Identity appears as JSON fields
 - **GIVEN** a run with trace id `r-9f3c` executing under agent label `sa-1a2b` with prompt id 7
@@ -29,21 +29,11 @@ Rule: Identity is ambient logging context (observability), sourced from context-
 - **THEN** the run identity fields are absent or empty rather than causing an error
 - **AND** the record still carries `boot_id` and `pid`
 
-#### Scenario: Worker-thread records carry process identity
-- **GIVEN** a record emitted on a thread that never called `bind_run_context` (e.g. the MCP event loop thread)
-- **WHEN** the record is written
-- **THEN** it carries the same `boot_id` and `pid` as records from the main thread
-
-#### Scenario: A restart produces a new boot id
-- **GIVEN** the application is stopped and started again
-- **WHEN** records are written after the restart
-- **THEN** they carry a `boot_id` different from every record written before the restart
-
 ### Requirement: Closed event taxonomy at hot call sites
 
-The application MUST provide a closed, enumerable set of event types and emit them with structured fields at the process start/finish of startup, the tool lifecycle, the LLM lifecycle, ReAct step/run boundaries, and error paths. Each lifecycle moment MUST be recorded by exactly one structured event — the `log_event` record is the record of truth — and that event MUST carry the operational fields previously held by any duplicate prose line. An unexpected tool exception MUST close its lifecycle span with a single `TOOL_FAILED` record; a separate `ERROR` record for the same failure MUST NOT be emitted. Each completed LLM request MUST be closed by exactly one `LLM_END` (success) or `LLM_FAILED` (failure) record.
+The application MUST provide a closed, enumerable set of event types and emit them with structured fields at the process start/finish of startup, the tool lifecycle, the LLM lifecycle, ReAct step/run boundaries, and error paths.
 
-Rule: The event vocabulary is a fixed, discoverable contract so the agent can query by event type rather than by prose substring. Duplicate prose records that restate a structured event for the same lifecycle moment are removed, not kept in parallel. The `LogEvent` enumeration stays closed at its thirteen core members (TOOL_START, TOOL_END, TOOL_FAILED, LLM_CALL, LLM_END, LLM_FAILED, STEP_BEGIN, STEP_END, RUN_BEGIN, RUN_END, BOOT_BEGIN, BOOT_END, ERROR); optional background components do not extend it. `ERROR` remains a reserved member — no call site emits it; it stays a valid (zero-match) `event_type` filter value for future error paths. `STEP_BEGIN`/`STEP_END` are emitted at DEBUG level.
+Rule: The event vocabulary is a fixed, discoverable contract so the agent can query by event type rather than by prose substring.
 
 #### Scenario: Tool failure emits a structured event
 - **GIVEN** a tool invocation that exits non-zero
@@ -65,14 +55,8 @@ Rule: The event vocabulary is a fixed, discoverable contract so the agent can qu
 #### Scenario: LLM failure is recorded exactly once
 - **GIVEN** an LLM chat request fails
 - **WHEN** the failure is handled
-- **THEN** exactly one `LLM_FAILED` structured record carries the model id, provider, duration, `error_type` and error
+- **THEN** exactly one `LLM_FAILED` structured record carries the model id, provider, duration, `error_type` and a fixed, non-sensitive `err` category
 - **AND** no duplicate unstructured prose record restating the same failure is emitted
-
-#### Scenario: LLM success is recorded exactly once
-- **GIVEN** an LLM chat request succeeds
-- **WHEN** the reply is returned
-- **THEN** exactly one `LLM_END` record is emitted carrying `model`, `provider` and `dur_ms`
-- **AND** it carries `tokens_in`, `tokens_out` and `finish_reason` when the provider reported them
 
 #### Scenario: Step boundary carries the active model
 - **GIVEN** a ReAct step begins
@@ -100,9 +84,9 @@ Rule: The event vocabulary is a fixed, discoverable contract so the agent can qu
 
 ### Requirement: Secret redaction in logs
 
-Known secret values MUST be redacted from both the prose message and the structured fields before either sink serializes the record. The masking set MUST be built at startup from the `[secrets]` vault values (including a legacy flat vault), the resolved values of configuration fields declared as credentials, and every value of MCP server `env` and `headers` maps, and MUST be extended at run time with every secret registered by the application (OAuth access and refresh tokens). Only values of at least six characters are masked in log records. Masking MUST apply to free-text fields only (`msg`, `err`, `args`, `goal` and any other string field not listed below) and MUST NOT alter the generated fields `ts`, `level`, `logger`, `agent`, `trace`, `prompt_id`, `event_type`, `boot_id`, `pid`, `call_id`, `parent_call_id`, `step`, `tool`, `server`, `model`, `provider`, `error_type`, `outcome`, `introspection`, `dur_ms`, `exit_code`, `http_status`, `tokens_in`, `tokens_out`, `job`, `job_run_id`. Masking MUST happen before any truncation of a field. Tool results and values returned by `secret_get` MUST NOT be logged.
+Known secret values MUST be redacted from both the prose message and the structured fields before either sink serializes the record. Tool results and values returned by `secret_get` MUST NOT be logged.
 
-Rule: One masking set serves every masking consumer. Log records mask only its values of at least six characters; shell output and the read-time masking of the log tools mask every non-empty value of the set. Redaction runs at the shared processor layer so both sinks are covered uniformly. A configuration field that holds a credential MUST be declared as one; a test fails when a field whose name looks like a credential is neither declared nor explicitly allowlisted.
+Rule: One masking set serves every masking consumer. Redaction runs at the shared processor layer so both sinks are covered uniformly.
 
 #### Scenario: A vault secret value is scrubbed from structured fields
 - **GIVEN** the vault contains `[secrets]` with an entry whose value is `S3CR3T`
@@ -111,67 +95,14 @@ Rule: One masking set serves every masking consumer. Log records mask only its v
 - **THEN** the stored record's `err` field does not contain `S3CR3T`
 - **AND** the `agent.log` line does not contain `S3CR3T`
 
-#### Scenario: A plain vault value is not masked
-- **GIVEN** the vault contains `[values]` with `JIRA_USER = "admin-user"`
-- **AND** a log record whose `msg` contains `admin-user`
-- **WHEN** the record is written
-- **THEN** the stored `msg` still contains `admin-user`
-
-#### Scenario: A declared config credential is masked
-- **GIVEN** a provider `api_key` resolved from `env:OPENAI_KEY` to `sk-live-123456`
-- **AND** a log record whose `err` contains `sk-live-123456`
-- **WHEN** the record is written
-- **THEN** the stored `err` does not contain `sk-live-123456`
-
-#### Scenario: A runtime OAuth token is masked
-- **GIVEN** the MCP OAuth flow obtained the access token `ya29.token-value` after startup
-- **WHEN** a later record contains `ya29.token-value`
-- **THEN** the stored record does not contain `ya29.token-value`
-
-#### Scenario: Generated fields are never altered
-- **GIVEN** a `[secrets]` value that happens to equal a substring of a trace id or call id
-- **WHEN** a record carrying that trace id and call id is written
-- **THEN** `trace` and `call_id` are stored unchanged
-
-#### Scenario: Masking happens before truncation
-- **GIVEN** a tool argument whose value is 80 characters long and contains a secret at characters 55–75
-- **WHEN** the tool's TOOL_START record is written with its argument summary
-- **THEN** the stored `args` contains the masking placeholder and no prefix of the secret
-
-#### Scenario: Short values are not masked in log records
-- **GIVEN** the vault contains `[secrets]` with `PIN = "1234"`
-- **WHEN** a record containing `1234` is written
-- **THEN** the stored record still contains `1234`
-- **AND** a startup warning named `PIN` as not masked
-
-#### Scenario: Short secrets are masked in shell output
-- **GIVEN** the vault contains `[secrets]` with `PIN = "1234"`
-- **WHEN** a `shell` call prints `pin=1234`
-- **THEN** the output returned to the agent and its shell output artifact contain the masking placeholder instead of `1234`
-
-#### Scenario: MCP header value is masked
-- **GIVEN** an MCP server configured with header `Authorization = "Bearer abcdef123"`
-- **WHEN** a record containing `Bearer abcdef123` is written
-- **THEN** the stored record does not contain `abcdef123`
-
-#### Scenario: Undeclared credential field fails the check
-- **GIVEN** a configuration dataclass gains a field named `webhook_token` that is neither declared as a credential nor allowlisted
-- **WHEN** the test suite runs
-- **THEN** the credential-declaration test fails naming `webhook_token`
-
 ## ADDED Requirements
 
-### Requirement: Calls, steps and child runs are correlated
+### Requirement: Calls are correlated by call id
 
-Every tool call and every LLM request MUST receive a `call_id` that is unique within the process and is carried by its start record and its closing record. Records emitted on the same thread while the call executes MUST carry the same `call_id`. Every record emitted on the run's thread during a ReAct step MUST carry that step's `step` number; records emitted on threads without a bound call (for example the MCP event loop thread) MAY lack `call_id` and `step`. A sub-agent run, a plan-step run and a diagnostic run MUST carry, as `parent_call_id`, the `call_id` of the tool call (including the `plan` call) that launched it; a plan-step or diagnostic run MUST also carry `plan_step` (the plan step id) on its RUN_BEGIN. A deferred call completed after operator confirmation or cancelled MUST close with the `call_id`, `step` and run identity of its TOOL_START.
+Every tool call and every LLM request MUST receive a `call_id` that is unique within the process and is carried by its start record and its closing record. Records emitted on the same thread while the call executes MUST carry the same `call_id`.
 
 Feature: Structured event logging
 Rule: Start and end of an action, and a parent and its children, are joined by equality on identifiers, never by timestamp adjacency.
-
-#### Scenario: Start and end of a tool call share an id
-- **GIVEN** the agent calls `shell` at step 4
-- **WHEN** the call fails
-- **THEN** its TOOL_START and TOOL_FAILED records carry the same `call_id` and `step = 4`
 
 #### Scenario: Start and end of an LLM request share an id
 - **GIVEN** the agent sends an LLM request at step 2
@@ -188,6 +119,33 @@ Rule: Start and end of an action, and a parent and its children, are joined by e
 - **GIVEN** two plan steps run the `shell` tool concurrently
 - **WHEN** their records are written
 - **THEN** each TOOL_START is paired with its own TOOL_END by `call_id` with no ambiguity
+
+#### Scenario: Start and end of a tool call share an id
+- **GIVEN** the agent calls `shell` at step 4
+- **WHEN** the call fails
+- **THEN** its TOOL_START and TOOL_FAILED records carry the same `call_id` and `step = 4`
+
+### Requirement: Records carry their step number
+
+Every record emitted on the run's thread during a ReAct step MUST carry that step's `step` number; records emitted on threads without a bound call (for example the MCP event loop thread) MAY lack `call_id` and `step`.
+
+Feature: Structured event logging
+
+#### Scenario: Records inside a step carry its number
+- **GIVEN** a run is executing step 3 on its own thread
+- **WHEN** a component logs a WARNING on that thread during the step
+- **THEN** the stored record carries `step = 3`
+
+#### Scenario: Records on an unbound thread may lack the step
+- **GIVEN** the MCP event loop thread logs a record while the run is at step 3
+- **WHEN** that record is written
+- **THEN** it may lack `step` and `call_id`
+
+### Requirement: Child runs point at their launching call
+
+A sub-agent run, a plan-step run and a diagnostic run MUST carry, as `parent_call_id`, the `call_id` of the tool call (including the `plan` call) that launched it; a plan-step or diagnostic run MUST also carry `plan_step` (the plan step id) on its RUN_BEGIN.
+
+Feature: Structured event logging
 
 #### Scenario: Sub-agent run points at its spawning call
 - **GIVEN** the main agent calls `spawn_agent` with `call_id = "c1"`
@@ -206,14 +164,25 @@ Rule: Start and end of an action, and a parent and its children, are joined by e
 - **WHEN** plan step `fetch` starts its sub-agent run
 - **THEN** that run's RUN_BEGIN carries `parent_call_id = "p1"` and `plan_step = "fetch"`
 
+### Requirement: Deferred calls close with their original identity
+
+A deferred call completed after operator confirmation or cancelled MUST close with the `call_id`, `step` and run identity of its TOOL_START.
+
+Feature: Structured event logging
+
 #### Scenario: Confirmed call closes with its original id
 - **GIVEN** a `file_write` call at step 2 with `call_id = "w1"` is deferred for operator confirmation
 - **WHEN** the operator approves it and the write completes on another thread
 - **THEN** the TOOL_END record carries `call_id = "w1"`, `step = 2` and the original run's `trace` and `agent`
 
+#### Scenario: Cancelled call closes with its original id
+- **GIVEN** a `file_write` call at step 2 with `call_id = "w1"` was deferred for operator confirmation 2.5 seconds ago
+- **WHEN** the operator cancels it
+- **THEN** one TOOL_END record carries `call_id = "w1"`, `step = 2`, `cancelled = true`, `exit_code = -1` and `dur_ms = 2500`
+
 ### Requirement: Startup is bracketed by process lifecycle events
 
-The application MUST emit `BOOT_BEGIN` immediately after logging is configured, carrying the agent name as `agent_name`, and `BOOT_END` once startup is complete, carrying `dur_ms` since `BOOT_BEGIN` and the counts `warnings` and `errors` of WARNING and ERROR/CRITICAL records emitted during startup. Startup is complete at the end of Telegram's post-initialisation when Telegram is enabled, otherwise when initialisation finishes. `BOOT_END` MUST be emitted at WARNING level when `errors` is greater than zero and at INFO level otherwise.
+The application MUST emit `BOOT_BEGIN` immediately after logging is configured, carrying the agent name as `agent_name`, and `BOOT_END` once startup is complete, carrying `dur_ms` since `BOOT_BEGIN` and the counts `warnings` and `errors` of WARNING and ERROR/CRITICAL records emitted during startup. When startup is complete is defined once, by the `startup-warning-digest` requirement "Startup collection has a fixed window".
 
 Feature: Structured event logging
 
@@ -228,19 +197,25 @@ Feature: Structured event logging
 - **WHEN** logging has been configured at startup
 - **THEN** exactly one `BOOT_BEGIN` record with `agent_name = "pie"` is stored for the new `boot_id`
 
-#### Scenario: Startup with an error ends at warning level
-- **GIVEN** startup logs one ERROR and no warnings
-- **WHEN** startup completes
-- **THEN** `BOOT_END` is stored at WARNING level with `warnings = 0` and `errors = 1`
-
 #### Scenario: Last startup is selectable
 - **GIVEN** the store holds records from several process starts
 - **WHEN** a reader selects the `boot_id` of the most recent `BOOT_BEGIN`
 - **THEN** every startup warning of that process is selectable by that `boot_id`
 
+### Requirement: Startup end level reflects errors
+
+`BOOT_END` MUST be emitted at WARNING level when `errors` is greater than zero and at INFO level otherwise.
+
+Feature: Structured event logging
+
+#### Scenario: Startup with an error ends at warning level
+- **GIVEN** startup logs one ERROR and no warnings
+- **WHEN** startup completes
+- **THEN** `BOOT_END` is stored at WARNING level with `warnings = 0` and `errors = 1`
+
 ### Requirement: Tool and LLM records are self-contained
 
-Each tool record MUST carry `tool` and, for MCP tools, `server`; TOOL_START, TOOL_END and TOOL_FAILED MUST carry `args`, a compact summary of the call's arguments built from masked arguments. TOOL_END MUST carry `dur_ms` and `exit_code` (and `cancelled = true` when a deferred call was cancelled). TOOL_FAILED MUST carry `dur_ms`, `exit_code`, `error_type`, a non-empty `err`, and `http_status` when known. `LLM_CALL`, `LLM_END` and `LLM_FAILED` MUST carry `model` and `provider`. Records produced by `secret_get` carry only the key name in `args`.
+Each tool record MUST carry `tool` and, for MCP tools, `server`; TOOL_START, TOOL_END and TOOL_FAILED MUST carry `args`, a compact summary of the call's arguments built from masked arguments. `LLM_CALL`, `LLM_END` and `LLM_FAILED` MUST carry `model` and `provider`. Records produced by `secret_get` carry only the key name in `args`.
 
 Feature: Structured event logging
 Rule: One record answers "what was called, with what, how long it took and how it ended" without a second lookup.
@@ -249,6 +224,12 @@ Rule: One record answers "what was called, with what, how long it took and how i
 - **GIVEN** the MCP tool `agent_browser_open` on server `agent-browser` times out after 15000 ms
 - **WHEN** the failure is logged
 - **THEN** the TOOL_FAILED record carries `tool = "agent_browser_open"`, `server = "agent-browser"`, `args` with the requested URL, `dur_ms`, `error_type` and the timeout message in `err`
+
+### Requirement: Closing tool records carry duration and outcome
+
+TOOL_END MUST carry `dur_ms` and `exit_code`. A cancelled deferred call's TOOL_END MUST carry `cancelled = true`, `exit_code = -1` and `dur_ms` measured from deferral to cancellation. TOOL_FAILED MUST carry `dur_ms`, `exit_code`, `error_type`, a non-empty `err`, and `http_status` when known.
+
+Feature: Structured event logging
 
 #### Scenario: Failure without error text still explains itself
 - **GIVEN** a `shell` call fails with exit code 2, an empty error field and stderr output `permission denied`
@@ -278,7 +259,7 @@ Feature: Structured event logging
 
 ### Requirement: Routine and duplicate records are not stored
 
-The application MUST NOT emit prose records that duplicate a run lifecycle event: the sub-agent `Starting (model: …)` and `Done in …` records and the supervisor's `spawn_agent: … done` record. The supervisor's failure and cancellation records MUST be kept and carry `error_type` and `err`. The scheduler's `Running scheduled job …` record MUST be kept and carry `job` and `job_run_id`. The MCP OAuth "tokens written to disk" record MUST be emitted at DEBUG without the scope list. The context-size compaction warning MUST be emitted at most once per run. The loggers `httpcore` and `mcp.client` MUST be limited to WARNING and above, in addition to the existing `httpx`, `telegram` and `telegram.ext`.
+The application MUST NOT emit prose records that duplicate a run lifecycle event: the sub-agent `Starting (model: …)` and `Done in …` records and the supervisor's `spawn_agent: … done` record. The supervisor's failure and cancellation records MUST be kept and carry `error_type` and `err`. The scheduler's `Running scheduled job …` record MUST be kept and carry `job` and `job_run_id`.
 
 Feature: Structured event logging
 
@@ -292,6 +273,12 @@ Feature: Structured event logging
 - **GIVEN** the scheduled job `nightly` launches with run id `run-1f2e`
 - **WHEN** the launch is logged
 - **THEN** a `Running scheduled job` record carries `job = "nightly"` and `job_run_id = "run-1f2e"`
+
+### Requirement: Noisy routine records are suppressed
+
+The MCP OAuth "tokens written to disk" record MUST be emitted at DEBUG without the scope list. The context-size compaction warning MUST be emitted at most once per run. The loggers `httpcore` and `mcp.client` MUST be limited to WARNING and above, in addition to the existing `httpx`, `telegram` and `telegram.ext`.
+
+Feature: Structured event logging
 
 #### Scenario: Compaction warning once per run
 - **GIVEN** a run whose context stays above the compaction threshold for 10 steps
@@ -308,3 +295,183 @@ Feature: Structured event logging
 - **GIVEN** the MCP client logs an INFO record about a negotiated protocol version
 - **WHEN** logging is configured
 - **THEN** the record is not stored
+
+### Requirement: Every record carries process identity
+
+Process identity — a `boot_id` generated once per process start and the process `pid` — MUST be present on every record emitted by the process, on every thread, including records emitted outside any run.
+
+Feature: Structured event logging
+Rule: Process identity is constant for the process and is added by the processor chain rather than by context-local state, so worker threads carry it without explicit binding.
+
+#### Scenario: Worker-thread records carry process identity
+- **GIVEN** a record emitted on a thread that never called `bind_run_context` (e.g. the MCP event loop thread)
+- **WHEN** the record is written
+- **THEN** it carries the same `boot_id` and `pid` as records from the main thread
+
+#### Scenario: A restart produces a new boot id
+- **GIVEN** the application is stopped and started again
+- **WHEN** records are written after the restart
+- **THEN** they carry a `boot_id` different from every record written before the restart
+
+### Requirement: Prompt id is bound at run start
+
+The prompt id MUST be bound into the structlog context at `run()` start via `bind_run_context()`, alongside the existing trace/agent/run-label, and MUST be inherited by sub-agents via the existing context propagation.
+
+Feature: Structured event logging
+
+#### Scenario: Run start binds the prompt id
+- **GIVEN** a run for prompt #7 starts
+- **WHEN** its RUN_BEGIN record is written
+- **THEN** that record carries `prompt_id = 7`
+
+### Requirement: Each lifecycle moment is recorded once
+
+Each lifecycle moment MUST be recorded by exactly one structured event — the `log_event` record is the record of truth — and that event MUST carry the operational fields previously held by any duplicate prose line. Each completed LLM request MUST be closed by exactly one `LLM_END` (success) or `LLM_FAILED` (failure) record.
+
+Feature: Structured event logging
+Rule: Duplicate prose records that restate a structured event for the same lifecycle moment are removed, not kept in parallel.
+
+#### Scenario: LLM success is recorded exactly once
+- **GIVEN** an LLM chat request succeeds
+- **WHEN** the reply is returned
+- **THEN** exactly one `LLM_END` record is emitted carrying `model`, `provider` and `dur_ms`
+- **AND** it carries `tokens_in`, `tokens_out` and `finish_reason` when the provider reported them
+
+#### Scenario: Interrupted LLM request gets no closing record
+- **GIVEN** an LLM request is interrupted by a `BaseException` that is not an `Exception`, such as task cancellation
+- **WHEN** the request ends
+- **THEN** it is not a completed request as defined by "LLM failure records carry a fixed category" and gets neither `LLM_END` nor `LLM_FAILED`
+
+### Requirement: LLM failure records carry a fixed category
+
+An LLM request is completed when its reply is returned or its provider call raises an `Exception`. Its `LLM_FAILED` MUST carry a fixed, non-sensitive `err` category (`cancelled` for a client or provider cancellation error), never provider text. An unclassified `Exception` is recorded as `unexpected_error` and the same exception object MUST propagate. A `BaseException` that is not an `Exception` MUST produce no closing record and MUST propagate unchanged.
+
+Feature: Structured event logging
+
+#### Scenario: Unexpected adapter exception closes the request once
+- **GIVEN** a provider adapter raises an unclassified `RuntimeError` whose message contains provider text
+- **WHEN** no cancellation is requested
+- **THEN** exactly one `LLM_FAILED` carries `error_type = "RuntimeError"` and `err = "unexpected_error"` and no provider text
+- **AND** the same `RuntimeError` object reaches the caller
+
+#### Scenario: Client or provider cancellation is recorded by category
+- **GIVEN** the client or provider raises the client's cancellation error during the request
+- **WHEN** the request ends
+- **THEN** exactly one ERROR `LLM_FAILED` carries `err = "cancelled"` and the cancellation reaches the caller
+
+### Requirement: LLM failures racing a cancellation are not recorded
+
+When a cancellation is requested and the request raises an `Exception` other than the cancellation error, no `LLM_FAILED` MUST be recorded. A classified failure MUST be converted into the client's cancellation error; an unclassified exception MUST propagate as the same exception object.
+
+Feature: Structured event logging
+
+#### Scenario: Classified failure racing a cancellation is converted
+- **GIVEN** a cancellation is requested while the provider reply is an HTTP 503 failure
+- **WHEN** the request ends
+- **THEN** the caller receives the client's cancellation error and no `LLM_FAILED` record is stored
+
+#### Scenario: Unexpected exception racing a cancellation is unchanged
+- **GIVEN** a cancellation is requested while the provider adapter raises an unclassified `RuntimeError`
+- **WHEN** the request ends
+- **THEN** the same `RuntimeError` object reaches the caller and no `LLM_FAILED` record is stored
+
+### Requirement: Unexpected tool exceptions close their span once
+
+An unexpected tool exception MUST close its lifecycle span with a single `TOOL_FAILED` record; a separate `ERROR` record for the same failure MUST NOT be emitted.
+
+Feature: Structured event logging
+
+#### Scenario: Unexpected MCP tool exception closes its span once
+- **GIVEN** an MCP tool call raises an unexpected exception
+- **WHEN** the loop handles the exception
+- **THEN** exactly one `TOOL_FAILED` record carries the `call_id` of its TOOL_START, `error_type` and `err`
+- **AND** no additional `ERROR`-type record is emitted for the same failure
+
+### Requirement: Event vocabulary has thirteen members
+
+The `LogEvent` enumeration MUST stay closed at its thirteen core members (TOOL_START, TOOL_END, TOOL_FAILED, LLM_CALL, LLM_END, LLM_FAILED, STEP_BEGIN, STEP_END, RUN_BEGIN, RUN_END, BOOT_BEGIN, BOOT_END, ERROR); optional background components do not extend it. `ERROR` remains a reserved member — no call site emits it; it stays a valid (zero-match) `event_type` filter value for future error paths. `STEP_BEGIN`/`STEP_END` are emitted at DEBUG level.
+
+Feature: Structured event logging
+
+#### Scenario: Enumeration holds exactly the thirteen members
+- **GIVEN** the `LogEvent` enumeration
+- **WHEN** its members are listed
+- **THEN** they are exactly the thirteen core members, including `LLM_END`, `BOOT_BEGIN` and `BOOT_END`
+
+### Requirement: Masking set covers every secret source
+
+The masking set MUST be built at startup from the `[secrets]` vault values (including a legacy flat vault), the resolved values of configuration fields declared as credentials, and every value of MCP server `env` and `headers` maps, and MUST be extended at run time with every secret registered by the application (OAuth access and refresh tokens).
+
+Feature: Structured event logging
+
+#### Scenario: A plain vault value is not masked
+- **GIVEN** the vault contains `[values]` with `JIRA_USER = "admin-user"`
+- **AND** a log record whose `msg` contains `admin-user`
+- **WHEN** the record is written
+- **THEN** the stored `msg` still contains `admin-user`
+
+#### Scenario: A declared config credential is masked
+- **GIVEN** a provider `api_key` resolved from `env:OPENAI_KEY` to `sk-live-123456`
+- **AND** a log record whose `err` contains `sk-live-123456`
+- **WHEN** the record is written
+- **THEN** the stored `err` does not contain `sk-live-123456`
+
+#### Scenario: A runtime OAuth token is masked
+- **GIVEN** the MCP OAuth flow obtained the access token `ya29.token-value` after startup
+- **WHEN** a later record contains `ya29.token-value`
+- **THEN** the stored record does not contain `ya29.token-value`
+
+#### Scenario: MCP header value is masked
+- **GIVEN** an MCP server configured with header `Authorization = "Bearer abcdef123"`
+- **WHEN** a record containing `Bearer abcdef123` is written
+- **THEN** the stored record does not contain `abcdef123`
+
+### Requirement: Masking applies to free-text fields before truncation
+
+Masking MUST apply to free-text fields only (`msg`, `err`, `args`, `goal` and any other string field that is not a generated field). Masking MUST happen before any truncation of a field.
+
+Feature: Structured event logging
+
+#### Scenario: Masking happens before truncation
+- **GIVEN** a tool argument whose value is 80 characters long and contains a secret at characters 55–75
+- **WHEN** the tool's TOOL_START record is written with its argument summary
+- **THEN** the stored `args` contains the masking placeholder and no prefix of the secret
+
+### Requirement: Generated log fields are never masked
+
+Masking MUST NOT alter the generated fields `ts`, `level`, `logger`, `agent`, `trace`, `prompt_id`, `event_type`, `boot_id`, `pid`, `call_id`, `parent_call_id`, `step`, `tool`, `server`, `model`, `provider`, `error_type`, `outcome`, `introspection`, `dur_ms`, `exit_code`, `http_status`, `tokens_in`, `tokens_out`, `job`, `job_run_id`.
+
+Feature: Structured event logging
+
+#### Scenario: Generated fields are never altered
+- **GIVEN** a `[secrets]` value that happens to equal a substring of a trace id or call id
+- **WHEN** a record carrying that trace id and call id is written
+- **THEN** `trace` and `call_id` are stored unchanged
+
+### Requirement: Short secrets are masked only outside log records
+
+Log records MUST mask only values of the masking set that have at least six characters; shell output and the read-time masking of the log tools MUST mask every non-empty value of the set.
+
+Feature: Structured event logging
+
+#### Scenario: Short values are not masked in log records
+- **GIVEN** the vault contains `[secrets]` with `PIN = "1234"`
+- **WHEN** a record containing `1234` is written
+- **THEN** the stored record still contains `1234`
+- **AND** a startup warning named `PIN` as not masked
+
+#### Scenario: Short secrets are masked in shell output
+- **GIVEN** the vault contains `[secrets]` with `PIN = "1234"`
+- **WHEN** a `shell` call prints `pin=1234`
+- **THEN** the output returned to the agent and its shell output artifact contain the masking placeholder instead of `1234`
+
+### Requirement: Credential configuration fields are declared
+
+A configuration field that holds a credential MUST be declared as one; a test fails when a field whose name looks like a credential is neither declared nor explicitly allowlisted.
+
+Feature: Structured event logging
+
+#### Scenario: Undeclared credential field fails the check
+- **GIVEN** a configuration dataclass gains a field named `webhook_token` that is neither declared as a credential nor allowlisted
+- **WHEN** the test suite runs
+- **THEN** the credential-declaration test fails naming `webhook_token`

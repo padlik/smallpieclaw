@@ -2490,14 +2490,18 @@ def test_unexpected_public_failure_never_aborts_provider_refresh(
     registry = stores.registry({"p": config()}, discovery, resolve, public_catalog=_public_service(tmp_path, fetch))
     registry.refresh()
     discovery.responses["p"] = inventory(models=(model("a"), model("b")))
-    with caplog.at_level("WARNING"):
+    from structlog.testing import capture_logs
+
+    with caplog.at_level("WARNING"), capture_logs() as logs:
         report = registry.refresh()
     assert report.refreshed_provider_ids == ("p",) and report.error_codes == ()
     assert {m.id for m in registry.view().models} == {"p/a", "p/b"}
     snapshot = registry.public_snapshot()
     assert snapshot is not None and snapshot.catalog == _public_catalog("m")
     assert "secret-detail" not in caplog.text
-    assert "models.dev catalog refresh failed unexpectedly" in caplog.text
+    assert "secret-detail" not in repr(logs)
+    (record,) = [r for r in logs if r.get("event") == "models.dev catalog refresh failed unexpectedly"]
+    assert record["error_type"] == type(boom).__name__
 
 
 def test_public_cancellation_style_base_exception_is_not_swallowed(tmp_path: Path) -> None:
@@ -2595,3 +2599,175 @@ def test_view_resolves_association_once_per_connection(
     view = registry.view()
     assert len(calls) == 2
     assert {m.id: m.metadata.context_tokens for m in view.models}["p/a"] == 20
+
+
+# ---------------------------------------------------------------------------
+# improve-log-quality 8.2 — refresh keeps specific discovery codes
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("code", [
+    "provider_request_failed", "authentication_required", "invalid_endpoint",
+    "invalid_response", "invalid_pagination", "pagination_cycle", "pagination_limit",
+    "discovery_timeout", "duplicate_model", "unsupported_adapter", "clock_failed",
+    "invalid_connection",
+])
+def test_refresh_keeps_specific_discovery_code(tmp_path: Path, code: str) -> None:
+    from model_discovery import ModelDiscoveryError
+
+    discovery = FakeDiscovery()
+    registry, _, _ = make_registry(tmp_path, discovery=discovery)
+    discovery.responses["p"] = ModelDiscoveryError(code)
+
+    report = registry.refresh()
+
+    assert report.error_codes == (("p", code),)
+    assert registry.view().providers[0].sanitized_last_error_code == code
+    (failure,) = report.failures
+    assert (failure.provider_id, failure.code, failure.http_status) == ("p", code, None)
+
+
+def test_refresh_report_carries_http_status_and_cause(tmp_path: Path) -> None:
+    from model_discovery import ModelDiscoveryError
+
+    discovery = FakeDiscovery()
+    registry, _, _ = make_registry(tmp_path, discovery=discovery)
+    discovery.responses["p"] = ModelDiscoveryError(
+        "provider_request_failed", http_status=401, cause="HTTPStatusError",
+    )
+
+    report = registry.refresh()
+
+    (failure,) = report.failures
+    assert failure.code == "provider_request_failed"
+    assert failure.http_status == 401
+    assert failure.cause == "HTTPStatusError"
+
+
+def test_unclassified_failure_keeps_generic_code_and_its_class(tmp_path: Path) -> None:
+    discovery = FakeDiscovery()
+    registry, _, _ = make_registry(tmp_path, discovery=discovery)
+    discovery.responses["p"] = RuntimeError("secret response body")
+
+    report = registry.refresh()
+
+    assert report.error_codes == (("p", "discovery_failed"),)
+    (failure,) = report.failures
+    assert (failure.code, failure.http_status, failure.cause) == (
+        "discovery_failed", None, "RuntimeError",
+    )
+    assert "secret response body" not in repr(report)
+
+
+def test_non_discovery_error_with_discovery_like_code_is_generic(tmp_path: Path) -> None:
+    class _Coded(RuntimeError):
+        code = "discovery_timeout"
+
+    discovery = FakeDiscovery()
+    registry, _, _ = make_registry(tmp_path, discovery=discovery)
+    discovery.responses["p"] = _Coded("x")
+
+    report = registry.refresh()
+
+    assert report.error_codes == (("p", "discovery_failed"),)
+
+
+# --- Task 9.2: D8 sweep of handled-and-continued registry failures -------------
+
+from structlog.testing import capture_logs  # noqa: E402
+
+
+def _registry_failures(logs: list[dict], event: str) -> list[dict]:
+    return [r for r in logs if r.get("event") == event and r.get("log_level") == "warning"]
+
+
+def _assert_class_only(record: dict, error_type: str, *private: str) -> None:
+    assert record["error_type"] == error_type
+    assert "err" not in record  # registry causes may carry credential/path detail
+    assert not any(p in repr(record) for p in private)
+
+
+def test_refresh_credential_failure_records_cause_class(tmp_path: Path) -> None:
+    stores = ModelStores.at(tmp_path)
+
+    def failed(_config: FakeProviderConfig) -> FakeResolvedConnection:
+        raise RuntimeError("PRIVATE_CREDENTIAL_SENTINEL")
+
+    registry = stores.registry({"p": config()}, FakeDiscovery(), failed)
+    with capture_logs() as logs:
+        registry.refresh()
+    (record,) = _registry_failures(logs, "Model credential resolution failed during refresh")
+    _assert_class_only(record, "RuntimeError", "PRIVATE_CREDENTIAL_SENTINEL")
+    assert record["provider"] == "p"
+
+
+def test_refresh_invalid_inventory_records_cause_class(tmp_path: Path) -> None:
+    registry, _stores, discovery = make_registry(tmp_path)
+    discovery.responses["p"] = TypeError("private inventory detail")
+    with capture_logs() as logs:
+        report = registry.refresh()
+    assert report.error_codes == (("p", "invalid_inventory"),)
+    (record,) = _registry_failures(logs, "Model inventory rejected")
+    assert record["provider"] == "p"
+    _assert_class_only(record, "TypeError", "private inventory detail")
+
+
+def test_refresh_cache_write_failure_records_cause_class(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    registry, stores, discovery = make_registry(tmp_path)
+    discovery.responses["p"] = inventory(models=(model("a"),))
+    monkeypatch.setattr(
+        stores.cache, "write", lambda _d: (_ for _ in ()).throw(OSError("private write detail"))
+    )
+    with capture_logs() as logs:
+        registry.refresh()
+    (record,) = _registry_failures(logs, "Model catalog cache write failed")
+    _assert_class_only(record, "OSError", "private write detail")
+
+
+def test_refresh_candidate_validation_failure_records_cause_class(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import model_settings
+
+    registry, _stores, discovery = make_registry(tmp_path)
+    discovery.responses["p"] = inventory(models=(model("a"),))
+    monkeypatch.setattr(
+        model_settings, "_validate_document",
+        lambda _d: (_ for _ in ()).throw(ValueError("private candidate detail")),
+    )
+    with capture_logs() as logs:
+        registry.refresh()
+    (record,) = _registry_failures(logs, "Model catalog candidate rejected")
+    _assert_class_only(record, "ValueError", "private candidate detail")
+
+
+def test_settings_load_failure_records_cause_class(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stores = ModelStores.at(tmp_path)
+    monkeypatch.setattr(
+        stores.cache, "load", lambda: (_ for _ in ()).throw(OSError("private load detail"))
+    )
+    with capture_logs() as logs:
+        stores.registry({"p": config()}, FakeDiscovery(), resolve)
+    (record,) = _registry_failures(logs, "Model catalog cache load failed")
+    _assert_class_only(record, "OSError", "private load detail")
+    assert record["code"] == "settings_load_failed"
+
+
+def test_public_catalog_refresh_failure_records_cause_class(tmp_path: Path) -> None:
+    class Boom:
+        def refresh(self) -> None:
+            raise RuntimeError("secret-detail")
+
+        def snapshot(self) -> None:
+            return None
+
+    registry, _stores, discovery = make_registry(tmp_path)
+    registry._public_catalog = Boom()
+    discovery.responses["p"] = inventory(models=(model("a"),))
+    with capture_logs() as logs:
+        registry.refresh()
+    (record,) = _registry_failures(logs, "models.dev catalog refresh failed unexpectedly")
+    _assert_class_only(record, "RuntimeError", "secret-detail")

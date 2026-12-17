@@ -1,8 +1,10 @@
 """6.6 prerequisite correction found in 6.7 review: cancellation precedes failure logging.
 
-A cancellation the ReAct loop owns (``ctx.cancel_event``) or the client owns must never be
-recorded by the client as an ERROR ``LLM_FAILED`` request failure, even when the provider
-reply that raced it was a failure. Ordinary uncancelled failures keep their ERROR event.
+When a cancellation the ReAct loop owns (``ctx.cancel_event``) or the client owns races a
+failed provider reply, the client must not record that failure as an ERROR ``LLM_FAILED``;
+it raises the cancellation instead. (A cancellation error raised by the client or provider
+itself is still recorded as ``LLM_FAILED`` with the fixed ``err = "cancelled"``; that path
+is not exercised here.) Ordinary uncancelled failures keep their ERROR event.
 
 Every node runs under the PRODUCTION logging pipeline (``agent_logging.setup_bootstrap()``
 installed by a local fixture and fully restored afterwards), the real pinned ``LLMClient``,

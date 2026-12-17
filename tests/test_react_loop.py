@@ -1637,7 +1637,9 @@ class TestStructuredRunFields:
         run_begin = [kw for e, kw in events if e == LogEvent.RUN_BEGIN]
         assert run_begin
         assert run_begin[0]["model"] == "test-model"
-        assert run_begin[0]["goal"] == goal[:80]
+        # Emitters pass the whole goal; masking and the 8000-char cap run later
+        # in the logging chain (improve-log-quality D10).
+        assert run_begin[0]["goal"] == goal
 
         run_end = [kw for e, kw in events if e == LogEvent.RUN_END]
         assert run_end
@@ -1969,3 +1971,157 @@ class TestMcpUncertaintyTerminalOrdering:
         assert result == MCP_MAY_HAVE_RUN_TEXT
         assert "Agent stuck" not in result
         assert handle.latched is True
+
+
+# ---------------------------------------------------------------------------
+# improve-log-quality 7.5 — step/run lifecycle fields
+# ---------------------------------------------------------------------------
+
+class TestRunLifecycleFields:
+    @staticmethod
+    def _events(llm, executor=None, **ctx_overrides) -> list[tuple[str, int, dict]]:
+        import agent_logging
+        from tests.execution_harness import RecordingExecutor, run_react
+
+        events: list[tuple[str, int, dict]] = []
+        real_log_event = agent_logging.log_event
+
+        def _recording(event, message, *, level=logging.INFO, **fields):
+            events.append((str(event), level, fields))
+            real_log_event(event, message, level=level, **fields)
+
+        with patch("agent_logging.log_event", side_effect=_recording):
+            run_react(llm, executor or RecordingExecutor(), "investigate the logs",
+                      **ctx_overrides)
+        return events
+
+    @staticmethod
+    def _one(events, name: str) -> dict:
+        (fields,) = [f for n, _level, f in events if n == name]
+        return fields
+
+    _TOOL = json.dumps({"action": "tool", "tool": "shell", "args": {"command": "x"}})
+    _FINISH = json.dumps({"action": "finish", "result": "done"})
+
+    def test_step_records_are_debug(self):
+        from tests.execution_harness import ScriptedLLM
+
+        events = self._events(ScriptedLLM([self._FINISH]))
+
+        levels = {level for name, level, _f in events if name in ("STEP_BEGIN", "STEP_END")}
+        assert levels == {logging.DEBUG}
+
+    def test_run_begin_carries_model_provider_goal_label(self):
+        from tests.execution_harness import ScriptedLLM
+
+        llm = ScriptedLLM([self._FINISH])
+        with patch.object(type(llm), "llm_cfg", new={"model": "m-1", "provider_id": "acme"}):
+            events = self._events(llm, label="sa-123")
+
+        begin = self._one(events, "RUN_BEGIN")
+        assert begin["model"] == "m-1"
+        assert begin["provider"] == "acme"
+        assert begin["goal"] == "investigate the logs"
+        assert begin["label"] == "sa-123"
+        assert "job" not in begin
+
+    def test_scheduled_run_begin_carries_job(self):
+        from tests.execution_harness import RecordingExecutor, ScriptedLLM
+
+        builtins = MagicMock(path_policy=None, scheduled=True)
+        builtins.is_builtin.return_value = True
+        builtins.execute.side_effect = RecordingExecutor().execute
+        events = self._events(ScriptedLLM([self._FINISH]), label="nightly-report",
+                              builtin_executor=builtins)
+
+        assert self._one(events, "RUN_BEGIN")["job"] == "nightly-report"
+
+    def test_finished_run_end_counts_and_outcome_done(self):
+        from tests.execution_harness import RecordingExecutor, ScriptedLLM, make_outcome
+
+        events = self._events(
+            ScriptedLLM([self._TOOL, self._FINISH]),
+            RecordingExecutor({"shell": make_outcome(success=False, error="nope")}),
+        )
+
+        end = self._one(events, "RUN_END")
+        assert end["outcome"] == "done"
+        assert (end["tool_calls"], end["tool_failures"], end["llm_calls"]) == (1, 1, 2)
+
+    def test_cancelled_run_end_outcome(self):
+        from tests.execution_harness import ScriptedLLM
+
+        cancel = threading.Event()
+
+        class _CancelsDuringTurn(ScriptedLLM):
+            def chat(self, messages, system=None, progress_cb=None, json_mode=False):
+                reply = super().chat(messages, system, progress_cb, json_mode)
+                cancel.set()  # the operator cancels while the first turn is in flight
+                return reply
+
+        events = self._events(_CancelsDuringTurn([self._TOOL]), cancel_event=cancel)
+
+        end = self._one(events, "RUN_END")
+        assert end["outcome"] == "cancelled"
+        assert end["llm_calls"] == 1
+
+    def test_failed_run_end_outcome(self):
+        from providers._errors import LLMPermanentError
+        from tests.execution_harness import ScriptedLLM
+
+        class _Failing(ScriptedLLM):
+            def chat(self, messages, system=None, progress_cb=None, json_mode=False):
+                self._count_attempt("json")
+                raise LLMPermanentError("provider refused")
+
+        events = self._events(_Failing([self._FINISH]))
+
+        end = self._one(events, "RUN_END")
+        assert end["outcome"] == "failed"
+        assert end["llm_calls"] == 1
+
+
+# ---------------------------------------------------------------------------
+# improve-log-quality 8.4 — steps without an accepted action
+# ---------------------------------------------------------------------------
+
+class TestStepWithoutAcceptedAction:
+    _FINISH = json.dumps({"action": "finish", "result": "done"})
+
+    @staticmethod
+    def _warnings(responses: list[str]) -> tuple[str, list[dict]]:
+        import structlog
+
+        from tests.execution_harness import RecordingExecutor, ScriptedLLM, run_react
+
+        with structlog.testing.capture_logs() as captured:
+            result, _calls, _progress = run_react(ScriptedLLM(responses), RecordingExecutor(), "goal")
+        return result, [
+            r for r in captured if r.get("event") == "Step ended without an accepted action"
+        ]
+
+    def test_unparseable_reply(self):
+        reply = "I think the answer is SYNTHETIC-RAW-REPLY"
+        result, warnings = self._warnings([reply, self._FINISH])
+
+        assert result == "done"
+        assert [(w["log_level"], w["step"], w["reason"]) for w in warnings] == [
+            ("warning", 1, "unparseable_response"),
+        ]
+        assert "SYNTHETIC-RAW-REPLY" not in repr(warnings)
+
+    def test_rejected_action(self):
+        result, warnings = self._warnings([json.dumps({"action": "dance"}), self._FINISH])
+
+        assert result == "done"
+        assert [(w["step"], w["reason"]) for w in warnings] == [(1, "rejected_action")]
+
+    def test_empty_reply(self):
+        result, warnings = self._warnings(["   ", self._FINISH])
+
+        assert result == "done"
+        assert [(w["step"], w["reason"]) for w in warnings] == [(1, "empty_response")]
+
+    def test_accepted_steps_log_nothing(self):
+        _result, warnings = self._warnings([self._FINISH])
+        assert warnings == []

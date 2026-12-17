@@ -17,10 +17,11 @@ import logging
 import copy
 import math
 from urllib.parse import urlsplit, urlunsplit
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+import dataclasses
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 try:
     import tomli as _tomllib  # type: ignore[import]
@@ -28,6 +29,9 @@ except ImportError:
     import tomllib as _tomllib  # type: ignore[no-redef]  # Python 3.11+
 
 from exceptions import ConfigError
+
+if TYPE_CHECKING:
+    from vault import VaultSnapshot
 
 logger = logging.getLogger(__name__)
 
@@ -127,7 +131,7 @@ _ENV_PREFIX = "env:"
 _SEC_PREFIX = "sec:"
 
 
-def _expand_value(value: Any, path: str = "", vault: dict | None = None) -> Any:
+def _expand_value(value: Any, path: str = "", vault: Mapping[str, str] | None = None) -> Any:
     """Recursively resolve ``env:VAR`` and ``sec:KEY`` references in raw config values.
 
     A string value that is **exactly** ``env:VAR`` is replaced with the value
@@ -198,7 +202,7 @@ def _expand_value(value: Any, path: str = "", vault: dict | None = None) -> Any:
     return value
 
 
-def expand_env(raw: dict, vault: dict | None = None) -> dict:
+def expand_env(raw: dict, vault: Mapping[str, str] | None = None) -> dict:
     """Resolve all ``env:VAR`` and ``sec:KEY`` references in a raw config dict.
 
     Returns a new dict where every string value that is exactly ``env:VAR``
@@ -334,9 +338,20 @@ def _parse_int_list(value: Any, field_path: str) -> list[int]:
 # Sub-config dataclasses (all frozen — no accidental mutation)
 # ---------------------------------------------------------------------------
 
+# Field metadata declaring a credential: its resolved value joins the masking
+# set (see ``iter_secret_values``). A test fails for credential-like field names
+# that are neither declared nor allowlisted.
+_SECRET_FIELD = MappingProxyType({"secret": True})
+# A credential that keeps its unresolved source (literal or whole-string
+# ``env:``/``sec:`` reference) after parsing; it is resolved only by the client
+# builder, so ``iter_secret_values`` resolves it. Every other credential field
+# was already expanded at parse time and is yielded verbatim, never re-resolved.
+_DEFERRED_SECRET_FIELD = MappingProxyType({"secret": True, "deferred_reference": True})
+
+
 @dataclass(frozen=True)
 class TelegramConfig:
-    bot_token: str = field(repr=False)
+    bot_token: str = field(repr=False, metadata=_SECRET_FIELD)
     security_mode: str = "allowlist"
     allowed_user_ids: list[int] = field(default_factory=list)
     pairing_timeout: int = 300
@@ -347,7 +362,7 @@ class ModelConfig:
     name: str
     provider: str
     model: str
-    api_key: str = field(default="", repr=False)
+    api_key: str = field(default="", repr=False, metadata=_SECRET_FIELD)
     base_url: str = ""
     max_tokens: int = 1024
     temperature: float = 0.2
@@ -364,7 +379,7 @@ class ModelConfig:
 @dataclass(frozen=True)
 class EmbeddingsConfig:
     provider: str = ""
-    api_key: str = field(default="", repr=False)
+    api_key: str = field(default="", repr=False, metadata=_DEFERRED_SECRET_FIELD)
     model: str = ""
     base_url: str = field(default="", repr=False)
     unavailable_reason: str = ""
@@ -376,7 +391,7 @@ class ProviderConfig:
 
     name: str
     type: Literal["openai", "anthropic", "google", "ollama"]
-    api_key: str = field(default="", repr=False)
+    api_key: str = field(default="", repr=False, metadata=_DEFERRED_SECRET_FIELD)
     base_url: str = field(default="", repr=False)
     request_timeout: int | float = 120
     # Literal public models.dev catalog ID (never a reference); enrichment only.
@@ -391,7 +406,7 @@ class ResolvedProviderConnection:
     adapter: Literal["openai", "anthropic", "google", "ollama"]
     base_url: str = field(repr=False)
     request_timeout: int | float
-    api_key: str = field(repr=False)
+    api_key: str = field(repr=False, metadata=_SECRET_FIELD)
 
 
 @dataclass(frozen=True)
@@ -489,7 +504,7 @@ class GraphMemoryConfig:
     # it is resolved only when the graph extraction client is built.
     extraction_provider: str = ""
     extraction_base_url: str = field(default="", repr=False)
-    extraction_api_key: str = field(default="", repr=False)
+    extraction_api_key: str = field(default="", repr=False, metadata=_DEFERRED_SECRET_FIELD)
     # Sanitized, field-names-only reason; non-empty only for an enabled graph
     # whose extraction settings are unusable (graph memory is then disabled).
     extraction_unavailable_reason: str = ""
@@ -555,13 +570,20 @@ class ExecutorPaths:
     # must be redacted from tool output/logs. It lives here alongside paths
     # because BuiltinExecutor receives both path and redaction metadata in a
     # single bundle.
-    vault_secrets: list[str] = field(default_factory=list)
+    vault_secrets: list[str] = field(default_factory=list, repr=False, metadata=_SECRET_FIELD)
+    # The shared boot-time masking set (secret_masking.SecretRegistry): shell
+    # output/artifacts and log_query/log_detail read-time masking use its
+    # ``all_needles()``; ``vault_secrets`` is the fallback when it is absent.
+    secret_registry: Any = field(default=None, repr=False, compare=False)
+    # The boot-time vault snapshot (vault.VaultSnapshot) read by ``secret_get``;
+    # when absent, the executor loads ``vault_path`` once on first use.
+    vault: Any = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True)
 class OAuthConfig:
     client_id: str
-    client_secret: str
+    client_secret: str = field(repr=False, metadata=_SECRET_FIELD)
     redirect_uri: str
     scope: str
     cert_path: str
@@ -1335,15 +1357,24 @@ def _reject_removed_fields(raw: dict) -> None:
             )
 
 
-def parse_config(raw: dict, vault_file: str | None = None, agent_name: str = "piclaw") -> AppConfig:
+def parse_config(
+    raw: dict,
+    vault_file: str | None = None,
+    agent_name: str = "piclaw",
+    *,
+    vault: VaultSnapshot | None = None,
+) -> AppConfig:
     """Parse and validate a raw TOML config dict into a typed AppConfig.
 
     Environment-variable placeholders (``${VAR}`` and ``${VAR:-default}``) in
     string values are expanded before validation — this is the single place in
     the codebase where config values are resolved against the OS environment.
 
-    *vault_file* is the resolved vault path (``XDGPaths.secrets_file``); it is
-    only read when *raw* contains a ``sec:`` reference. Callers resolve it via
+    *vault* is the boot-time :class:`vault.VaultSnapshot`; ``sec:`` references
+    resolve from it by bare key across ``[secrets]`` and ``[values]``.
+    *vault_file* remains as an adapter for callers without a snapshot: when
+    *vault* is ``None`` it is loaded into a snapshot, and only when *raw*
+    contains a ``sec:`` reference. Callers resolve it via
     :func:`xdg.xdg_paths` since the vault location is no longer derived from
     config content.
 
@@ -1369,16 +1400,16 @@ def parse_config(raw: dict, vault_file: str | None = None, agent_name: str = "pi
             if key in graph_section:
                 graph_extraction_source[key] = graph_section.pop(key)
 
-    vault: dict | None = None
+    vault_values: Mapping[str, str] | None = None
     if _has_sec_reference(raw):
-        if not vault_file:
+        if vault is None and not vault_file:
             raise ConfigError(
                 "Config contains a 'sec:' reference but no vault file was provided."
             )
-        vault = _load_vault(vault_file)
+        vault_values = _vault_snapshot(vault, vault_file).as_mapping()
 
     # Expand ${VAR} / ${VAR:-default} placeholders and sec: secrets before any other processing.
-    raw = expand_env(raw, vault=vault)
+    raw = expand_env(raw, vault=vault_values)
 
     provider_values: dict[str, dict[str, Any]] = {}
     if isinstance(provider_source, dict):
@@ -1432,13 +1463,80 @@ def parse_config(raw: dict, vault_file: str | None = None, agent_name: str = "pi
     )
 
 
+def iter_secret_values(
+    app_cfg: AppConfig, *, vault: VaultSnapshot | None = None,
+) -> Iterator[str]:
+    """Yield the resolved value of every config field declared as a credential.
+
+    Walks *app_cfg* (nested dataclasses, lists and mappings). Only fields
+    declared deferred (``_DEFERRED_SECRET_FIELD``: provider, embeddings and
+    graph extraction keys) still hold their source, so there ``env:VAR``
+    resolves from the environment and ``sec:KEY`` from *vault*; an unresolved
+    reference yields nothing (the runtime resolver reports it). Every other
+    credential was expanded at parse time and is yielded verbatim, even when
+    its value happens to look like a reference.
+    """
+    yield from _walk_secret_values(app_cfg, vault)
+
+
+def _walk_secret_values(node: Any, vault: VaultSnapshot | None) -> Iterator[str]:
+    """Recursive helper for :func:`iter_secret_values`."""
+    if dataclasses.is_dataclass(node) and not isinstance(node, type):
+        for f in dataclasses.fields(node):
+            value = getattr(node, f.name)
+            if f.metadata.get("secret"):
+                deferred = bool(f.metadata.get("deferred_reference"))
+                values = value if isinstance(value, (list, tuple)) else [value]
+                for item in values:
+                    if not isinstance(item, str):
+                        continue
+                    resolved = _resolve_secret_reference(item, vault) if deferred else item
+                    if resolved:
+                        yield resolved
+            else:
+                yield from _walk_secret_values(value, vault)
+    elif isinstance(node, Mapping):
+        for value in node.values():
+            yield from _walk_secret_values(value, vault)
+    elif isinstance(node, (list, tuple)):
+        for value in node:
+            yield from _walk_secret_values(value, vault)
+
+
+def _resolve_secret_reference(value: Any, vault: VaultSnapshot | None) -> str:
+    """Resolve an ``env:``/``sec:`` reference (or literal) to its value; ``""`` if unknown."""
+    if not isinstance(value, str):
+        return ""
+    if value.startswith("env:"):
+        return os.environ.get(value[4:], "")
+    if value.startswith("sec:"):
+        entry = vault.get(value[4:]) if vault is not None else None
+        return entry.value if entry is not None else ""
+    return value
+
+
+def _vault_snapshot(vault: VaultSnapshot | None, vault_file: str | None) -> VaultSnapshot:
+    """Return *vault*, or load *vault_file* into a snapshot (``vault_file`` adapter)."""
+    if vault is not None:
+        return vault
+    from vault import VaultSnapshot  # noqa: PLC0415 — vault imports config_schema
+
+    if not vault_file:
+        return VaultSnapshot.empty()
+    return VaultSnapshot.load(vault_file)
+
+
 def resolve_provider_connection(
-    connection: ProviderConfig, *, vault_file: str | None
+    connection: ProviderConfig,
+    *,
+    vault_file: str | None = None,
+    vault: VaultSnapshot | None = None,
 ) -> ResolvedProviderConnection:
     """Resolve one connection's credential for its matching provider client.
 
-    Errors intentionally identify only the configuration field, never its
-    credential source or value.
+    ``sec:`` credentials come from the boot-time *vault* snapshot; *vault_file*
+    is the adapter for callers without one. Errors intentionally identify only
+    the configuration field, never its credential source or value.
     """
     source = connection.api_key
     api_key = source
@@ -1451,14 +1549,14 @@ def resolve_provider_connection(
             raise ConfigError(f"providers.{connection.name}.api_key credential is unavailable")
     elif source.startswith("sec:"):
         key = source[4:]
-        if not vault_file or not _ENV_VAR_NAME.fullmatch(key):
+        if (vault is None and not vault_file) or not _ENV_VAR_NAME.fullmatch(key):
             raise ConfigError(f"providers.{connection.name}.api_key credential is unavailable")
         try:
-            vault = _load_vault(vault_file)
+            entry = _vault_snapshot(vault, vault_file).get(key)
         except ConfigError:
             raise ConfigError(f"providers.{connection.name}.api_key credential is unavailable") from None
-        resolved = vault.get(key)
-        if not isinstance(resolved, str) or not resolved:
+        resolved = entry.value if entry is not None else ""
+        if not resolved:
             raise ConfigError(f"providers.{connection.name}.api_key credential is unavailable")
         api_key = resolved
     if connection.type == "ollama" and not api_key:

@@ -1778,3 +1778,206 @@ class TestMcpUncertaintyPlanIsolation:
         handle.resolve("turn cleanup")
         assert unrelated.future.done()
         assert unrelated.future.result().get("error_type") == "mcp_may_have_run"
+
+
+class TestPlanCorrelation:
+    """improve-log-quality 6.5: plan-step and diagnostic runs point at the plan call."""
+
+    def test_step_and_diagnostic_runs_carry_parent_call_id_and_plan_step(
+        self, minimal_ctx, recorder_factory
+    ):
+        import structlog
+
+        import agent_logging
+
+        seen: dict[str, dict] = {}
+
+        def _capturing_runner(name: str, result: dict) -> MagicMock:
+            runner = MagicMock()
+
+            def _run(_task):
+                seen[name] = structlog.contextvars.get_contextvars()
+                return json.dumps(result)
+
+            runner.run.side_effect = _run
+            return runner
+
+        failing = {"success": False, "output": "", "error": "boom", "exit_code": 1,
+                   "error_type": "invalid_args", "recoverable": False}
+        factory = recorder_factory(runner_by_id={
+            "fetch": _capturing_runner("step", failing),
+            "diagnose-fetch": _capturing_runner("diagnostic", {"success": True, "output": "why"}),
+        })
+        executor = PlanExecutor(max_concurrent=1, sub_agent_factory=factory)
+        plan = ExecutionPlan(description="d", steps=[PlanStep(id="fetch", tool="shell", args={})])
+
+        try:
+            with agent_logging.call_scope("p1a2b3c4d5e6"):
+                agent_logging.bind_step(5)
+                executor.execute(plan, minimal_ctx)
+        finally:
+            structlog.contextvars.clear_contextvars()
+
+        for name in ("step", "diagnostic"):
+            assert seen[name]["parent_call_id"] == "p1a2b3c4d5e6", name
+            assert seen[name]["plan_step"] == "fetch", name
+            assert "call_id" not in seen[name], name
+            assert "step" not in seen[name], name
+
+
+# ---------------------------------------------------------------------------
+# improve-log-quality 9.6 — per-site D8 tests (handled plan failures carry fields)
+# ---------------------------------------------------------------------------
+
+class TestPlanHandledFailureFields:
+    @staticmethod
+    def _one(logs: list[dict], event: str) -> dict:
+        matches = [r for r in logs if r.get("event") == event]
+        assert len(matches) == 1, [r.get("event") for r in logs]
+        return matches[0]
+
+    def test_cleanup_stage_failure(self) -> None:
+        from structlog.testing import capture_logs
+
+        from execution_plan import _run_cleanup_stages
+
+        def boom() -> None:
+            raise RuntimeError("synthetic stage")
+
+        with capture_logs() as logs:
+            _run_cleanup_stages([("close", boom)], "Plan step 'a'")
+        record = self._one(logs, "Plan cleanup stage failed")
+        assert (record["stage"], record["context"], record["error_type"]) == (
+            "close", "Plan step 'a'", "RuntimeError"
+        )
+
+    def test_progress_callback_failure(self) -> None:
+        from structlog.testing import capture_logs
+
+        from execution_plan import _report_progress
+
+        with capture_logs() as logs:
+            _report_progress("m", MagicMock(side_effect=RuntimeError("synthetic cb")), "p")
+        record = self._one(logs, "Plan progress callback failed")
+        assert (record["log_level"], record["error_type"]) == ("debug", "RuntimeError")
+
+    def test_create_runner_failure(self, minimal_ctx) -> None:
+        from structlog.testing import capture_logs
+
+        executor = PlanExecutor(max_concurrent=1)
+        factory = MagicMock(side_effect=RuntimeError("synthetic build"))
+        step = PlanStep(id="a", tool="shell", args={})
+        with capture_logs() as logs:
+            runner, error = executor._create_runner(step, minimal_ctx, threading.Event(), factory)
+        assert runner is None and error["success"] is False
+        record = self._one(logs, "Failed to create plan step sub-agent")
+        assert (record["step"], record["error_type"], record["err"]) == (
+            "a", "RuntimeError", "synthetic build"
+        )
+
+    def test_execute_runner_failure(self) -> None:
+        from structlog.testing import capture_logs
+
+        runner = MagicMock()
+        runner.run.side_effect = RuntimeError("synthetic run")
+        with capture_logs() as logs:
+            PlanExecutor._execute_runner(runner, "t", "text")
+        record = self._one(logs, "Plan step sub-agent failed")
+        assert (record["error_type"], record["err"]) == ("RuntimeError", "synthetic run")
+
+    def test_diagnostic_build_and_run_failures(self, minimal_ctx) -> None:
+        from structlog.testing import capture_logs
+
+        executor = PlanExecutor(max_concurrent=1)
+        step = PlanStep(id="d", tool="shell", args={})
+        with capture_logs() as logs:
+            executor._run_diagnostic(
+                step, "t", minimal_ctx, MagicMock(side_effect=RuntimeError("synthetic build")),
+                threading.Event(),
+            )
+        build = self._one(logs, "Diagnostic sub-agent failed to build")
+        assert (build["step"], build["error_type"]) == ("d", "RuntimeError")
+
+        runner = MagicMock(label="diagnose-d", agent_id="sa-diag")
+        runner.run.side_effect = RuntimeError("synthetic diag")
+        with capture_logs() as logs:
+            executor._run_diagnostic(
+                step, "t", minimal_ctx, MagicMock(return_value=runner), threading.Event()
+            )
+        run = self._one(logs, "Diagnostic sub-agent failed")
+        assert (run["step"], run["error_type"], run["err"]) == ("d", "RuntimeError", "synthetic diag")
+
+    def test_step_future_failure(self, minimal_ctx) -> None:
+        from structlog.testing import capture_logs
+
+        executor = PlanExecutor(max_concurrent=1, sub_agent_factory=MagicMock())
+        executor._execute_step_with_recovery = MagicMock(side_effect=RuntimeError("synthetic future"))
+        plan = ExecutionPlan(description="f", steps=[PlanStep(id="a", tool="shell", args={})])
+        with capture_logs() as logs:
+            executor.execute(plan, minimal_ctx)
+        record = self._one(logs, "Plan step future raised")
+        assert (record["step"], record["error_type"]) == ("a", "RuntimeError")
+
+    def test_short_term_append_failure(self, minimal_ctx, recorder_factory) -> None:
+        from structlog.testing import capture_logs
+
+        minimal_ctx.short_term = MagicMock()
+        minimal_ctx.short_term.add.side_effect = RuntimeError("synthetic memory")
+        executor = PlanExecutor(max_concurrent=1, sub_agent_factory=recorder_factory())
+        plan = ExecutionPlan(description="m", steps=[PlanStep(id="a", tool="shell", args={})])
+        with capture_logs() as logs:
+            executor.execute(plan, minimal_ctx)
+        record = self._one(logs, "Failed to append plan result to short-term memory")
+        assert (record["error_type"], record["err"]) == ("RuntimeError", "synthetic memory")
+
+    def test_runner_cancel_failures_in_grace_and_final_sweep(self, minimal_ctx, monkeypatch) -> None:
+        from structlog.testing import capture_logs
+
+        import execution_plan
+
+        monkeypatch.setattr(execution_plan, "_CANCELLATION_GRACE_SECONDS", 0.2)
+        unblock = threading.Event()
+        calls: list[int] = []
+
+        def factory(*_a, **_k):
+            runner = MagicMock()
+            runner.run = lambda _t: (unblock.wait(5), json.dumps({"success": True}))[1]
+
+            def cancel() -> None:
+                calls.append(1)
+                if len(calls) > 1:
+                    unblock.set()
+                raise RuntimeError("synthetic cancel")
+
+            runner.cancel = cancel
+            return runner
+
+        executor = PlanExecutor(max_concurrent=1, sub_agent_factory=factory)
+        plan = ExecutionPlan(description="c", timeout=1, steps=[PlanStep(id="s", tool="shell", args={})])
+        with capture_logs() as logs:
+            executor.execute(plan, minimal_ctx)
+        unblock.set()
+        phases = sorted(
+            r["phase"] for r in logs if r.get("event") == "Plan step runner cancel failed"
+        )
+        assert phases == ["grace"]
+        assert all(
+            r["error_type"] == "RuntimeError"
+            for r in logs if r.get("event") == "Plan step runner cancel failed"
+        )
+
+    def test_runner_cancel_failure_in_final_sweep(self, minimal_ctx, recorder_factory) -> None:
+        """A runner still registered when the batch loop exits is cancelled in ``finally``."""
+        from structlog.testing import capture_logs
+
+        executor = PlanExecutor(max_concurrent=1, sub_agent_factory=recorder_factory())
+        leftover = MagicMock()
+        leftover.cancel.side_effect = RuntimeError("synthetic final cancel")
+        executor._active_runners["leftover"] = leftover
+        plan = ExecutionPlan(description="f", steps=[PlanStep(id="a", tool="shell", args={})])
+        with capture_logs() as logs:
+            executor.execute(plan, minimal_ctx)
+        record = self._one(logs, "Plan step runner cancel failed")
+        assert (record["phase"], record["step"], record["error_type"]) == (
+            "final", "leftover", "RuntimeError"
+        )

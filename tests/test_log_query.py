@@ -11,12 +11,15 @@ legacy window-saturation fields.
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 
 import pytest
 import structlog
 
-from sqlite_log import SCHEMA_DDL, record_to_row
+from secret_masking import SecretRegistry
+from sqlite_log import INSERT_EVENT_SQL, SCHEMA_DDL, record_to_row
+from vault import VaultSnapshot
 
 TRACE_A = "r-aaaaaaaa"
 TRACE_B = "r-bbbbbbbb"
@@ -53,6 +56,11 @@ def sample_records():
     ]
 
 
+
+def _registry_from(vault: os.PathLike[str]) -> SecretRegistry:
+    """Shared masking set built from a test vault file (read once, as at boot)."""
+    return SecretRegistry.from_boot(VaultSnapshot.load(str(vault)))
+
 def _insert_records(path: str, records: list[dict]) -> None:
     """Create the SQLite store schema and insert *records* as rows."""
     conn = sqlite3.connect(path)
@@ -60,11 +68,7 @@ def _insert_records(path: str, records: list[dict]) -> None:
     if records:
         rows = [record_to_row(rec) for rec in records]
         conn.executemany(
-            """
-            INSERT INTO events
-            (ts, level, logger, agent, trace, prompt_id, event_type, msg, extra, search_text)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
+            INSERT_EVENT_SQL,
             rows,
         )
     conn.commit()
@@ -603,6 +607,11 @@ def test_max_output_size_cap(make_builtin_executor, tmp_path):
 # id exposure and before_id paging (spec 5.1-5.4)
 # ---------------------------------------------------------------------------
 
+_INSERT_WITH_ID_SQL = (
+    INSERT_EVENT_SQL.replace("(ts,", "(id, ts,", 1).replace("VALUES (", "VALUES (?, ", 1)
+)
+
+
 def _insert_records_with_id(path: str, records: list[dict]) -> None:
     """Create schema and insert records with explicit integer ids.
 
@@ -616,11 +625,7 @@ def _insert_records_with_id(path: str, records: list[dict]) -> None:
             base_row = record_to_row({k: v for k, v in rec.items() if k != "id"})
             row = (rec_id,) + base_row
             conn.execute(
-                """
-                INSERT INTO events
-                (id, ts, level, logger, agent, trace, prompt_id, event_type, msg, extra, search_text)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
+                _INSERT_WITH_ID_SQL,
                 row,
             )
     conn.commit()
@@ -721,11 +726,7 @@ def test_before_id_walk_while_appending(make_builtin_executor, tmp_path):
             base_row = record_to_row({k: v for k, v in rec.items() if k != "id"})
             row = (i,) + base_row
             conn.execute(
-                """
-                INSERT INTO events
-                (id, ts, level, logger, agent, trace, prompt_id, event_type, msg, extra, search_text)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
+                _INSERT_WITH_ID_SQL,
                 row,
             )
         conn.commit()
@@ -945,7 +946,7 @@ def _redacting_executor(make_builtin_executor, tmp_path, records, secrets_toml):
     vault = tmp_path / "vault.toml"
     vault.write_text(secrets_toml)
     return make_builtin_executor(
-        paths=ExecutorPaths(log_store_path=path, vault_path=str(vault)),
+        paths=ExecutorPaths(log_store_path=path, secret_registry=_registry_from(vault)),
         max_output=1_000_000,
     )
 
@@ -1125,8 +1126,7 @@ def test_text_scan_retains_only_newest_limit_records():
     conn.executescript(SCHEMA_DDL)
     for i in range(1, 201):
         conn.execute(
-            "INSERT INTO events (id, ts, level, logger, agent, trace, prompt_id, event_type,"
-            " msg, extra, search_text) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            _INSERT_WITH_ID_SQL,
             (i, *record_to_row(
                 {"ts": f"2026-07-05T10:00:{i % 60:02d}", "level": "info",
                  "msg": f"boom {i} sekret-value"}
@@ -1148,8 +1148,7 @@ def test_text_scan_before_id_counts_all_but_retains_only_eligible():
     conn.executescript(SCHEMA_DDL)
     for i in range(1, 51):
         conn.execute(
-            "INSERT INTO events (id, ts, level, logger, agent, trace, prompt_id, event_type,"
-            " msg, extra, search_text) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            _INSERT_WITH_ID_SQL,
             (i, *record_to_row(
                 {"ts": "2026-07-05T10:00:00", "level": "info", "msg": f"boom {i} sekret-value"}
             )),
@@ -1310,3 +1309,222 @@ def test_text_search_expands_each_secret_once_then_reuses_the_result(
 
     assert warmed["total_matched"] == 40
     assert expansions == []
+
+
+class TestLogQueryRegistryMasking:
+    """Task 3.6: read-time masking uses the shared registry, never the vault file."""
+
+    def _executor(self, make_builtin_executor, tmp_path, vault_path: str = ""):
+        from config_schema import ExecutorPaths
+        from secret_masking import SecretRegistry
+        from vault import VaultSnapshot
+
+        path = str(tmp_path / "query.sqlite")
+        _insert_records(path, [{"ts": "2026-07-05T10:00:00", "trace": TRACE_A,
+                                "level": "error", "msg": "login pin=1234"}])
+        registry = SecretRegistry.from_boot(VaultSnapshot.from_mapping({"secrets": {"PIN": "1234"}}))
+        return make_builtin_executor(
+            paths=ExecutorPaths(log_store_path=path, vault_path=vault_path, secret_registry=registry),
+            max_output=1_000_000,
+        )
+
+    def test_short_registry_secret_is_masked(self, make_builtin_executor, tmp_path):
+        exc = self._executor(make_builtin_executor, tmp_path)
+        payload = json.loads(exc.execute("log_query", {"trace": TRACE_A, "level": "error"})["output"])
+        (record,) = payload["records"]
+        assert "1234" not in record["msg"] and record["msg"].startswith("login pin=")
+
+    def test_vault_file_is_not_opened(self, make_builtin_executor, tmp_path, monkeypatch):
+        import builtins
+
+        vault = tmp_path / "vault.toml"
+        vault.write_text('PIN = "1234"\n')
+        exc = self._executor(make_builtin_executor, tmp_path, vault_path=str(vault))
+        opened: list[str] = []
+        real_open = builtins.open
+        monkeypatch.setattr(builtins, "open", lambda f, *a, **k: (
+            opened.append(str(f)) if str(f) == str(vault) else None) or real_open(f, *a, **k))
+        exc.execute("log_query", {"trace": TRACE_A, "level": "error"})
+        assert opened == []
+
+
+# ---------------------------------------------------------------------------
+# Analysis columns (improve-log-quality 5.3)
+# ---------------------------------------------------------------------------
+
+_FAILED_RECORD = {
+    "ts": "2026-07-05T10:00:00", "level": "error", "logger": "agent",
+    "agent": "main", "trace": "r-aaaaaaaa", "event_type": "TOOL_FAILED",
+    "msg": "tool failed", "tool": "shell", "call_id": "a1b2c3d4e5f6",
+    "step": 3, "exit_code": 2, "err": "boom",
+}
+
+
+def _insert_legacy_extra_tool_row(path: str) -> None:
+    """Insert an older-layout row whose tool lives only inside ``extra``."""
+    conn = sqlite3.connect(path)
+    conn.execute(
+        "INSERT INTO events (ts, level, logger, agent, trace, prompt_id, event_type,"
+        " msg, extra, search_text) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        ("2026-07-05T09:00:00", "info", "agent", "main", "r-bbbbbbbb", None,
+         "TOOL_END", "legacy done", json.dumps({"tool": "shell", "exit": 0}),
+         "legacy done shell"),
+    )
+    conn.commit()
+    conn.close()
+
+
+def test_tool_filter_spans_column_and_legacy_extra_rows(make_builtin_executor, tmp_path):
+    path = str(tmp_path / "agent_logs.sqlite")
+    _insert_records(path, [_FAILED_RECORD])
+    _insert_legacy_extra_tool_row(path)
+    exc = make_builtin_executor(log_store_path=path)
+
+    payload = _query(exc, tool="shell", level="DEBUG", trace="*")
+
+    assert payload["total_matched"] == 2
+    assert {r["msg"] for r in payload["records"]} == {"tool failed", "legacy done"}
+
+
+def test_returned_record_carries_new_columns_top_level(make_builtin_executor, tmp_path):
+    path = str(tmp_path / "agent_logs.sqlite")
+    _insert_records(path, [_FAILED_RECORD])
+    exc = make_builtin_executor(log_store_path=path)
+
+    (record,) = _query(exc, trace="*", event_type="TOOL_FAILED")["records"]
+
+    assert record["call_id"] == "a1b2c3d4e5f6"
+    assert record["step"] == 3
+    assert record["exit_code"] == 2
+    assert record["tool"] == "shell"
+    assert record["introspection"] == 0
+
+
+def test_descriptor_documents_exit_code_and_new_fields():
+    from builtin_tools.descriptors import BUILTIN_TOOLS
+
+    text = BUILTIN_TOOLS["log_query"].description
+    for name in ("exit_code", "boot_id", "call_id", "step", "error_type", "introspection"):
+        assert name in text, name
+
+
+# ---------------------------------------------------------------------------
+# Task 10.2 (D10): introspection marking, fingerprinted args, rows, no audit line
+# ---------------------------------------------------------------------------
+
+import hashlib  # noqa: E402
+import re  # noqa: E402
+
+import agent_logging as _al  # noqa: E402
+import sqlite_log as _sqlite_log  # noqa: E402
+
+
+def _flush_store() -> None:
+    writer = _sqlite_log._active_writer
+    if writer is not None:
+        writer.flush()
+
+
+def _rows_after(db_path: str, after_id: int) -> list[dict]:
+    _flush_store()
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    try:
+        return [dict(r) for r in conn.execute("SELECT * FROM events WHERE id > ? ORDER BY id", (after_id,))]
+    finally:
+        conn.close()
+
+
+def _max_id(db_path: str) -> int:
+    _flush_store()
+    conn = sqlite3.connect(db_path)
+    try:
+        return conn.execute("SELECT COALESCE(MAX(id), 0) FROM events").fetchone()[0]
+    finally:
+        conn.close()
+
+
+def _fp(args: dict) -> str:
+    canonical = json.dumps(args, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return "fp=" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:12]
+
+
+def _lifecycle(rows: list[dict], event_type: str) -> dict:
+    (row,) = [r for r in rows if r["event_type"] == event_type]
+    return {**json.loads(row["extra"] or "{}"), **row}
+
+
+class TestIntrospectionMarking:
+    def test_every_log_query_record_is_marked(self, live_store):
+        ex, db = live_store
+        start = _max_id(db)
+        ex.execute("log_query", {"text": "discovery"})
+        rows = _rows_after(db, start)
+        assert rows and all(r["introspection"] == 1 for r in rows)
+
+    def test_log_query_args_are_fingerprint_only(self, live_store):
+        ex, db = live_store
+        args = {"text": "discovery", "level": "warning"}
+        start = _max_id(db)
+        ex.execute("log_query", dict(args))
+        rows = _rows_after(db, start)
+        for event_type in ("TOOL_START", "TOOL_END"):
+            assert _lifecycle(rows, event_type)["args"] == _fp(args)
+        assert re.fullmatch(r"fp=[0-9a-f]{12}", _fp(args))
+
+    def test_log_query_end_carries_rows(self, live_store):
+        ex, db = live_store
+        _al.get_logger("synthetic").warning("synthetic seed record")
+        start = _max_id(db)
+        payload = json.loads(ex.execute("log_query", {"trace": "*"})["output"])
+        assert payload["records"]
+        assert _lifecycle(_rows_after(db, start), "TOOL_END")["rows"] == len(payload["records"])
+
+    def test_no_record_contains_the_search_text(self, live_store):
+        ex, db = live_store
+        start = _max_id(db)
+        ex.execute("log_query", {"text": "zqdiscoveryzq", "tool": "zqtoolzq"})
+        for row in _rows_after(db, start):
+            blob = json.dumps(row, default=str)
+            assert "zqdiscoveryzq" not in blob and "zqtoolzq" not in blob
+
+    def test_later_search_does_not_match_earlier_searches(self, live_store):
+        ex, db = live_store
+        _max_id(db)  # the writer creates the schema on its first flush
+        for _ in range(3):
+            ex.execute("log_query", {"text": "zqcatalogzq"})
+        payload = json.loads(ex.execute("log_query", {"text": "zqcatalogzq"})["output"])
+        assert payload["records"] == [] and payload["total_matched"] == 0
+
+    def test_audit_line_is_gone(self, live_store):
+        ex, db = live_store
+        start = _max_id(db)
+        ex.execute("log_query", {"trace": "*"})
+        assert not [r for r in _rows_after(db, start) if (r["msg"] or "").startswith("log_query:")]
+
+    def test_handler_warning_is_marked(self, live_store, monkeypatch):
+        from builtin_tools import secrets_log
+
+        ex, db = live_store
+        monkeypatch.setattr(secrets_log, "connect_store",
+                            lambda _p: (_ for _ in ()).throw(sqlite3.OperationalError("synthetic")))
+        start = _max_id(db)
+        ex.execute("log_query", {"trace": "*"})
+        (warning,) = [r for r in _rows_after(db, start) if r["msg"] == "Log store could not be opened"]
+        assert warning["introspection"] == 1
+
+    def test_ordinary_call_is_not_marked(self, live_store, tmp_path):
+        ex, db = live_store
+        start = _max_id(db)
+        ex.execute("memory_read", {"key": "synthetic"})
+        rows = _rows_after(db, start)
+        assert rows and all(r["introspection"] == 0 for r in rows)
+        assert _lifecycle(rows, "TOOL_START")["args"] != _fp({"key": "synthetic"})
+
+    def test_marking_is_unbound_after_the_call(self, live_store):
+        ex, db = live_store
+        ex.execute("log_query", {"trace": "*"})
+        start = _max_id(db)
+        _al.get_logger("synthetic").warning("after introspection")
+        (row,) = _rows_after(db, start)
+        assert row["introspection"] == 0

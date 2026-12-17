@@ -154,7 +154,11 @@ class TestRecordMapping:
         assert row[6] == "TOOL_END"
         assert row[7] == "done"
         extra = json.loads(row[8])
-        assert extra == {"tool": "shell", "exit": 0, "dur_ms": 42}
+        assert extra == {}
+        columns = dict(zip(sqlite_log._ANALYSIS_NAMES, row[10:]))
+        assert columns["tool"] == "shell"
+        assert columns["exit_code"] == 0
+        assert columns["dur_ms"] == 42
         assert row[9] == json.dumps(record, ensure_ascii=False, separators=(",", ":")).casefold()
 
     def test_missing_wide_columns_use_fallback_or_none(self):
@@ -236,11 +240,7 @@ class TestWALDurability:
             rows = [sqlite_log.record_to_row(r) for r in records]
             with conn:
                 conn.executemany(
-                    """
-                    INSERT INTO events
-                    (ts, level, logger, agent, trace, prompt_id, event_type, msg, extra, search_text)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
+                    sqlite_log.INSERT_EVENT_SQL,
                     rows,
                 )
             # Abrupt close: no checkpoint, no graceful stop.
@@ -592,11 +592,7 @@ class TestRetention:
             ]
             with conn:
                 conn.executemany(
-                    """
-                    INSERT INTO events
-                    (ts, level, logger, agent, trace, prompt_id, event_type, msg, extra, search_text)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
+                    sqlite_log.INSERT_EVENT_SQL,
                     old_rows + new_rows,
                 )
 
@@ -627,11 +623,7 @@ class TestRetention:
             ]
             with conn:
                 conn.executemany(
-                    """
-                    INSERT INTO events
-                    (ts, level, logger, agent, trace, prompt_id, event_type, msg, extra, search_text)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
+                    sqlite_log.INSERT_EVENT_SQL,
                     rows,
                 )
         finally:
@@ -660,11 +652,7 @@ class TestRetention:
             ]
             with conn:
                 conn.executemany(
-                    """
-                    INSERT INTO events
-                    (ts, level, logger, agent, trace, prompt_id, event_type, msg, extra, search_text)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
+                    sqlite_log.INSERT_EVENT_SQL,
                     rows,
                 )
         finally:
@@ -696,7 +684,7 @@ class TestHighLevelRegression:
         assert row["prompt_id"] == "01JARYN6R0"
         assert row["event_type"] == "TOOL_END"
         assert row["tool"] == "shell"
-        assert row["exit"] == 0
+        assert row["exit_code"] == 0
 
     def test_graph_memory_records_never_reach_store(self, tmp_path):
         db_path = al.setup_logging(str(tmp_path / "agent.log"), backup_count=1)
@@ -779,3 +767,261 @@ class TestHighLevelRegression:
 
         prose = _read(log_file)
         assert "S3CR3T" not in prose
+
+
+# ---------------------------------------------------------------------------
+# Task 5.1 — new analysis columns and in-place migration (design D7)
+# ---------------------------------------------------------------------------
+
+_NEW_COLUMNS = {
+    "boot_id": "TEXT", "call_id": "TEXT", "parent_call_id": "TEXT", "step": "INTEGER",
+    "tool": "TEXT", "server": "TEXT", "model": "TEXT", "provider": "TEXT",
+    "error_type": "TEXT", "outcome": "TEXT", "introspection": "INTEGER", "dur_ms": "INTEGER",
+    "exit_code": "INTEGER", "http_status": "INTEGER", "tokens_in": "INTEGER", "tokens_out": "INTEGER",
+}
+_NEW_INDEXES = {"idx_boot_id": "boot_id", "idx_call_id": "call_id",
+                "idx_tool": "tool", "idx_error_type": "error_type"}
+
+# The events schema as created by the previous release (original columns only).
+_OLD_SCHEMA_DDL = """
+CREATE TABLE events (
+    id INTEGER PRIMARY KEY, ts TEXT NOT NULL, level TEXT NOT NULL, logger TEXT,
+    agent TEXT, trace TEXT, prompt_id TEXT, event_type TEXT, msg TEXT, extra TEXT,
+    search_text TEXT NOT NULL
+);
+CREATE INDEX idx_ts ON events(ts);
+CREATE INDEX idx_trace ON events(trace);
+CREATE INDEX idx_prompt_id ON events(prompt_id);
+CREATE INDEX idx_agent ON events(agent);
+CREATE INDEX idx_event_type ON events(event_type) WHERE event_type IS NOT NULL;
+"""
+
+
+def _columns(conn: sqlite3.Connection) -> dict[str, tuple[str, int, object]]:
+    """Map column name -> (declared type, notnull, default) for ``events``."""
+    return {r[1]: (r[2], r[3], r[4]) for r in conn.execute("PRAGMA table_info(events)")}
+
+
+def _index_sql(conn: sqlite3.Connection) -> dict[str, str]:
+    rows = conn.execute("SELECT name, sql FROM sqlite_master WHERE type = 'index' AND sql IS NOT NULL")
+    return dict(rows.fetchall())
+
+
+def _old_store(path: str, rows: int = 1000) -> None:
+    conn = sqlite3.connect(path)
+    conn.executescript(_OLD_SCHEMA_DDL)
+    conn.executemany(
+        "INSERT INTO events (ts, level, logger, msg, extra, search_text) VALUES (?, ?, ?, ?, ?, ?)",
+        [(f"2026-08-01T00:00:{i % 60:02d}", "info", "old", f"m{i}", json.dumps({"tool": "shell", "n": i}),
+          f"m{i}") for i in range(rows)],
+    )
+    conn.commit()
+    conn.close()
+
+
+class TestSchemaColumns:
+    def test_fresh_store_has_every_new_column(self, tmp_path):
+        conn = sqlite3.connect(str(tmp_path / "fresh.sqlite"))
+        sqlite_log._init_schema(conn)
+        cols = _columns(conn)
+        conn.close()
+        assert {name: cols[name][0] for name in _NEW_COLUMNS if name in cols} == _NEW_COLUMNS
+
+    def test_introspection_is_not_null_with_default_zero(self, tmp_path):
+        conn = sqlite3.connect(str(tmp_path / "fresh.sqlite"))
+        sqlite_log._init_schema(conn)
+        assert _columns(conn)["introspection"][1:] == (1, "0")
+        conn.close()
+
+    def test_fresh_store_has_the_four_partial_indexes(self, tmp_path):
+        conn = sqlite3.connect(str(tmp_path / "fresh.sqlite"))
+        sqlite_log._init_schema(conn)
+        indexes = _index_sql(conn)
+        conn.close()
+        for name, column in _NEW_INDEXES.items():
+            assert name in indexes, name
+            assert f"WHERE {column} IS NOT NULL" in indexes[name]
+
+
+class TestSchemaMigration:
+    def test_existing_store_gains_columns_and_indexes_in_place(self, tmp_path):
+        path = str(tmp_path / "old.sqlite")
+        _old_store(path)
+        conn = sqlite3.connect(path)
+        sqlite_log._init_schema(conn)
+        cols, indexes = _columns(conn), _index_sql(conn)
+        conn.close()
+        assert set(_NEW_COLUMNS) <= set(cols)
+        assert set(_NEW_INDEXES) <= set(indexes)
+
+    def test_old_rows_are_unchanged_with_null_new_columns(self, tmp_path):
+        path = str(tmp_path / "old.sqlite")
+        _old_store(path)
+        conn = sqlite3.connect(path)
+        before = conn.execute("SELECT id, ts, msg, extra, search_text FROM events ORDER BY id").fetchall()
+        sqlite_log._init_schema(conn)
+        conn.row_factory = sqlite3.Row
+        after = conn.execute("SELECT * FROM events ORDER BY id").fetchall()
+        conn.close()
+        assert [tuple(r[k] for k in ("id", "ts", "msg", "extra", "search_text")) for r in after] == before
+        nullable = [c for c in _NEW_COLUMNS if c != "introspection"]
+        assert all(r[c] is None for r in after for c in nullable)
+        assert {r["introspection"] for r in after} == {0}
+
+    def test_upgrade_is_idempotent(self, tmp_path):
+        path = str(tmp_path / "old.sqlite")
+        _old_store(path, rows=3)
+        conn = sqlite3.connect(path)
+        sqlite_log._init_schema(conn)
+        first = (_columns(conn), _index_sql(conn))
+        sqlite_log._init_schema(conn)
+        assert (_columns(conn), _index_sql(conn)) == first
+        assert conn.execute("SELECT COUNT(*) FROM events").fetchone()[0] == 3
+        conn.close()
+
+    def test_writer_opening_an_old_store_upgrades_it(self, tmp_path):
+        path = str(tmp_path / "old.sqlite")
+        _old_store(path, rows=2)
+        writer = sqlite_log.SqliteLogWriter(path)
+        writer.start()
+        writer.stop()
+        conn = sqlite3.connect(path)
+        assert set(_NEW_COLUMNS) <= set(_columns(conn))
+        conn.close()
+
+    @pytest.mark.parametrize(("column", "index"), [("boot_id", "idx_boot_id"), ("call_id", "idx_call_id")])
+    def test_equality_lookup_uses_its_index(self, tmp_path, column, index):
+        conn = sqlite3.connect(str(tmp_path / "fresh.sqlite"))
+        sqlite_log._init_schema(conn)
+        plan = " ".join(
+            str(r[-1]) for r in conn.execute(f"EXPLAIN QUERY PLAN SELECT * FROM events WHERE {column} = ?", ("x",))
+        )
+        conn.close()
+        assert index in plan
+
+
+# ---------------------------------------------------------------------------
+# Task 5.2 — record/row mapping for the analysis columns (design D7)
+# ---------------------------------------------------------------------------
+
+
+def _store(tmp_path, records: list[dict]) -> sqlite3.Connection:
+    """Insert *records* through the production mapping into a fresh store."""
+    conn = sqlite3.connect(str(tmp_path / "map.sqlite"))
+    conn.row_factory = sqlite3.Row
+    sqlite_log._init_schema(conn)
+    conn.executemany(sqlite_log.INSERT_EVENT_SQL, [sqlite_log.record_to_row(r) for r in records])
+    conn.commit()
+    return conn
+
+
+def _stored(tmp_path, record: dict) -> sqlite3.Row:
+    conn = _store(tmp_path, [record])
+    row = conn.execute("SELECT * FROM events").fetchone()
+    conn.close()
+    return row
+
+
+class TestAnalysisColumnMapping:
+    def test_tool_failure_fields_land_in_columns_and_not_in_extra(self, tmp_path):
+        row = _stored(tmp_path, {
+            "ts": "2026-09-01T00:00:00", "level": "error", "event_type": "TOOL_FAILED",
+            "tool": "shell", "call_id": "a1b2c3d4e5f6", "step": 3, "dur_ms": 120,
+            "exit_code": 2, "error_type": "tool_error", "err": "boom",
+        })
+        assert (row["tool"], row["call_id"], row["step"], row["dur_ms"], row["exit_code"],
+                row["error_type"]) == ("shell", "a1b2c3d4e5f6", 3, 120, 2, "tool_error")
+        assert json.loads(row["extra"]) == {"err": "boom"}
+
+    def test_non_integer_measure_stays_in_extra(self, tmp_path):
+        row = _stored(tmp_path, {"ts": "t", "level": "info", "dur_ms": "fast"})
+        assert row["dur_ms"] is None
+        assert json.loads(row["extra"]) == {"dur_ms": "fast"}
+
+    def test_bool_is_not_accepted_for_an_integer_column(self, tmp_path):
+        row = _stored(tmp_path, {"ts": "t", "level": "info", "step": True})
+        assert row["step"] is None
+        assert json.loads(row["extra"]) == {"step": True}
+
+    def test_legacy_exit_key_is_stored_as_exit_code(self, tmp_path):
+        row = _stored(tmp_path, {"ts": "t", "level": "info", "exit": 1})
+        assert row["exit_code"] == 1
+        assert json.loads(row["extra"]) == {}
+
+    def test_introspection_defaults_to_zero_and_keeps_one(self, tmp_path):
+        conn = _store(tmp_path, [
+            {"ts": "t", "level": "info", "msg": "ordinary"},
+            {"ts": "t", "level": "info", "msg": "search", "introspection": 1},
+        ])
+        values = [r["introspection"] for r in conn.execute("SELECT introspection FROM events ORDER BY id")]
+        conn.close()
+        assert values == [0, 1]
+
+    def test_row_to_record_returns_the_flat_shape_with_non_null_columns(self, tmp_path):
+        conn = _store(tmp_path, [{
+            "ts": "t", "level": "error", "msg": "failed", "boot_id": "b1",
+            "call_id": "c1", "exit_code": 2, "err": "boom",
+        }])
+        record = sqlite_log.row_to_record(conn.execute("SELECT * FROM events").fetchone())
+        conn.close()
+        assert record == {
+            "ts": "t", "level": "error", "msg": "failed", "boot_id": "b1", "call_id": "c1",
+            "exit_code": 2, "introspection": 0, "err": "boom", "id": 1,
+        }
+
+    def test_latest_boot_is_selected_from_its_boot_begin(self, tmp_path):
+        records = []
+        for boot in ("boot-old", "boot-new"):
+            records += [
+                {"ts": "t", "level": "info", "event_type": "BOOT_BEGIN", "boot_id": boot, "msg": "start"},
+                {"ts": "t", "level": "warning", "boot_id": boot, "msg": f"warn {boot}"},
+            ]
+        conn = _store(tmp_path, records)
+        (latest,) = conn.execute(
+            "SELECT boot_id FROM events WHERE event_type = 'BOOT_BEGIN' ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+        msgs = [r["msg"] for r in conn.execute(
+            "SELECT msg FROM events WHERE boot_id = ? AND level = 'warning'", (latest,))]
+        conn.close()
+        assert (latest, msgs) == ("boot-new", ["warn boot-new"])
+
+
+# ---------------------------------------------------------------------------
+# Critical fix — promoted integers are bounded to signed 64-bit
+# ---------------------------------------------------------------------------
+
+
+class TestInt64Bound:
+    @pytest.mark.parametrize("value", [2**63, -(2**63) - 1, 10**30])
+    def test_out_of_range_integer_stays_in_extra(self, tmp_path, value):
+        row = _stored(tmp_path, {"ts": "t", "level": "info", "dur_ms": value})
+        assert row["dur_ms"] is None
+        assert json.loads(row["extra"]) == {"dur_ms": value}
+
+    def test_int64_limits_are_promoted(self, tmp_path):
+        row = _stored(tmp_path, {"ts": "t", "level": "info",
+                                 "dur_ms": 2**63 - 1, "step": -(2**63)})
+        assert (row["dur_ms"], row["step"]) == (2**63 - 1, -(2**63))
+
+    def test_out_of_range_legacy_exit_stays_in_extra(self, tmp_path):
+        row = _stored(tmp_path, {"ts": "t", "level": "info", "exit": 2**64})
+        assert row["exit_code"] is None
+        assert json.loads(row["extra"]) == {"exit": 2**64}
+
+    def test_live_writer_keeps_writing_after_oversized_integer(self, tmp_path):
+        path = str(tmp_path / "live.sqlite")
+        writer = sqlite_log.SqliteLogWriter(path)
+        writer.start()
+        try:
+            writer.enqueue({"ts": "t1", "level": "info", "msg": "big", "tokens_in": 2**70})
+            assert writer.flush()
+            writer.enqueue({"ts": "t2", "level": "info", "msg": "after"})
+            assert writer.flush()
+            assert not writer.disabled
+        finally:
+            writer.stop()
+        conn = sqlite3.connect(path)
+        rows = conn.execute("SELECT msg, tokens_in, extra FROM events ORDER BY id").fetchall()
+        conn.close()
+        assert [r[0] for r in rows] == ["big", "after"]
+        assert rows[0][1] is None and json.loads(rows[0][2]) == {"tokens_in": 2**70}

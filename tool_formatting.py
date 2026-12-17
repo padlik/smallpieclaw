@@ -14,6 +14,11 @@ import os
 import re
 from typing import Callable
 
+from builtin_tools.text_utils import redact_structure
+
+# Same placeholder as the write-time log redactor (agent_logging).
+_LOG_REDACTION_PLACEHOLDER = "***REDACTED***"
+
 _TOOL_ICONS: dict[str, str] = {
     "shell":            "🖥️",
     "file_read":        "📄",
@@ -284,3 +289,45 @@ def _compact_args_repr(tool_name: str, args: dict, max_len: int = 200) -> str:
             parts.append(f"{k}={s[:60]}{'…' if len(s) > 60 else ''}")
     summary = ", ".join(parts)
     return summary[:max_len] + ("…" if len(summary) > max_len else "")
+
+
+def masked_args_repr(tool_name: str, args: dict, needles: tuple[str, ...]) -> str:
+    """Return the compact argument summary built from masked arguments.
+
+    Masking happens before :func:`_compact_args_repr` cuts each value, so the
+    cut can never leave an unmasked prefix of a secret (design D3/D5). Pass
+    ``SecretRegistry.log_needles()`` as *needles*.
+    """
+    masked = redact_structure(args, needles, _LOG_REDACTION_PLACEHOLDER) if needles else args
+    return _compact_args_repr(tool_name, masked)
+
+
+def masked_preview(text: str, needles: tuple[str, ...], limit: int) -> str:
+    """Return *text* masked with *needles*, then cut to at most *limit* characters.
+
+    Masking before the cut means the cut can never leave an unmasked prefix
+    of a secret (design D3). Pass ``SecretRegistry.log_needles()``.
+    """
+    masked = redact_structure(text, needles, _LOG_REDACTION_PLACEHOLDER) if needles else text
+    return masked[:limit]
+
+
+_ERR_TAIL_LINES = 20
+
+
+def failure_err_text(result: dict, needles: tuple[str, ...]) -> str:
+    """Return the never-empty ``err`` text for a failed tool result (design D5).
+
+    Order: the result's ``error`` text; else the last 20 lines of ``stderr``
+    (or ``output``), masked with *needles* before the cut; else
+    ``exit_code=<n>; no error text``. Pass ``SecretRegistry.log_needles()``.
+    """
+    error = result.get("error")
+    if isinstance(error, str) and error.strip():
+        return error
+    for key in ("stderr", "output"):
+        text = result.get(key)
+        if isinstance(text, str) and text.strip():
+            masked = redact_structure(text, needles, _LOG_REDACTION_PLACEHOLDER) if needles else text
+            return "\n".join(masked.rstrip("\n").splitlines()[-_ERR_TAIL_LINES:])
+    return f"exit_code={result.get('exit_code', -1)}; no error text"

@@ -37,11 +37,12 @@ import threading
 import uuid
 from dataclasses import dataclass
 from datetime import date as _date, datetime, time as _time, timedelta, timezone
-from typing import TYPE_CHECKING, Callable, Literal, Optional
+from typing import TYPE_CHECKING, Any, Callable, Literal, Optional
 
 import schedule
 from croniter import croniter, CroniterBadCronError
 
+import agent_logging
 from model_registry import bounded_selector_evidence
 from outcome_utils import is_mcp_uncertain, read_execution
 from providers._errors import LLMCancelledError
@@ -57,6 +58,29 @@ if TYPE_CHECKING:
     from xdg import XDGPaths
 
 logger = logging.getLogger(__name__)
+
+
+def _log_sched_failure(
+    msg: str,
+    exc: BaseException,
+    *,
+    level: int = logging.WARNING,
+    with_message: bool = True,
+    **fields: Any,
+) -> None:
+    """Record a handled scheduler failure with ``error_type`` as a field (design D8).
+
+    Sites whose exceptions can carry raw job input or driver text pass
+    ``with_message=False`` and keep the class only.
+    """
+    agent_logging.log_failure(
+        __name__,
+        msg,
+        agent_logging.classify_failure(exc, with_message=with_message),
+        level=level,
+        with_message=with_message,
+        **fields,
+    )
 
 # Sentinel prefix used by legacy agent_fn to signal execution failure.
 _ERROR_SENTINEL = "❌"
@@ -87,6 +111,19 @@ _LAUNCH_FAILED_LABEL = (
     "The sub-agent could not be launched; details are withheld. Check the agent's "
     "log, then retry with run_now."
 )
+
+
+def _log_spawn_exception(tag: str) -> None:
+    """Record an unexpected spawn exception with a fixed ``error_type`` only (design D8).
+
+    The exception's text, class and traceback may hold provider or credential
+    detail, so nothing derived from it is logged; ``launch_failed`` is fixed.
+    """
+    agent_logging.log_failure(
+        __name__, "Job spawn raised an unexpected error; details withheld",
+        agent_logging.FailureInfo("launch_failed", None, ""),
+        level=logging.ERROR, with_message=False, job=tag,
+    )
 
 
 def _launch_failure_text(result: dict) -> str:
@@ -271,7 +308,7 @@ def _read_scheduler_file(path: str) -> SchedulerLoadResult:
     except FileNotFoundError:
         return SchedulerLoadResult("missing", path)
     except OSError as exc:
-        logger.warning("Could not read scheduler file %s (%s)", path, type(exc).__name__)
+        _log_sched_failure("Could not read scheduler file", exc, with_message=False, path=path)
         return SchedulerLoadResult(
             "unreadable", path, notice=_file_failure_notice(path, "unreadable"),
         )
@@ -279,9 +316,13 @@ def _read_scheduler_file(path: str) -> SchedulerLoadResult:
     try:
         document = tomli.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, tomli.TOMLDecodeError) as exc:
-        logger.warning(
-            "Could not parse scheduler file %s (%s at line %s)",
-            path, type(exc).__name__, getattr(exc, "lineno", "?"),
+        line = getattr(exc, "lineno", None)
+        _log_sched_failure(
+            "Could not parse scheduler file",
+            exc,
+            with_message=False,
+            path=path,
+            **({"line": line} if isinstance(line, int) else {}),
         )
         return SchedulerLoadResult(
             "unparseable", path, content_hash=content_hash,
@@ -821,7 +862,7 @@ class JobExecutionLog:
                     except json.JSONDecodeError:
                         pass
         except OSError as exc:
-            logger.warning("JobExecutionLog: failed to read %s: %s", self._log_file, exc)
+            _log_sched_failure("JobExecutionLog: failed to read", exc, path=self._log_file)
             return None
         return entries
 
@@ -857,7 +898,7 @@ class JobExecutionLog:
                     fh.write(json.dumps(e, ensure_ascii=False) + "\n")
             os.replace(tmp_file, self._log_file)
         except OSError as exc:
-            logger.warning("JobExecutionLog: failed to write %s: %s", self._log_file, exc)
+            _log_sched_failure("JobExecutionLog: failed to write", exc, path=self._log_file)
             try:
                 os.unlink(tmp_file)
             except OSError:
@@ -1043,10 +1084,11 @@ class Scheduler:
         try:
             paths.state_home.mkdir(parents=True, exist_ok=True)
         except OSError as exc:
-            logger.warning(
-                "Could not create scheduler state directory %s (%s); "
-                "scheduler state may not be saved.",
-                paths.state_home, type(exc).__name__,
+            _log_sched_failure(
+                "Could not create scheduler state directory; scheduler state may not be saved",
+                exc,
+                with_message=False,
+                path=str(paths.state_home),
             )
         self._load_config_jobs(scheduler_config_path, sched_cfg)
         self._legacy_notice = self._detect_legacy_file()  # existence only; never read
@@ -1075,7 +1117,7 @@ class Scheduler:
                     except Exception as exc:
                         # External registration drivers can raise unexpected errors;
                         # contain them per job so startup remains available.
-                        self._registration_failed(tag, meta, exc)
+                        self._registration_failed(tag, meta, exc, with_message=False)
             self._thread = threading.Thread(target=self._run_loop, daemon=True, name="scheduler")
             self._thread.start()
             self._config_generation += 1
@@ -1196,9 +1238,10 @@ class Scheduler:
         try:
             list.clear(schedule.default_scheduler.jobs)
         except Exception as exc:  # noqa: BLE001 - external job list; quiescing is best effort
-            logger.warning(
-                "Could not clear the scheduled triggers (%s); automatic runs stay "
-                "refused until a reload.", type(exc).__name__,
+            _log_sched_failure(
+                "Could not clear the scheduled triggers; automatic runs stay refused until a reload",
+                exc,
+                with_message=False,
             )
 
     def _send_load_notice(self) -> None:
@@ -1210,7 +1253,7 @@ class Scheduler:
         try:
             self.notify(f"⚠️ {_html.escape(notice)}")
         except Exception as exc:  # noqa: BLE001 - external notify boundary must not block startup
-            logger.warning("Could not send the scheduler file notice: %s", type(exc).__name__)
+            _log_sched_failure("Could not send the scheduler file notice", exc, with_message=False)
 
     def _file_refusal(self) -> Optional[dict]:
         """Return a refusal result while latched or the scheduler file is known bad, else None.
@@ -1558,8 +1601,10 @@ class Scheduler:
             }
         try:
             launched = self._launch_dispatch(resolved, manual=True)
-        except RuntimeError:
-            logger.error("Job '%s' could not start its run thread", resolved)
+        except RuntimeError as exc:
+            _log_sched_failure(
+                "Job could not start its run thread", exc, level=logging.ERROR, job=resolved
+            )
             return {
                 "success": False,
                 "error": f"Job '{resolved}' could not be started: no run thread available. Retry later.",
@@ -1918,16 +1963,31 @@ class Scheduler:
             "Check the job schedule and scheduler driver availability, then reload the scheduler."
         )
 
-    def _registration_failed(self, tag: str, meta: dict, exc: Exception) -> None:
-        """Disable this runtime registration with a safe, operator-visible error."""
+    def _registration_failed(
+        self, tag: str, meta: dict, exc: Exception, *, with_message: bool = True,
+    ) -> None:
+        """Disable this runtime registration with a safe, operator-visible error.
+
+        ``with_message`` is True only for the local cron parser's diagnostic;
+        external driver faults are logged by class only (their text can echo
+        raw input).
+        """
         error = self._registration_error(exc)
         with self._running_lock:
             schedule.clear(tag)
             meta.pop("_next_run", None)
             meta.pop("_natural_next_run", None)
             meta["config_error"] = error
-        # Driver exception messages can contain raw input; never include them.
-        logger.warning("Job '%s' is not scheduled: %s", tag, error)
+        # The operator-visible config_error stays class-only. The log record
+        # carries the parser diagnostic in ``err`` only for local parse
+        # failures; driver faults stay class-only (improve-log-quality D8, 9.5).
+        agent_logging.log_failure(
+            __name__,
+            f"Job '{tag}' is not scheduled: {error}",
+            agent_logging.classify_failure(exc),
+            with_message=with_message,
+            job=tag,
+        )
 
     def _register_job(self, tag: str, meta: dict) -> None:
         """Compute and store the next_run timestamp for cron jobs.
@@ -1959,6 +2019,11 @@ class Scheduler:
         try:
             now_local = datetime.now()
             cron = croniter(expr, now_local)
+        except (CroniterBadCronError, ValueError, TypeError) as exc:
+            # Local parser diagnostic: its message is retained in ``err``.
+            self._registration_failed(tag, meta, exc)
+            return
+        try:
             natural_next = cron.get_next(datetime)
             # Store the natural (un-jittered) fire time so the rescheduling base is
             # always at or after the real cron tick — prevents double-execution when
@@ -1974,7 +2039,8 @@ class Scheduler:
                 tag, expr, next_run.strftime("%Y-%m-%d %H:%M:%S"), sign, jitter_secs,
             )
         except (CroniterBadCronError, ValueError, TypeError) as exc:
-            self._registration_failed(tag, meta, exc)
+            # External driver fault: class only.
+            self._registration_failed(tag, meta, exc, with_message=False)
 
     def _release_run(self, tag: str, run_id: Optional[str] = None) -> None:
         """Release one run of ``tag``; the tag is idle only when no run remains.
@@ -2120,7 +2186,10 @@ class Scheduler:
             meta.get("model"), redact=self._selector_redactor
         )
         _log_extra = f" | model={selector_evidence}"
-        logger.info("Running scheduled job %s%s", tag, _log_extra)
+        logger.info(
+            "Running scheduled job %s%s", tag, _log_extra,
+            extra={"job": tag, **({"job_run_id": run_id} if run_id is not None else {})},
+        )
         now = datetime.now(timezone.utc).isoformat()
         is_once = meta.get("schedule_type") == "once"
 
@@ -2188,7 +2257,7 @@ class Scheduler:
             else:
                 self.notify(notice.text)
         except Exception as exc:  # noqa: BLE001 - best-effort delivery; history is authoritative
-            logger.warning("Could not deliver scheduled run-result notice: %s", exc)
+            _log_sched_failure("Could not deliver scheduled run-result notice", exc)
 
     def _run_completion_handler(
         self, run_id: str, meta: dict,
@@ -2352,7 +2421,7 @@ class Scheduler:
         except Exception:  # noqa: BLE001 - any launch error must release the admitted run
             # Raw exception text/class/traceback can hold provider or credential text:
             # nothing derived from the exception reaches any log, record or alert.
-            logger.error("Job %s spawn raised an unexpected error; details withheld", tag)
+            _log_spawn_exception(tag)
             result = {"success": False, "error": _LAUNCH_FAILED_LABEL}
         if not result.get("success"):
             message = _launch_failure_text(result)
@@ -2439,7 +2508,7 @@ class Scheduler:
                 commands = json.load(f)
             os.remove(self._commands_file)
         except (OSError, json.JSONDecodeError) as exc:
-            logger.warning("Could not read scheduler commands: %s", exc)
+            _log_sched_failure("Could not read scheduler commands", exc)
             return
 
         if not isinstance(commands, list):
@@ -2474,7 +2543,13 @@ class Scheduler:
                 else:
                     logger.warning("Unknown scheduler command action: %s", action)
             except (KeyError, TypeError, ValueError) as exc:
-                logger.error("Error processing scheduler command %s: %s", cmd, exc)
+                _log_sched_failure(
+                    "Error processing scheduler command",
+                    exc,
+                    level=logging.ERROR,
+                    action=action,
+                    job=tag,
+                )
 
     def _save_state(self) -> None:
         # Snapshot _jobs_meta under _running_lock BEFORE acquiring _save_lock.
@@ -2548,18 +2623,19 @@ class Scheduler:
                 json.dump(state, f, indent=2)
             os.replace(tmp, self._state_file)
         except OSError as exc:
-            logger.warning("Could not save scheduler state: %s", exc)
+            _log_sched_failure("Could not save scheduler state", exc)
         except (TypeError, ValueError) as exc:
             # A job value JSON cannot represent (e.g. a TOML datetime): the
             # state is not saved; the value itself is never logged.
-            logger.warning(
-                "Could not serialize scheduler state (%s); state not saved.",
-                type(exc).__name__,
+            _log_sched_failure(
+                "Could not serialize scheduler state; state not saved", exc, with_message=False
             )
             try:
                 os.remove(tmp)
             except OSError as cleanup_exc:
-                logger.debug("Could not remove %s: %s", tmp, cleanup_exc)
+                _log_sched_failure(
+                    "Could not remove temporary state file", cleanup_exc, level=logging.DEBUG, path=tmp
+                )
 
     def _load_state(self) -> None:
         """Load run history from state file and overlay last_run/last_error onto active jobs."""
@@ -2569,7 +2645,7 @@ class Scheduler:
             with open(self._state_file) as f:
                 state = json.load(f)
         except (OSError, ValueError) as exc:
-            logger.warning("Could not load scheduler state: %s", exc)
+            _log_sched_failure("Could not load scheduler state", exc)
             return
         if not isinstance(state, dict):
             logger.warning(
@@ -2640,7 +2716,7 @@ class Scheduler:
             for old in baks[: max(0, len(baks) - self._MAX_BACKUPS)]:
                 os.remove(os.path.join(dir_, old))
         except OSError as exc:
-            logger.debug("Could not prune scheduler backups: %s", exc)
+            _log_sched_failure("Could not prune scheduler backups", exc, level=logging.DEBUG)
 
     def reload(self) -> dict:
         """
@@ -2754,7 +2830,13 @@ class Scheduler:
                 meta.pop("_next_run", None)
                 meta.pop("_natural_next_run", None)
                 meta["config_error"] = self._registration_error(exc.__cause__ or exc)
-                logger.warning("Job '%s' is not scheduled: %s", tag, meta["config_error"])
+                _log_sched_failure(
+                    "Job is not scheduled",
+                    exc.__cause__ or exc,
+                    with_message=False,
+                    job=tag,
+                    config_error=meta["config_error"],
+                )
                 failed += 1
                 continue
             reloaded += 1
@@ -2886,9 +2968,11 @@ class Scheduler:
                     replacement = self._replacement_registrations_locked(tag, prepared)
                 except Exception as exc:  # noqa: BLE001 - external schedule jobs; contained before any write
                     # External job attributes can carry raw input; never include them.
-                    logger.warning(
-                        "Job '%s' registrations could not be prepared (%s); nothing was changed.",
-                        tag, type(exc).__name__,
+                    _log_sched_failure(
+                        "Job registrations could not be prepared; nothing was changed",
+                        exc,
+                        with_message=False,
+                        job=tag,
                     )
                     return (
                         f"the scheduled triggers could not be prepared ({type(exc).__name__}), "
@@ -2916,9 +3000,11 @@ class Scheduler:
                 except Exception as exc:  # noqa: BLE001 - external job list after the write; contained under the latch
                     self._quiesce_registrations_locked()
                     # External exception messages can carry raw input; class only.
-                    logger.warning(
-                        "Publishing the change to %s failed after the write (%s); "
-                        "a reload is required.", self._scheduler_config_path, type(exc).__name__,
+                    _log_sched_failure(
+                        "Publishing the scheduler change failed after the write; a reload is required",
+                        exc,
+                        with_message=False,
+                        path=self._scheduler_config_path,
                     )
                     return self._reload_required_reason()
                 except BaseException:
@@ -2964,7 +3050,7 @@ class Scheduler:
                     content_hash=hashlib.sha256(data).hexdigest(),
                 )
         except (ValueError, tomli.TOMLDecodeError) as exc:
-            logger.warning("Not writing %s: %s.", path, exc)
+            _log_sched_failure("Not writing the scheduler file", exc, path=path)
             raise _MutationFailed(
                 f"the change cannot be saved to {path} ({exc}); nothing was written."
             ) from exc
@@ -3032,9 +3118,11 @@ class Scheduler:
             return ()
         except Exception as exc:  # noqa: BLE001 - external trigger drivers; contained before any write
             # Driver exception messages can contain raw input; never include them.
-            logger.warning(
-                "Job '%s' trigger could not be prepared (%s); nothing was changed.",
-                tag, type(exc).__name__,
+            _log_sched_failure(
+                "Job trigger could not be prepared; nothing was changed",
+                exc,
+                with_message=False,
+                job=tag,
             )
             raise _MutationFailed(
                 f"its schedule trigger could not be prepared ({type(exc).__name__}), so "
@@ -3143,27 +3231,38 @@ class Scheduler:
             replaced = True
             os.fsync(directory_fd)
         except OSError as exc:
-            logger.warning(
-                "Could not %s %s (%s); %s.",
-                "sync replaced" if replaced else "save", path, type(exc).__name__,
-                "reload is required; durability is uncertain" if replaced else "the previous file is kept",
+            _log_sched_failure(
+                "Could not sync the replaced scheduler file; reload is required, durability is uncertain"
+                if replaced
+                else "Could not save the scheduler file; the previous file is kept",
+                exc,
+                with_message=False,
+                path=path,
             )
             if not replaced:
                 try:
                     os.remove(tmp)
                 except OSError as cleanup_exc:
-                    logger.debug("Could not remove %s: %s", tmp, type(cleanup_exc).__name__)
+                    _log_sched_failure(
+                        "Could not remove temporary scheduler file",
+                        cleanup_exc,
+                        level=logging.DEBUG,
+                        with_message=False,
+                        path=tmp,
+                    )
             return "durability_uncertain" if replaced else "precommit_failure"
         finally:
             if directory_fd is not None:
                 try:
                     os.close(directory_fd)
-                except OSError:
+                except OSError as exc:
                     # The descriptor may already be closed. Never retry or let
                     # cleanup override the known pre/post-replacement outcome.
-                    logger.warning(
+                    _log_sched_failure(
                         "Could not close scheduler directory descriptor; "
-                        "the established write outcome is unchanged."
+                        "the established write outcome is unchanged",
+                        exc,
+                        with_message=False,
                     )
         return "committed"
 
@@ -3432,7 +3531,7 @@ class Scheduler:
                                         meta["_natural_next_run"] = next_iso
                                         meta["_next_run"] = next_iso
                         except (CroniterBadCronError, TypeError, ValueError) as exc:
-                            logger.warning("Could not compute next_run for '%s': %s", tag, exc)
+                            _log_sched_failure("Could not compute next_run", exc, job=tag)
                 # Once-jobs handled by schedule library
                 # NOTE: Not wrapped in _running_lock. run_pending() synchronously
                 # runs _run_job, so holding _running_lock across it would block
@@ -3443,8 +3542,13 @@ class Scheduler:
                 schedule.run_pending()
                 if self._warn_minutes > 0:
                     self._check_long_running_agents()
-            except Exception:
-                logger.exception("Scheduler _run_loop: unhandled exception in loop iteration — loop will continue")
+            except Exception as exc:
+                _log_sched_failure(
+                    "Scheduler loop iteration failed; the loop will continue",
+                    exc,
+                    level=logging.ERROR,
+                    exc_info=True,
+                )
             self._stop_event.wait(timeout=30)
 
     def _check_long_running_agents(self) -> None:
@@ -3480,7 +3584,9 @@ class Scheduler:
             try:
                 self.notify(msg)
             except Exception as exc:
-                logger.warning("_check_long_running_agents: notify failed: %s", exc)
+                _log_sched_failure(
+                    "Long-running agent notice could not be sent", exc, agent_id=record.agent_id
+                )
 
         # Clean up ids for agents that have since finished
         self._warned_agent_ids &= active_ids

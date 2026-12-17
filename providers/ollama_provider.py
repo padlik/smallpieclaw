@@ -109,6 +109,9 @@ def chat(
     completion_count = getattr(response, "eval_count", 0) or 0
     if prompt_count or completion_count:
         ctx.track_usage(prompt_count, completion_count)
+    done_reason = getattr(response, "done_reason", None)
+    if isinstance(done_reason, str) and done_reason:
+        ctx.track_finish(done_reason)
     message = getattr(response, "message", None)
     if message is None:
         raise LLMEmptyResponseError("Cloud Ollama returned no message")

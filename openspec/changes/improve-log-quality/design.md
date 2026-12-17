@@ -144,9 +144,9 @@ Processor order (shared by both sinks, native and foreign records): `merge_conte
 | STEP_BEGIN / STEP_END | DEBUG | unchanged (`step`, `model`) |
 | LLM_CALL | INFO | `call_id`, `step`, `model`, `provider` |
 | LLM_END | INFO | `call_id`, `step`, `model`, `provider`, `dur_ms`, `tokens_in`, `tokens_out`, `finish_reason` (last three when the provider reports them) |
-| LLM_FAILED | ERROR | `call_id`, `step`, `model`, `provider`, `dur_ms`, `error_type`, `http_status`, `err` |
+| LLM_FAILED | ERROR | `call_id`, `step`, `model`, `provider`, `dur_ms`, `error_type`, `http_status`, `err` (fixed category, e.g. `cancelled`, `unexpected_error`; never provider text). `cancelled` (ERROR) for a client/provider cancellation error. Not emitted when a non-cancellation `Exception` races a requested cancel (a classified failure is converted to the cancellation error, an unclassified one propagates as the same object) or for a `BaseException` that is not an `Exception`; an unclassified exception with no cancel requested is recorded as `unexpected_error` and propagates as the same object |
 | TOOL_START | INFO | `call_id`, `step`, `tool`, `server` (MCP), `args` |
-| TOOL_END | INFO | `call_id`, `step`, `tool`, `server`, `args`, `dur_ms`, `exit_code`, `cancelled` (cancel path only) |
+| TOOL_END | INFO | `call_id`, `step`, `tool`, `server`, `args`, `dur_ms`, `exit_code`, `cancelled` (cancel path only: `exit_code = -1`, `dur_ms` from deferral to cancel) |
 | TOOL_FAILED | ERROR | `call_id`, `step`, `tool`, `server`, `args`, `dur_ms`, `exit_code`, `error_type`, `err`, `http_status` |
 
 Details:
@@ -198,6 +198,8 @@ First fixes:
 | `react_loop` parse/rejection paths | WARNING `Step ended without an accepted action` with `step`, `reason` (`unparseable_response`, `rejected_action`, `empty_response`) |
 | `builtin_executor` failed results | `err` fallback (D5) |
 
+Class-free exceptions (apply-time amendment, 2026-12-17): two sites forbid logging anything derived from the exception, even its class: an unexpected scheduled-job spawn exception (`scheduler._log_spawn_exception`, fixed `error_type = "launch_failed"`) and an unexpected exception from a Telegram `/models` refresh (`telegram_commands._capture_models_catalog`, fixed `error_type = "catalog_refresh_failed"`). Telegram class-only registry helpers log the registry code as `error_type` and add the exception class as `cause` when the two differ. `/models` refresh logs one class-only warning per stale provider through the shared `model_registry.log_refresh_failures`, the same helper as the startup warning.
+
 Sweep (one task per group): (a) `llm_client`, `model_*`, `embedding_client`; (b) `mcp_client`, `mcp_oauth`, `tool_registry`; (c) `scheduler`, `sub_agent_supervisor`, `execution_plan`, `context_manager`, `react_loop`, `agent_controller`; (d) `telegram_*`, `builtin_tools/*`. Each group: every `except` that continues work is checked against the rules; fixes add fields, never new behaviour.
 
 ### D9. Noise reduction
@@ -233,15 +235,16 @@ sequenceDiagram
   M->>M: vault, config, catalog, MCP, scheduler init (warnings captured)
   M->>T: run(finish_startup=callback)
   T->>T: _post_init: register bot commands (warnings captured)
+  T->>T: await startup notice flush (≤ 30 s, never cancelled; warnings captured)
   T->>C: finish_startup() → close(), snapshot(warnings, errors, lines)
   T->>T: emit BOOT_END(dur_ms, warnings, errors)
   T->>U: digest to each authorized user (when lines exist)
 ```
 
-- **Window**: from `setup_logging` until startup is finished. With Telegram, `finish_startup()` is called at the end of `_post_init` (after bot-command registration and the existing notice flush), so `_post_init` warnings are captured and counted. Without Telegram, `main.py` calls `finish_startup()` once initialisation completes, before entering its run loop. `finish_startup()` is idempotent.
-- **`StartupCollector`**: a `logging.Handler` using the same `ProcessorFormatter` + JSON rendering as `SQLiteQueueHandler`, so captured messages are already masked. It counts every WARNING and ERROR/CRITICAL record (unbounded counters) and stores at most 200 records for the digest; `close()` detaches it. BOOT_END's `warnings`/`errors` equal the collector's counters, so they always match the digest header.
-- **Digest text**: header `⚠️ Started with N warning(s), M error(s)`; lines grouped by `(logger, msg)` with `×count`, ordered by first occurrence, each line ≤ 200 chars, at most 10 lines, then `…and K more (see logs)`.
-- **Delivery**: `_post_init` runs inside the bot's event loop, so the digest is sent directly with `bot.send_message` to each id in `allowed_ids` (per-recipient failures logged as WARNING after the collector is closed), followed by one INFO with the recipient count. No warnings/errors → nothing sent. No authorized users → INFO `startup digest not sent: no recipients`. Telegram disabled → no delivery, records remain in the log.
+- **Window**: from `setup_logging` until startup is finished. With Telegram, `finish_startup()` is called at the end of `_post_init`, after bot-command registration was attempted (success or failure) and after the startup notice flush has ended (normally or with an error) or `_STARTUP_NOTICE_FLUSH_TIMEOUT_S` (30 s) has passed, whichever comes first (`asyncio.wait`, so the flush is never cancelled; at the bound it keeps running as tracked work owned by shutdown and its later warnings are not counted). Apply-time amendment (2026-12-17, REQ-06): previously the flush was only started, not awaited. When startup stops or fails before `_post_init` runs, `main._run` ends startup on exit: `finish_startup()` is registered on its root `ExitStack` (unwound before the log store is flushed), so BOOT_END is still recorded and nothing is delivered. `finish_startup()` is idempotent, so the normal path emits one BOOT_END. Apply-time amendment (2026-12-16): the original text assumed a Telegram-disabled mode, which does not exist (`[telegram] bot_token` is required and `main._run` always runs `TelegramInterface`); the early-exit path is the only case where post-init never ends startup.
+- **`StartupCollector`**: a root-logger `logging.Handler` (so isolated component loggers with `propagate = False` — the graph-memory log and the log store writer's `sqlite_log_writer` — are not collected) using the same `ProcessorFormatter` + JSON rendering as `SQLiteQueueHandler`, so captured messages are already masked. It counts every WARNING and ERROR/CRITICAL record (unbounded counters) and stores at most 200 records for the digest; `close()` detaches it. BOOT_END's `warnings`/`errors` equal the collector's counters, so they always match the digest header.
+- **Digest text**: header `⚠️ Started with N warning(s), M error(s)`; lines grouping the retained records by `(logger, msg)` with `×count` (`×1` for a singleton), ordered by first occurrence, each line ≤ 200 chars, at most 10 lines, then `…and K more (see logs)`.
+- **Delivery**: `_post_init` runs inside the bot's event loop, so the digest is sent directly with `bot.send_message` to each id in `allowed_ids` (per-recipient failures logged as WARNING after the collector is closed), followed by one INFO with the recipient count. No warnings/errors → nothing sent. No authorized users → INFO `startup digest not sent: no recipients`. Startup ending before post-init → no delivery, records remain in the log.
 
 ### D12. `secret_get` with sections
 

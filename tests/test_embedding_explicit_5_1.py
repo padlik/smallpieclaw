@@ -309,7 +309,9 @@ def test_root_chat_works_and_nothing_embeds_when_one_field_is_missing(
     def hold(harness: RootHarness) -> None:
         outcome["reply"] = harness.agent_handler(1, "hello", None, trace_id="r-00051001")
 
-    with caplog.at_level(logging.WARNING):
+    import structlog
+
+    with caplog.at_level(logging.WARNING), structlog.testing.capture_logs() as structured:
         root.start(saved_default=None, write_cache=False, graph_enabled=True, hold=hold)
 
     assert outcome["reply"] == "chat-ok"
@@ -320,7 +322,12 @@ def test_root_chat_works_and_nothing_embeds_when_one_field_is_missing(
     assert f"embeddings.{field}" in root.app_cfg.embeddings.unavailable_reason
     assert root.graph_store_instances == [] and root.graph_writer_instances == []
     assert not root.root_embedding.available
-    messages = " ".join(r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING)
+    # The degraded-embeddings warning is a structured record (improve-log-quality
+    # 9.1: error_type plus the fixed reason in err); stdlib records stay checked.
+    messages = " ".join(
+        [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+        + [repr(r) for r in structured if r.get("log_level") in {"warning", "error", "critical"}]
+    )
     assert f"embeddings.{field}" in messages
     for secret in SECRETS.values():
         assert secret not in messages

@@ -87,8 +87,11 @@ def test_successful_public_wrappers_emit_one_call_and_preserve_usage(monkeypatch
             ) == "ok"
 
         assert len(requests) == 1
-        assert [event for event, _message, _fields in events] == [LogEvent.LLM_CALL]
+        assert [event for event, _message, _fields in events] == [
+            LogEvent.LLM_CALL, LogEvent.LLM_END,
+        ]
         assert events[0][2]["model"] == "lifecycle-test-model"
+        assert events[1][2]["model"] == "lifecycle-test-model"
         assert client.get_today_usage()["prompt_tokens"] == 3
         assert client.get_today_usage()["completion_tokens"] == 2
     finally:
@@ -235,7 +238,7 @@ def test_tiny_cached_limits_do_not_block_a_send_or_log_a_failure(monkeypatch):
         client.close()
 
 
-def test_unexpected_exception_keeps_type_without_failure_event_or_leak(monkeypatch):
+def test_unexpected_exception_keeps_type_and_closes_span_once_without_leak(monkeypatch):
     client = _client(lambda _request: pytest.fail("transport must not be called"))
     events = _capture_events(monkeypatch)
     secret_marker = "unexpected-secret-marker"
@@ -247,7 +250,9 @@ def test_unexpected_exception_keeps_type_without_failure_event_or_leak(monkeypat
     try:
         with pytest.raises(RuntimeError, match=secret_marker):
             client.chat([{"role": "user", "content": "request"}])
-        assert [event for event, _message, _fields in events] == [LogEvent.LLM_CALL]
+        assert [event for event, _message, _fields in events] == [LogEvent.LLM_CALL, LogEvent.LLM_FAILED]
+        assert events[-1][2]["error_type"] == "RuntimeError"
+        assert events[-1][2]["err"] == "unexpected_error"
         assert secret_marker not in repr(events)
     finally:
         client.close()

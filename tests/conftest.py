@@ -200,7 +200,7 @@ def make_builtin_executor(tmp_path):
         "tmp_dir", "downloads_dir", "workspace_dir", "log_file",
         "log_backup_count", "data_dir", "state_home", "skills_dir",
         "vault_path", "log_store_path", "nsjail_session_tmpdir",
-        "nsjail_trusted_dirs_path", "nsjail_agent_dir", "vault_secrets",
+        "nsjail_trusted_dirs_path", "nsjail_agent_dir", "vault_secrets", "secret_registry",
     }
     # Collaborators passed straight through to BuiltinExecutor.
     _COLLABORATORS: set[str] = {
@@ -342,6 +342,8 @@ _FAKE_JAIL_BEHAVIOURS: dict[str, tuple[str, str, int, float]] = {
     "python3 -c \"import sys; sys.stdout.write('\u20ac' * 6000)\"": ("\u20ac" * 6000, "", 0, 0),
     "python3 -c \"print('x'*200)\"": ("x" * 200 + "\n", "", 0, 0),
     "python3 -c \"print('supersecret ' * 20)\"": ("supersecret " * 20 + "\n", "", 0, 0),
+    "echo pin=1234": ("pin=1234\n", "", 0, 0),
+    "python3 -c \"print('pin=1234 ' * 20)\"": ("pin=1234 " * 20 + "\n", "", 0, 0),
 }
 
 
@@ -487,3 +489,29 @@ def jailed_executor(make_builtin_executor, fake_nsjail, tmp_path):
         return executor
 
     return _factory
+
+
+@pytest.fixture
+def live_store(tmp_path, make_builtin_executor):
+    """A real dual-sink logging setup whose store the log tools read back (task 10.2)."""
+    import logging
+
+    import structlog
+
+    import agent_logging
+    from config_schema import ExecutorPaths
+
+    root = logging.getLogger()
+    saved_handlers, saved_level = root.handlers[:], root.level
+    db_path = agent_logging.setup_logging(str(tmp_path / "agent.log"))
+    ex = make_builtin_executor(paths=ExecutorPaths(log_store_path=db_path))
+    try:
+        yield ex, db_path
+    finally:
+        agent_logging.shutdown_log_store()
+        for handler in root.handlers[:]:
+            root.removeHandler(handler)
+        for handler in saved_handlers:
+            root.addHandler(handler)
+        root.setLevel(saved_level)
+        structlog.reset_defaults()

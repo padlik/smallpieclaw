@@ -617,11 +617,13 @@ class TestSendOauthPrompt:
         assert len(self._captured) == 1
         coro, _loop = self._captured[0]
         # The coroutine must re-raise so the redirect handler can abort the flow.
-        with pytest.raises(RuntimeError, match="boom"):
+        from structlog.testing import capture_logs
+
+        with capture_logs() as logs, pytest.raises(RuntimeError, match="boom"):
             asyncio.run(coro)
-        assert any(
-            "Failed to send OAuth prompt for MCP [gmail] to chat 123" in rec.message
-            for rec in caplog.records
+        (record,) = [r for r in logs if r.get("event") == "Failed to send OAuth prompt"]
+        assert (record["server"], record["chat_id"], record["error_type"], record["err"]) == (
+            "gmail", 123, "RuntimeError", "boom"
         )
 
 

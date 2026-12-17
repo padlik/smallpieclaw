@@ -115,12 +115,11 @@ class TestBackfillImportSources:
         assert rows[1]["event_type"] == "TOOL_END"
         assert rows[2]["event_type"] == "LLM_CALL"
 
-        # Extra JSON preserved (tool, dur_ms, model)
-        extras = [json.loads(row["extra"]) for row in rows]
-        assert extras[0]["tool"] == "shell"
-        assert extras[1]["tool"] == "shell"
-        assert extras[1]["dur_ms"] == 42
-        assert extras[2]["model"] == "gpt-4o-mini"
+        # Analysis columns (tool, dur_ms, model) are imported into columns
+        assert rows[0]["tool"] == "shell"
+        assert rows[1]["tool"] == "shell"
+        assert rows[1]["dur_ms"] == 42
+        assert rows[2]["model"] == "gpt-4o-mini"
 
     def test_search_text_matches_record_to_row(self, tmp_path):
         """Imported rows must use the same search_text as a live-mapped row."""
@@ -137,7 +136,7 @@ class TestBackfillImportSources:
         conn.row_factory = sqlite3.Row
         try:
             row = conn.execute("SELECT search_text FROM events").fetchone()
-            expected = record_to_row(record)[-1]
+            expected = record_to_row(record)[9]
             assert row["search_text"] == expected
         finally:
             conn.close()
@@ -288,7 +287,7 @@ class TestBackfillTextSearch:
 
         backfill_log_store.backfill(str(logs_dir), str(db_path))
 
-        live_search_text = record_to_row(record)[-1]
+        live_search_text = record_to_row(record)[9]
         needle = "custom_tool".casefold()
 
         assert needle in live_search_text
@@ -314,7 +313,7 @@ class TestBackfillTextSearch:
 
         backfill_log_store.backfill(str(logs_dir), str(db_path))
 
-        live_search_text = record_to_row(record)[-1]
+        live_search_text = record_to_row(record)[9]
         needle = "strasse".casefold()
 
         assert needle in live_search_text
@@ -438,3 +437,22 @@ class TestBackfillCli:
             code = backfill_log_store.main(argv)
 
         assert code == 1
+
+
+# ---------------------------------------------------------------------------
+# Task 5.2 — imported legacy records use the analysis columns (design D7)
+# ---------------------------------------------------------------------------
+class TestBackfillAnalysisColumns:
+    def test_legacy_record_fields_are_imported_into_columns(self, tmp_path):
+        logs_dir = tmp_path / "logs"
+        logs_dir.mkdir()
+        db_path = tmp_path / "store.sqlite"
+        _write_jsonl(logs_dir / "agent.jsonl", [
+            _make_record(event_type="TOOL_FAILED", tool="shell", exit=1, dur_ms=7, err="nope"),
+        ])
+
+        backfill_log_store.backfill(str(logs_dir), str(db_path), dry_run=False, verbose=False)
+
+        (row,) = _read_rows(str(db_path))
+        assert (row["tool"], row["exit_code"], row["dur_ms"], row["introspection"]) == ("shell", 1, 7, 0)
+        assert json.loads(row["extra"]) == {"err": "nope"}

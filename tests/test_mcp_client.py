@@ -9,6 +9,7 @@ import threading
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
 
 
@@ -1989,6 +1990,45 @@ class TestMCPOAuthIntegration:
 
         mgr.close_all()
 
+    def test_oauth_flow_builds_both_providers_with_the_manager_registry(self, tmp_path):
+        """Task 3.7: interactive and non-interactive providers share the masking registry."""
+        from secret_masking import SecretRegistry
+
+        mcp_tokens_dir = tmp_path / "tokens"
+        mcp_tokens_dir.mkdir()
+        (mcp_tokens_dir / "oauth_srv.json").write_text(
+            '{"access_token": "synthetic-tok", "token_type": "Bearer"}'
+        )
+        cfgs = [{"name": "oauth_srv", "transport": "http", "url": "http://localhost:8080",
+                 "timeout": 5, "oauth": self._oauth_cfg(tmp_path)}]
+        session = _make_mock_session(tools=[_sdk_tool("oauth_tool")])
+        http_cm = MagicMock()
+        http_cm.__aenter__ = AsyncMock(return_value=(AsyncMock(), AsyncMock(), None))
+        http_cm.__aexit__ = AsyncMock(return_value=None)
+        session_cm = MagicMock()
+        session_cm.__aenter__ = AsyncMock(return_value=session)
+        session_cm.__aexit__ = AsyncMock(return_value=None)
+        registry = SecretRegistry()
+        mgr = MCPManager(cfgs, mcp_tokens_dir=mcp_tokens_dir, secret_registry=registry)
+        mgr._start_loop()
+        build_calls: list[dict] = []
+
+        def _build(*_args, **kwargs):
+            build_calls.append(kwargs.copy())
+            return MagicMock(name="provider")
+
+        try:
+            with patch.object(mcp_client, "streamablehttp_client", return_value=http_cm):
+                with patch("mcp_client.ClientSession", return_value=session_cm):
+                    with patch("mcp_oauth.CallbackServer.start", new_callable=AsyncMock):
+                        with patch("mcp_oauth.CallbackServer.stop", new_callable=AsyncMock):
+                            with patch("mcp_oauth.OAuthProviderFactory.build", side_effect=_build):
+                                assert mgr.start_oauth_flow("oauth_srv", None)["success"] is True
+        finally:
+            mgr.close_all()
+        assert len(build_calls) == 2
+        assert all(call["secret_registry"] is registry for call in build_calls)
+
     def test_oauth_interactive_session_cancelled_fresh_session_alive(self, tmp_path):
         """D3: Interactive session task is cancelled; fresh registered task stays alive."""
         mcp_tokens_dir = tmp_path / "tokens"
@@ -2761,3 +2801,188 @@ class TestOwnerScopedResolve(_BoundedFixture):
         assert a.latched is False
         assert read_execution(a_sent["result"]) == "executed"
         assert read_execution(a_unsent["result"]) == "executed"
+
+
+class TestOAuthSecretRegistryWiring:
+    """Task 3.7: the manager's shared registry reaches every OAuth provider it builds."""
+
+    def test_non_interactive_provider_receives_the_manager_registry(self, tmp_path, monkeypatch):
+        from secret_masking import SecretRegistry
+
+        registry = SecretRegistry()
+        built: list[dict] = []
+        monkeypatch.setattr(mcp_client.mcp_oauth, "CallbackServer", lambda **_kw: object())
+        monkeypatch.setattr(
+            mcp_client.mcp_oauth.OAuthProviderFactory, "build",
+            staticmethod(lambda *a, **kw: built.append(kw) or object()),
+        )
+        cfg = {"name": "srv", "transport": "http", "url": "https://mcp.example.invalid",
+               "oauth": {"client_id": "cid", "client_secret": "csec", "cert_path": "c", "key_path": "k"}}
+        manager = MCPManager([cfg], mcp_tokens_dir=tmp_path, secret_registry=registry)
+        loop = asyncio.new_event_loop()
+        try:
+            wrapper = _SdkClientWrapper(cfg, loop)
+            manager._configure_wrapper(wrapper)
+            loop.run_until_complete(wrapper._prepare_oauth_provider(cfg["oauth"]))
+        finally:
+            loop.close()
+        assert built[0]["secret_registry"] is registry
+
+
+# --- Task 9.3: D8 sweep — handled MCP failures carry error_type/err as fields --
+
+from structlog.testing import capture_logs  # noqa: E402
+
+
+def _mcp_failure(logs: list[dict], event: str) -> dict:
+    matches = [r for r in logs if r.get("event") == event]
+    assert len(matches) == 1, [r.get("event") for r in logs]
+    return matches[0]
+
+
+def _boom(message: str = "synthetic boom") -> MagicMock:
+    return MagicMock(side_effect=RuntimeError(message))
+
+
+class TestD8McpFailureFields:
+    def test_connect_failure_records_error_type_and_err(self) -> None:
+        cfg = {"name": "srv", "transport": "stdio", "command": ["x"]}
+        wrapper = _SdkClientWrapper(cfg, MagicMock())
+        wrapper._ready_future.set_exception(RuntimeError("synthetic connect"))
+        with capture_logs() as logs:
+            assert wrapper.connect() == []
+        record = _mcp_failure(logs, "MCP connect failed")
+        assert record["log_level"] == "error"
+        assert record["server"] == "srv"
+        assert record["error_type"] == "RuntimeError"
+        assert record["err"] == "synthetic connect"
+
+    def test_session_error_after_ready_records_error_type(self) -> None:
+        cfg = {"name": "srv", "transport": "bogus"}
+        loop = asyncio.new_event_loop()
+        try:
+            wrapper = _SdkClientWrapper(cfg, loop)
+            wrapper._ready_future.set_result([])
+            with capture_logs() as logs:
+                loop.run_until_complete(wrapper._session_runner())
+        finally:
+            loop.close()
+        record = _mcp_failure(logs, "MCP session error")
+        assert record["log_level"] == "error"
+        assert record["server"] == "srv"
+        assert record["error_type"] == "ValueError"
+        assert "Unknown transport" in record["err"]
+
+    def test_close_all_close_error_records_error_type(self) -> None:
+        mgr = MCPManager([{"name": "srv", "transport": "stdio", "command": ["x"]}])
+        wrapper = MagicMock()
+        wrapper.close = _boom()
+        mgr._wrappers["srv"] = wrapper
+        with capture_logs() as logs:
+            mgr.close_all()
+        record = _mcp_failure(logs, "MCP close error")
+        assert (record["server"], record["error_type"], record["err"]) == (
+            "srv", "RuntimeError", "synthetic boom"
+        )
+
+    def test_close_all_cancel_wait_failure_is_recorded(self) -> None:
+        mgr = MCPManager([])
+        wrapper = MagicMock()
+        wrapper.drain_task.return_value = object()
+        mgr._wrappers["srv"] = wrapper
+        mgr._loop = MagicMock()
+        mgr._loop.is_running.return_value = True
+        future = MagicMock()
+        future.result.side_effect = RuntimeError("synthetic wait")
+        with patch.object(mcp_client.asyncio, "run_coroutine_threadsafe", return_value=future) as rct:
+            with capture_logs() as logs:
+                mgr.close_all()
+        rct.call_args.args[0].close()
+        record = _mcp_failure(logs, "MCP close: waiting for session shutdown failed")
+        assert record["error_type"] == "RuntimeError"
+
+    def test_stop_loop_close_failure_is_recorded(self) -> None:
+        mgr = MCPManager([])
+        mgr._loop = MagicMock()
+        mgr._loop.close = _boom()
+        with capture_logs() as logs:
+            mgr._stop_loop()
+        record = _mcp_failure(logs, "MCP event loop close failed")
+        assert record["error_type"] == "RuntimeError"
+
+    def test_revoke_failures_record_error_type(self, tmp_path: Path) -> None:
+        cfg = {"name": "srv", "transport": "http", "url": "https://x", "oauth": {"callback_port": 8000}}
+        mgr = MCPManager([cfg], mcp_tokens_dir=tmp_path)
+        wrapper = MagicMock()
+        wrapper.close = _boom()
+        mgr._wrappers["srv"] = wrapper
+        with patch.object(Path, "unlink", side_effect=OSError("synthetic unlink")):
+            with capture_logs() as logs:
+                assert mgr.revoke_server("srv") is True
+        unlink = _mcp_failure(logs, "MCP revoke: could not delete token file")
+        assert (unlink["server"], unlink["error_type"]) == ("srv", "OSError")
+        close = _mcp_failure(logs, "MCP revoke close error")
+        assert (close["server"], close["error_type"]) == ("srv", "RuntimeError")
+
+    def test_disable_close_error_records_error_type(self) -> None:
+        mgr = MCPManager([{"name": "srv", "transport": "stdio", "command": ["x"]}])
+        wrapper = MagicMock()
+        wrapper.close = _boom()
+        mgr._wrappers["srv"] = wrapper
+        with capture_logs() as logs:
+            mgr.set_enabled("srv", False)
+        record = _mcp_failure(logs, "MCP close error")
+        assert (record["server"], record["error_type"]) == ("srv", "RuntimeError")
+
+    @pytest.mark.parametrize(
+        ("method", "args", "event"),
+        [
+            ("list_resources", (), "MCP list_resources failed"),
+            ("read_resource", ("res://x",), "MCP read_resource failed"),
+            ("list_prompts", (), "MCP list_prompts failed"),
+            ("get_prompt", ("p",), "MCP get_prompt failed"),
+        ],
+    )
+    def test_resource_and_prompt_failures_record_error_type(
+        self, method: str, args: tuple, event: str
+    ) -> None:
+        mgr = MCPManager([])
+        wrapper = MagicMock(connected=True, timeout=1)
+        mgr._wrappers["srv"] = wrapper
+        mgr._loop = MagicMock()
+        future = MagicMock()
+        future.result.side_effect = RuntimeError("synthetic op")
+        with patch.object(mcp_client.asyncio, "run_coroutine_threadsafe", return_value=future) as rct:
+            with capture_logs() as logs:
+                getattr(mgr, method)("srv", *args)
+        rct.call_args.args[0].close()
+        record = _mcp_failure(logs, event)
+        assert (record["server"], record["error_type"], record["err"]) == (
+            "srv", "RuntimeError", "synthetic op"
+        )
+
+    def test_oauth_flow_error_records_error_type(self, tmp_path: Path) -> None:
+        cfg = {"name": "srv", "transport": "http", "url": "https://x", "oauth": {}}
+        mgr = MCPManager([cfg], mcp_tokens_dir=tmp_path)
+        mgr._loop = MagicMock()
+        future = MagicMock()
+        future.result.side_effect = RuntimeError("synthetic flow")
+        with patch.object(mcp_client.asyncio, "run_coroutine_threadsafe", return_value=future) as rct:
+            with capture_logs() as logs:
+                result = mgr.start_oauth_flow("srv")
+        rct.call_args.args[0].close()
+        assert result == {"success": False, "error": "synthetic flow"}
+        record = _mcp_failure(logs, "MCP OAuth flow error")
+        assert (record["server"], record["error_type"]) == ("srv", "RuntimeError")
+
+
+def test_probe_tools_list_parse_error_records_error_type() -> None:
+    """D8 (9.3): the probe parse failure keeps its cause class as a field."""
+    response = httpx.Response(
+        200, headers={"content-type": "application/json"}, content=b"{not json"
+    )
+    with capture_logs() as logs:
+        assert MCPManager._extract_first_tool_name(response) is None
+    record = _mcp_failure(logs, "MCP probe tools/list parse error")
+    assert record["log_level"] == "debug"
+    assert record["error_type"] == "JSONDecodeError"

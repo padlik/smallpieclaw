@@ -9,6 +9,7 @@ Telegram bot interface with two security modes:
 from __future__ import annotations
 
 import asyncio
+import agent_logging
 import base64
 import contextlib
 import dataclasses
@@ -50,6 +51,7 @@ from telegram_formatter import (
     ResultNotice,
     details_callback_data,
     ensure_notice_fits,
+    format_startup_digest,
     split_message as _split_message_impl,
     format_jobs_list as _format_jobs_list_impl,
     md_to_html as _md_to_html,
@@ -69,6 +71,15 @@ from telegram_callbacks import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _log_ui_failure(
+    msg: str, exc: BaseException, *, level: int = logging.WARNING, **fields: object
+) -> None:
+    """Record a handled Telegram failure with ``error_type``/``err`` as fields (design D8)."""
+    agent_logging.log_failure(
+        __name__, msg, agent_logging.classify_failure(exc), level=level, **fields
+    )
 
 
 def _task_text_with_artifact(
@@ -228,8 +239,8 @@ class _ProgressPanel:
                 await self._ctx.bot.send_chat_action(
                     chat_id=self._chat_id, action=ChatAction.TYPING
                 )
-            except Exception:
-                pass
+            except Exception as exc:  # noqa: BLE001 - best-effort Telegram call
+                _log_ui_failure("Typing indicator send failed", exc, level=logging.DEBUG)
             await asyncio.sleep(4)
 
     def classify(self, msg: str) -> tuple[str, StepTag | None]:
@@ -348,13 +359,13 @@ class _ProgressPanel:
                     text=f"🐾 Step {step} — still running…",
                     parse_mode=ParseMode.HTML,
                 )
-            except Exception:
-                pass
+            except Exception as exc:  # noqa: BLE001 - best-effort Telegram call
+                _log_ui_failure("Step milestone message send failed", exc, level=logging.DEBUG)
 
         try:
             self._interface._submit_send(_send())
-        except Exception:
-            pass
+        except Exception as exc:  # noqa: BLE001 - best-effort Telegram call
+            _log_ui_failure("Step milestone submission failed", exc, level=logging.DEBUG)
 
     def _handle_confirm_progress(self, msg: str) -> None:
         """Handle ``__CONFIRM__:{token}:{tool_name}:{description}`` signals."""
@@ -383,7 +394,8 @@ class _ProgressPanel:
         try:
             file_path = base64.b64decode(path_b64).decode()
             caption = base64.b64decode(caption_b64).decode()
-        except Exception:
+        except Exception as exc:  # noqa: BLE001 - best-effort Telegram call
+            _log_ui_failure("File progress signal could not be decoded", exc, level=logging.DEBUG)
             file_path, caption = "", ""
         if file_path:
             self._interface._submit_send(self._interface._send_file_to_chat(
@@ -475,6 +487,11 @@ class _ProgressPanel:
             self._handle_verbose_event(msg)
             return
         self._handle_normal_progress(msg)
+
+
+# Upper bound on how long post-initialisation waits for the startup notice
+# flush before startup completes anyway (the flush is not cancelled).
+_STARTUP_NOTICE_FLUSH_TIMEOUT_S = 30.0
 
 
 class TelegramInterface:
@@ -670,11 +687,12 @@ class TelegramInterface:
                     server_name,
                 )
             except Exception as exc:  # noqa: BLE001
-                logger.warning(
-                    "Failed to send OAuth prompt for MCP [%s] to chat %s: %s",
-                    server_name,
-                    chat_id,
+                _log_ui_failure(
+                    "Failed to send OAuth prompt",
                     exc,
+                    level=logging.WARNING,
+                    server=server_name,
+                    chat_id=chat_id,
                 )
                 raise
 
@@ -776,7 +794,10 @@ class TelegramInterface:
         """Record why a polling task ended (consuming its exception); wake the serve
         loop when *wake* is given (the last watched task ended)."""
         if not task.cancelled() and task.exception() is not None:
-            logger.error("Telegram polling task failed", exc_info=task.exception())
+            failure = task.exception()
+            _log_ui_failure(
+                "Telegram polling task failed", failure, level=logging.ERROR, exc_info=failure
+            )
         if wake is not None:
             wake.set()
 
@@ -835,8 +856,12 @@ class TelegramInterface:
             if not drain.begin_cancellation():
                 try:
                     owner_wait = loop.run_in_executor(None, drain.wait_drained)
-                except Exception:  # noqa: BLE001 — retried below; that failure is held
-                    logger.warning("Could not start the owner drain early; retrying after ingress stops")
+                except Exception as exc:  # noqa: BLE001 — retried below; that failure is held
+                    _log_ui_failure(
+                        "Could not start the owner drain early; retrying after ingress stops",
+                        exc,
+                        level=logging.WARNING,
+                    )
         if "polling" in started and app.updater.running:
             await self._quiesce_step("updater stop", app.updater.stop())
         if "started" in started and app.running:
@@ -886,8 +911,10 @@ class TelegramInterface:
         """Await one ingress/transport step; a failure is logged, never skips the drain."""
         try:
             await step
-        except Exception:  # noqa: BLE001 — later drain steps must still run
-            logger.warning("Telegram %s failed during shutdown", name, exc_info=True)
+        except Exception as exc:  # noqa: BLE001 — later drain steps must still run
+            _log_ui_failure(
+                "Telegram shutdown step failed", exc, level=logging.WARNING, step=name, exc_info=True
+            )
 
     def _close_transport(self) -> None:
         """Refuse every later send (idempotent)."""
@@ -1010,11 +1037,42 @@ class TelegramInterface:
             await app.bot.set_my_commands(commands)
             logger.info("Bot commands registered with Telegram.")
         except Exception as exc:
-            logger.warning("Could not register bot commands: %s", exc)
+            _log_ui_failure("Could not register bot commands", exc, level=logging.WARNING)
         # Notices enqueued before the loop ran had nothing to flush them.
         task = asyncio.get_running_loop().create_task(self._flush_scheduled_notices())
         self._flush_tasks.add(task)
         task.add_done_callback(self._flush_tasks.discard)
+        # Startup notices are part of startup: wait for that flush (bounded, never
+        # cancelling it) so its delivery warnings are collected. A flush still
+        # running at the bound keeps running as tracked work; shutdown owns it.
+        await asyncio.wait({task}, timeout=_STARTUP_NOTICE_FLUSH_TIMEOUT_S)
+        # Startup ends here (design D11): close collection, emit BOOT_END and
+        # deliver the digest; delivery failures are logged after collection closed.
+        await self._deliver_startup_digest(app.bot, agent_logging.finish_startup())
+
+    async def _deliver_startup_digest(
+        self, bot: object, summary: "agent_logging.StartupSummary | None"
+    ) -> None:
+        """Send the startup digest to each authorized user as plain text (design D11)."""
+        text = format_startup_digest(summary)
+        if text is None:
+            return
+        recipients = sorted(self.allowed_ids)
+        if not recipients:
+            logger.info("startup digest not sent: no recipients")
+            return
+        delivered = 0
+        for uid in recipients:
+            try:
+                await bot.send_message(chat_id=uid, text=text)  # type: ignore[attr-defined]
+                delivered += 1
+            except Exception as exc:  # noqa: BLE001 - one recipient must not block the others
+                _log_ui_failure(
+                    "Startup digest delivery failed", exc, level=logging.WARNING, user_id=uid
+                )
+        agent_logging.get_logger(__name__).info(
+            "Startup digest sent", recipients=len(recipients), delivered=delivered
+        )
 
     # ------------------------------------------------------------------
     # Handlers
@@ -1157,7 +1215,9 @@ class TelegramInterface:
                     f"📥 Saved: <code>{html.escape(dest)}</code> ({size_str})",
                 )
         except Exception as exc:
-            logger.exception("File download failed for user %d", user.id)
+            _log_ui_failure(
+                "File download failed", exc, level=logging.ERROR, user_id=user.id, exc_info=True
+            )
             await self._safe_edit(status_msg, f"❌ Download failed: {html.escape(str(exc))}")
 
     async def _on_message(self, update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1251,7 +1311,9 @@ class TelegramInterface:
             try:
                 await update.effective_message.reply_text(RESUME_BUSY_TEXT)
             except Exception as exc:
-                logger.warning("Could not send busy /resume reply to user %d: %s", user_id, exc)
+                _log_ui_failure(
+                    "Could not send busy /resume reply", exc, level=logging.WARNING, user_id=user_id
+                )
             return
         if busy:
             # Replacing any earlier pending item: drop the previous deferred
@@ -1284,8 +1346,8 @@ class TelegramInterface:
                     "You can run or discard it once the agent is done.",
                     parse_mode=ParseMode.HTML,
                 )
-            except Exception:
-                pass
+            except Exception as exc:  # noqa: BLE001 - best-effort Telegram call
+                _log_ui_failure("Busy-session reply failed", exc, level=logging.DEBUG)
             return
 
         async with self._admitted_session():
@@ -1304,19 +1366,28 @@ class TelegramInterface:
                 # (repeatedly) while cleanup runs; cancellation re-raises after.
                 try:
                     await await_to_completion(asyncio.ensure_future(self._end_turn()))
-                except Exception:
+                except Exception as exc:
                     if not cancelling:
                         raise
                     # Keep the propagating cancellation; do not lose the cleanup error.
-                    logger.exception("Turn cleanup failed while cancelling for user %d", user_id)
+                    _log_ui_failure(
+                        "Turn cleanup failed while cancelling",
+                        exc,
+                        level=logging.ERROR,
+                        user_id=user_id,
+                        exc_info=True,
+                    )
 
     async def _announce(self, update: Update, announcement: str, user_id: int) -> bool:
         """Send the pre-dispatch resume announcement; False means do not dispatch."""
         try:
             await update.effective_message.reply_text(announcement, parse_mode=ParseMode.HTML)
         except Exception as exc:
-            logger.warning(
-                "Resume announcement failed for user %d; not dispatching: %s", user_id, exc,
+            _log_ui_failure(
+                "Resume announcement failed; not dispatching",
+                exc,
+                level=logging.WARNING,
+                user_id=user_id,
             )
             return False
         return True
@@ -1335,7 +1406,8 @@ class TelegramInterface:
         """
         try:
             status_msg = await update.effective_message.reply_text("🔄 Processing…")
-        except Exception:
+        except Exception as exc:  # noqa: BLE001 - best-effort Telegram call
+            _log_ui_failure("Processing reply failed; turn not dispatched", exc, level=logging.WARNING)
             return
         completion = asyncio.ensure_future(self._complete_turn(
             update, ctx, status_msg, task_text, images, resume_from,
@@ -1380,7 +1452,7 @@ class TelegramInterface:
             for chunk in self._split_message(result):
                 await self._send_safe(update.effective_message, chunk)
         except Exception as exc:
-            logger.exception("Agent error for user %d", user.id)
+            _log_ui_failure("Agent error", exc, level=logging.ERROR, user_id=user.id, exc_info=True)
             await self._safe_edit_html(status_msg, panel.build_panel())
             if isinstance(exc, ModelRegistryError) and exc.code == "no_active_selection":
                 await self._safe_edit(
@@ -1410,7 +1482,9 @@ class TelegramInterface:
                 reply_markup=keyboard,
             )
         except Exception as exc:
-            logger.warning("Could not send deferred prompt to user %d: %s", deferred.user_id, exc)
+            _log_ui_failure(
+                "Could not send deferred prompt", exc, level=logging.WARNING, user_id=deferred.user_id
+            )
 
     async def _send_verbose_event(self, bot, chat_id: int, text: str) -> None:
         """Send a verbose progress event as a new top-level message (not a reply).
@@ -1428,12 +1502,13 @@ class TelegramInterface:
                     text=chunk,
                     parse_mode=ParseMode.HTML,
                 )
-            except Exception:
+            except Exception as exc:  # noqa: BLE001 - best-effort Telegram call
+                _log_ui_failure("Verbose progress HTML send failed; retrying as plain text", exc, level=logging.DEBUG)
                 try:
                     import html as _html
                     await bot.send_message(chat_id=chat_id, text=_html.unescape(chunk)[:4096])
-                except Exception:
-                    pass
+                except Exception as exc:  # noqa: BLE001 - best-effort Telegram call
+                    _log_ui_failure("Verbose progress message send failed", exc, level=logging.DEBUG)
 
     async def _send_file_to_chat(self, message, file_path: str, caption: str) -> None:
         """Send a local file or photo to the chat (called from the progress callback)."""
@@ -1455,7 +1530,7 @@ class TelegramInterface:
                 parse_mode=ParseMode.HTML,
             )
         except Exception as exc:
-            logger.error("Failed to send file %s: %s", file_path, exc)
+            _log_ui_failure("Failed to send file", exc, level=logging.ERROR, path=file_path)
             await message.reply_text(
                 f"❌ Could not send file: {html.escape(str(exc))}",
                 parse_mode=ParseMode.HTML,
@@ -1500,9 +1575,17 @@ class TelegramInterface:
             httpx.NetworkError,
         )
         if isinstance(ctx.error, _network_errs):
-            logger.warning("Network timeout in update handler (transient): %s", ctx.error)
+            _log_ui_failure("Network timeout in update handler (transient)", ctx.error)
             return
-        logger.error("Unhandled exception in update handler", exc_info=ctx.error)
+        if isinstance(ctx.error, BaseException):
+            _log_ui_failure(
+                "Unhandled exception in update handler",
+                ctx.error,
+                level=logging.ERROR,
+                exc_info=ctx.error,
+            )
+        else:
+            logger.error("Unhandled exception in update handler", exc_info=ctx.error)
         # Try to notify the user who triggered the error
         try:
             if isinstance(update, Update) and update.effective_message:
@@ -1510,8 +1593,8 @@ class TelegramInterface:
                     "❌ An unexpected error occurred. Please try again or use /reset.",
                     parse_mode=ParseMode.HTML,
                 )
-        except Exception:
-            pass
+        except Exception as exc:  # noqa: BLE001 - best-effort Telegram call
+            _log_ui_failure("Error notice to user failed", exc, level=logging.DEBUG)
 
     # Helpers
     # ------------------------------------------------------------------
@@ -1519,11 +1602,12 @@ class TelegramInterface:
     async def _safe_edit(self, message, text: str) -> None:
         try:
             await message.edit_text(_md_to_html(text)[:4096], parse_mode=ParseMode.HTML)
-        except Exception:
+        except Exception as exc:  # noqa: BLE001 - best-effort Telegram call
+            _log_ui_failure("Message edit failed; retrying as plain text", exc, level=logging.DEBUG)
             try:
                 await message.edit_text(text[:4096])
-            except Exception:
-                pass
+            except Exception as exc:  # noqa: BLE001 - best-effort Telegram call
+                _log_ui_failure("Message edit failed", exc, level=logging.DEBUG)
 
     async def _safe_edit_html(self, message, html_text: str) -> None:
         """Edit a message with pre-built HTML, bypassing _md_to_html conversion.
@@ -1539,33 +1623,37 @@ class TelegramInterface:
             html_text = f"<i>[…log truncated, showing tail]</i>\n{tail}"
         try:
             await message.edit_text(html_text[:_LIMIT], parse_mode=ParseMode.HTML)
-        except Exception:
+        except Exception as exc:  # noqa: BLE001 - best-effort Telegram call
+            _log_ui_failure("HTML message edit failed; retrying as plain text", exc, level=logging.DEBUG)
             try:
                 await message.edit_text(html_text[:_LIMIT])
-            except Exception:
-                pass
+            except Exception as exc:  # noqa: BLE001 - best-effort Telegram call
+                _log_ui_failure("HTML message edit failed", exc, level=logging.DEBUG)
 
     @staticmethod
     async def _send_safe(message, text: str) -> None:
         """Convert Markdown to HTML and send; fall back to plain text on any error."""
         try:
             await message.reply_text(_md_to_html(text), parse_mode=ParseMode.HTML)
-        except Exception:
+        except Exception as exc:  # noqa: BLE001 - best-effort Telegram call
+            _log_ui_failure("Message reply failed; retrying as plain text", exc, level=logging.DEBUG)
             try:
                 await message.reply_text(text)
-            except Exception:
-                pass
+            except Exception as exc:  # noqa: BLE001 - best-effort Telegram call
+                _log_ui_failure("Message reply failed", exc, level=logging.DEBUG)
 
     async def _safe_reply(self, message, text: str, **kwargs) -> bool:
         """Send a new message; swallow all Telegram/network errors. Returns True on success."""
         try:
             await message.reply_text(text, **kwargs)
             return True
-        except Exception:
+        except Exception as exc:  # noqa: BLE001 - best-effort Telegram call
+            _log_ui_failure("Safe reply failed; retrying truncated", exc, level=logging.DEBUG)
             try:
                 await message.reply_text(text[:4096])
                 return True
-            except Exception:
+            except Exception as exc:  # noqa: BLE001 - best-effort Telegram call
+                _log_ui_failure("Safe reply failed", exc, level=logging.DEBUG)
                 return False
 
     def _is_authorized(self, user_id: int) -> bool:
@@ -1657,7 +1745,9 @@ class TelegramInterface:
                     disable_notification=True, **extra,
                 )
             except Exception as exc:  # noqa: BLE001 - best-effort delivery; history is authoritative
-                logger.warning("Could not send scheduled notice to %d: %s", uid, exc)
+                _log_ui_failure(
+                    "Could not send scheduled notice", exc, level=logging.WARNING, user_id=uid
+                )
 
     def send_message_to_users(self, text: str) -> Optional[Future]:
         """
@@ -1679,7 +1769,9 @@ class TelegramInterface:
                         await bot.send_message(chat_id=uid, text=chunk, parse_mode=ParseMode.HTML)
                     delivered += 1
                 except Exception as exc:
-                    logger.warning("Could not send message to %d: %s", uid, exc)
+                    _log_ui_failure(
+                        "Could not send message", exc, level=logging.WARNING, user_id=uid
+                    )
             if delivered:
                 logger.info("Message delivered to %d user(s) (%d chars)", delivered, len(html_text))
 
@@ -1711,7 +1803,9 @@ class TelegramInterface:
                         await bot.send_message(chat_id=uid, text=chunk, parse_mode=ParseMode.HTML)
                     delivered += 1
                 except Exception as exc:
-                    logger.warning("Could not send HTML message to %d: %s", uid, exc)
+                    _log_ui_failure(
+                        "Could not send HTML message", exc, level=logging.WARNING, user_id=uid
+                    )
             if delivered:
                 logger.info("HTML message delivered to %d user(s) (%d chars)", delivered, len(html_text))
 
@@ -1773,7 +1867,9 @@ class TelegramInterface:
                         reply_markup=keyboard,
                     )
                 except Exception as exc:
-                    logger.warning("Could not send sub-agent confirm prompt to %d: %s", uid, exc)
+                    _log_ui_failure(
+                        "Could not send sub-agent confirm prompt", exc, level=logging.WARNING, user_id=uid
+                    )
 
         future = self._submit_send(_send())
         if future is None:
