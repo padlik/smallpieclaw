@@ -58,17 +58,33 @@ Any **string** value in `config.toml` can reference a secret or environment vari
 | `sec:KEY` | Agent vault file | **Preferred** — never leaked to subprocesses |
 | `env:VAR` | Shell environment at startup | Visible to tool/MCP subprocesses |
 
-The default vault path is `~/.local/share/<agent_name>/secrets.toml`. Override with `SPC_VAULT_FILE`.
+The vault lives at `~/.local/state/<agent_name>/secrets.toml` (under `XDG_STATE_HOME`); the path is not configurable.
 
-Example vault file:
+#### Vault sections
+
+The vault has two sections. Every value must be a string, and a key name may appear in only one section:
 
 ```toml
-# ~/.local/share/myagent/secrets.toml
+# ~/.local/state/myagent/secrets.toml
+[secrets]            # credentials: masked in logs, secret_get asks for confirmation
 OPENAI_API_KEY     = "<your-openai-key>"
 TELEGRAM_BOT_TOKEN = "<your-telegram-token>"
+
+[values]             # plain settings: not masked, secret_get returns them without asking
+JIRA_BASE_URL = "https://jira.example.com"
 ```
 
-At runtime the `secret_get` built-in lets the agent retrieve vault values with your confirmation — useful when skills reference unbound API keys.
+- `sec:KEY` in `config.toml` resolves a key from either section.
+- **`secret_get`:** a `[values]` key is returned immediately, without confirmation. Any other key (a `[secrets]` key or an unknown name) asks for confirmation first, so the agent cannot probe which secret names exist; an unknown key reports *not found* only after approval. Values are never logged.
+- **Restart required:** the vault is read and validated once at startup. Edits take effect after a restart.
+- **Validation:** the agent refuses to start, naming the key or table to fix, when the vault has any other table (for example `[jira]`), mixes top-level keys with sections, repeats a key in both sections, or holds a non-string value or nested table.
+- **Legacy flat vault:** a vault made only of top-level keys (the previous format) still works. All its keys are treated as `[secrets]`, and each startup logs the warning `Vault uses the legacy flat format; all keys are treated as [secrets]. Move them under [secrets] or [values].`
+- **Short secrets:** log masking applies only to `[secrets]` values of at least 6 characters. Shorter keys are named (never their values) in the startup warning `Vault [secrets] keys shorter than 6 characters are not masked in logs: …`. Shell-output masking and `log_query`/`log_detail` read-time masking have no minimum length.
+
+#### Upgrading the vault and rolling back
+
+1. A legacy flat vault needs no change; move keys under `[secrets]` or `[values]` when convenient. A vault with other tables or non-string values must be fixed before this release starts.
+2. **Rollback:** the previous release rejects table values, so convert a sectioned vault back to flat top-level keys before downgrading. The log store stays readable by the previous release, but its `log_query` maps only the original eight columns, so `tool`, `dur_ms`, `model` and the exit code of rows written by this release are missing from its results, and its `tool` filter does not match those rows.
 
 ### Telegram
 
@@ -875,13 +891,52 @@ checkpoint_enabled = true    # whether new failures write a checkpoint for /resu
 
 Logs live under the XDG state directory `~/.local/state/<agent_name>/logs/`, resolved from `agent_name` independently of `agent_home` (a relative `[paths] log_file` lands here; an absolute path overrides). Logging is built on [`structlog`](https://www.structlog.org) integrated with stdlib, writing the two agent sinks from one processor chain so they never drift (plus an isolated component log for the optional graph-memory feature):
 
-- **`agent_logs.sqlite`** — structured SQLite store (WAL mode, indexed), the **primary** machine-readable surface. Each event carries identity fields (`trace` and `agent`, the run label), a `level`, and an `event_type` from a closed taxonomy (`TOOL_START/END/FAILED`, `LLM_CALL/FAILED`, `STEP_BEGIN/END`, `RUN_BEGIN/END`, `ERROR`) plus key-values (`tool`, `dur_ms`, `exit`, `err`). The store keeps 30 days of events via time-based `DELETE` retention and a daily `PRAGMA wal_checkpoint(TRUNCATE)`.
+- **`agent_logs.sqlite`** — structured SQLite store (WAL mode, indexed), the **primary** machine-readable surface. Each event carries identity fields (`trace` and `agent`, the run label), a `level`, and, for lifecycle records, an `event_type` from a closed taxonomy (see *Logging fields reference* below). The store keeps 30 days of events via time-based `DELETE` retention and a daily `PRAGMA wal_checkpoint(TRUNCATE)`.
 - **`agent.log`** — human-readable prose (secondary), keeping the familiar `[label trace] message` shape for `tail -f`/`grep`.
 - **`graph_memory.log`** — dedicated prose sink for the optional graph-memory background component; isolated from the agent sinks, daily gzip rotation like `agent.log`, stdout shows only WARNING+ for this component.
 
 `agent.jsonl` is no longer written. Existing `agent.jsonl` and `agent.jsonl.*.gz` archive files remain on disk untouched as a forensic fallback.
 
-Known vault secret values are redacted from all sinks before serialization. The agent can introspect its own run mid-execution with the **`log_query`** built-in tool — an in-process SQL query over the full 30-day store, trace-scoped to the current run by default.
+Known secret values are redacted from all sinks before serialization (see *Masking* below). The agent can introspect its own run mid-execution with the **`log_query`** built-in tool — an in-process SQL query over the full 30-day store, trace-scoped to the current run by default — and read one record at full fidelity with **`log_detail`**.
+
+#### Logging fields reference
+
+**Event types** (`event_type`, closed set of 13): `BOOT_BEGIN`, `BOOT_END`, `RUN_BEGIN`, `RUN_END`, `STEP_BEGIN`, `STEP_END`, `LLM_CALL`, `LLM_END`, `LLM_FAILED`, `TOOL_START`, `TOOL_END`, `TOOL_FAILED`, and `ERROR` (reserved; nothing emits it). Records from other modules have no `event_type`.
+
+| Event | Main fields |
+|---|---|
+| `BOOT_BEGIN` | `agent_name` |
+| `BOOT_END` | `dur_ms`, `warnings`, `errors` (WARNING level when `errors > 0`) |
+| `RUN_BEGIN` / `RUN_END` | `model`, `provider`, `goal`, `label`, `job`, `parent_call_id`, `plan_step` / `model`, `steps`, `dur_ms`, `outcome` (`done`, `failed`, `cancelled`), `tool_calls`, `tool_failures`, `llm_calls` |
+| `LLM_CALL` / `LLM_END` / `LLM_FAILED` | `call_id`, `step`, `model`, `provider`; end adds `dur_ms`, `tokens_in`, `tokens_out`, `finish_reason` (when reported); failure adds `dur_ms`, `error_type`, `http_status`, `err` |
+| `TOOL_START` / `TOOL_END` / `TOOL_FAILED` | `call_id`, `step`, `tool`, `server` (MCP), `args` (masked summary); end adds `dur_ms`, `exit_code`; failure adds `error_type`, `http_status`, `err`. Tool results are never logged |
+| `STEP_BEGIN` / `STEP_END` | `step`, `model`. Logged at DEBUG, so they are not stored at the default INFO level |
+
+**Columns.** Besides `ts`, `level`, `logger`, `agent`, `trace`, `prompt_id`, `event_type` and `msg`, the store has indexed analysis columns: `boot_id` (a new value on every start, identifying the process), `call_id`/`parent_call_id` (one id per tool or LLM call; a sub-agent or plan step records the call that started it), `step`, `tool`, `server`, `model`, `provider`, `error_type`, `outcome`, `introspection`, `dur_ms`, `exit_code`, `http_status`, `tokens_in`, `tokens_out`. Everything else (`args`, `err`, `goal`, `pid`, `job`, `job_run_id`, …) is kept in the `extra` JSON column. `exit_code` replaces the older `exit` key; older rows keep NULL in the new columns (`introspection` reads 0) and keep their original fields in `extra`.
+
+**Handled failures.** Failures that are caught and worked around carry `error_type` (an application error code or the exception class) and usually `err` (the message) as fields, so `SELECT error_type, COUNT(*) … GROUP BY error_type` groups problems by cause. Where a component must not expose a message (for example `/compress` admission failures or sandbox launch errors), only the class or code is logged.
+
+**Masking.** One masking set covers `[secrets]` vault values (legacy flat keys included), config fields declared as credentials, every MCP server `env` and `headers` value, and OAuth tokens as they are obtained or loaded from the token store. Masking applies to free-text fields (`msg`, `err`, `args`, `goal`, …), never to generated fields such as `trace`, `call_id`, `tool`, `model`, `error_type` or counters, and runs before any truncation. `msg`, `args` and `goal` are capped at 8,000 characters and `err` at 65,536.
+
+**MCP `env`/`headers` values are masked whatever they contain.** Every value is treated as a secret, including ordinary settings such as `LOG_LEVEL = "info"`, `PORT = "8080"` or `Accept = "application/json"`. Values of 6 or more characters are masked when records are written. Shell output, `log_query`/`log_detail` results and their dump files are masked again when read, and that pass has no minimum length. Any text containing one of these values is changed: the value is replaced in place, or the whole line is replaced when the value appears in decoded form. This affects tool output returned to the agent and to you, not only the stored log. A short, common value (for example `1`, `true` or `info`) can therefore redact unrelated shell output or log lines. To avoid this, keep only credentials in `env`/`headers` and set non-secret settings another way (for example as command-line arguments in the server's `command` list, or in its own config file). Changes take effect after a restart.
+
+**Introspection.** Every record written while `log_query` or `log_detail` runs has `introspection = 1` (all others 0); their arguments are logged only as a fingerprint (`args = fp=<12 hex>`), and `TOOL_END` adds `rows`. Search terms are never written to the log, so a later search does not match earlier ones. Filter with `introspection = 0` to exclude the agent's own log reads.
+
+**Reduced noise.** Sub-agent start/finish prose lines and the `spawn_agent: … done` line are gone (`RUN_BEGIN`/`RUN_END` carry the data), `Running scheduled job` carries `job` and `job_run_id`, and INFO records from `httpx`, `httpcore`, `mcp.client` and Telegram internals are not stored (their warnings are).
+
+**Known limitation.** Exception tracebacks are not stored: records keep the exception class and message, not the stack.
+
+#### Startup digest
+
+Warnings and errors logged from logging setup until startup completes (the end of Telegram's post-initialisation) are counted, and `BOOT_END` records the totals. When there was at least one, each authorized Telegram user receives one message:
+
+```text
+⚠️ Started with 4 warning(s), 0 error(s)
+mcp_client: MCP [gmail] connection failed ×3
+model_registry: Model catalog refresh failed ×1
+```
+
+Lines group records by logger and message in first-occurrence order (at most 10 lines of at most 200 characters, then `…and K more (see logs)`); the text is already masked. Nothing is sent after a clean start. With no authorized users the log records `startup digest not sent: no recipients`; a failed delivery to one user is logged and does not stop the others. If startup stops or fails before Telegram's post-initialisation, `BOOT_END` is still recorded and nothing is sent. Warnings logged after startup are not counted.
 
 Every line carries a source tag for unambiguous filtering:
 
@@ -904,6 +959,12 @@ sqlite3 ~/.local/state/<agent_name>/logs/agent_logs.sqlite "SELECT ts, event_typ
 
 # Tool failures
 sqlite3 ~/.local/state/<agent_name>/logs/agent_logs.sqlite "SELECT ts, msg, extra FROM events WHERE event_type='TOOL_FAILED' ORDER BY ts DESC;"
+
+# Failures grouped by cause, excluding the agent's own log reads
+sqlite3 ~/.local/state/<agent_name>/logs/agent_logs.sqlite "SELECT error_type, COUNT(*) FROM events WHERE error_type IS NOT NULL AND introspection = 0 GROUP BY error_type ORDER BY 2 DESC;"
+
+# Everything one tool call wrote
+sqlite3 ~/.local/state/<agent_name>/logs/agent_logs.sqlite "SELECT ts, level, msg FROM events WHERE call_id='<call_id>' ORDER BY id;"
 ```
 
 Back up the store by copying `agent_logs.sqlite` together with `agent_logs.sqlite-wal` (and `-shm`), or run `PRAGMA wal_checkpoint(TRUNCATE);` first and then copy the single file.

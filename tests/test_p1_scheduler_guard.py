@@ -7,6 +7,8 @@ from __future__ import annotations
 
 from unittest.mock import MagicMock, patch
 
+from structlog.testing import capture_logs
+
 
 
 def _make_scheduler(tmp_xdg) -> object:
@@ -60,7 +62,7 @@ class TestSchedulerLoopSurvival:
         assert len(iteration_results) >= 1
 
     def test_exception_logged_not_swallowed(self, tmp_xdg):
-        """Logger.exception must be called when an exception occurs."""
+        """An iteration failure must be logged at ERROR with error_type/err."""
         s = _make_scheduler(tmp_xdg)
 
         call_count = [0]
@@ -79,10 +81,17 @@ class TestSchedulerLoopSurvival:
         with patch.object(s, "_process_pending_commands", side_effect=ValueError("boom")):
             with patch("scheduler.schedule") as mock_schedule:
                 mock_schedule.run_pending = MagicMock()
-                with patch("scheduler.logger") as mock_logger:
+                with capture_logs() as logs:
                     s._run_loop()
 
-        mock_logger.exception.assert_called()
+        failures = [
+            e for e in logs
+            if e.get("event") == "Scheduler loop iteration failed; the loop will continue"
+        ]
+        assert failures, f"iteration failure must be logged: {logs}"
+        assert all(e.get("log_level") == "error" for e in failures)
+        assert all(e.get("error_type") == "ValueError" and e.get("err") == "boom" for e in failures)
+        assert all(e.get("exc_info") is True for e in failures)
 
     def test_wait_still_runs_after_exception(self, tmp_xdg):
         """_stop_event.wait() must be called even when the loop body raises."""

@@ -67,3 +67,13 @@ def test_multiple_parts_order_with_before_id():
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+def test_tool_filter_matches_column_or_legacy_extra():
+    """The tool filter matches the promoted column and older extra-only rows."""
+    where, params = _log_query_compile_where(
+        LogQueryFilters(trace="", all_traces=True, tool="shell")
+    )
+
+    assert "(tool = ? OR json_extract(extra, '$.tool') = ?)" in where
+    assert params == ["shell", "shell"]

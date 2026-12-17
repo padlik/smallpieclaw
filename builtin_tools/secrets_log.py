@@ -24,6 +24,8 @@ from typing import TYPE_CHECKING, Iterable
 
 import structlog
 
+import agent_logging
+
 from builtin_tools.logquery_helpers import (
     LogQueryFilters,
     _log_level_to_num,
@@ -32,6 +34,8 @@ from builtin_tools.logquery_helpers import (
     _LOG_QUERY_MAX_LIMIT,
 )
 from builtin_tools.text_utils import build_redaction_needles, redact_structure
+from exceptions import ConfigError
+from secret_masking import masking_needles
 from outcome_utils import with_execution
 from sqlite_log import _compact_json, connect_store, row_to_record
 
@@ -39,6 +43,17 @@ if TYPE_CHECKING:
     from builtin_executor import BuiltinExecutor
 
 logger = logging.getLogger(__name__)
+
+
+def _log_tool_failure(
+    msg: str, exc: BaseException, *, level: int = logging.WARNING,
+    with_message: bool = True, **fields: object,
+) -> None:
+    """Record a handled built-in tool failure with ``error_type``/``err`` as fields (design D8)."""
+    agent_logging.log_failure(
+        __name__, msg, agent_logging.classify_failure(exc, with_message=with_message),
+        level=level, with_message=with_message, **fields,
+    )
 
 # Hard cap on the serialized size of a single log_detail record. Records above
 # this limit dump to the results directory and return only a preview + pointer.
@@ -104,6 +119,19 @@ class SecretsTools:
                 "error": "secret_get: 'key' is required.",
                 "exit_code": -1,
             }, "refused")
+        plain = self._plain_value(key)
+        if plain is not None:
+            # [values] holds plain settings: returned without confirmation (D12).
+            # Only [values] membership is checked before confirmation, so a key
+            # outside it never reveals whether it exists in [secrets].
+            return with_execution({
+                "success": True,
+                "output": plain,
+                "error": "",
+                "exit_code": 0,
+                "error_type": "",
+                "recoverable": True,
+            }, "executed")
         desc = f"Look up vault key '{key}'"
         if scheduled:
             # Scheduled runs never reach the Telegram bridge: the seam denies
@@ -120,44 +148,27 @@ class SecretsTools:
             "secret_get", args, desc, caller_tag=caller_tag
         )
 
+    def _plain_value(self, key: str) -> str | None:
+        """Return the value of a ``[values]`` key, else ``None`` (never a secret)."""
+        try:
+            entry = self._owner._vault().get(key)
+        except ConfigError:
+            return None  # reported after approval, as before
+        return entry.value if entry is not None and entry.section == "values" else None
+
     def _run_secret_get(self, args: dict, caller_tag: str = "") -> dict:
-        """Read a confirmed key from the TOML vault file.
+        """Return a confirmed key's value from the boot-time vault snapshot.
 
-        Delegates format parsing to :func:`config_schema.parse_vault_content`
-        with ``require_all_strings=False`` so a non-string SIBLING key (e.g. an
-        idiomatic ``[jira]`` table) no longer breaks unrelated lookups — only
-        the requested key must be a string.  The returned value is always a
-        string: if the requested key itself resolves to a non-string type, a
-        ``config_error`` result is returned instead of the raw value.
+        The snapshot is validated at load (sections, string values), so the
+        returned value is always a string. The vault file is not opened here.
         """
-        # Local imports to avoid circular-import risk at module load time.
-        from config_schema import parse_vault_content as _parse_vault_content  # noqa: PLC0415
-        from exceptions import ConfigError as _ConfigError  # noqa: PLC0415
-
         key = args.get("key", "")
         logger.info("Built-in secret_get: key=%s", key)
-
         try:
-            with open(self._owner._vault_path, encoding="utf-8") as fh:
-                content = fh.read()
-        except OSError as exc:
-            return with_execution({
-                "success": False,
-                "output": "",
-                "error": f"Cannot read vault: {exc}",
-                "exit_code": -1,
-                "error_type": "config_error",
-                "recoverable": False,
-                "suggestion": "Check vault file path and TOML validity.",
-            }, "executed")
-
-        try:
-            vault = _parse_vault_content(
-                content, self._owner._vault_path, require_all_strings=False
-            )
-        except _ConfigError as exc:
-            # Normalise ConfigError messages to begin with "Cannot read vault:"
-            # so the tool API surface stays stable.
+            entry = self._owner._vault().get(key)
+        except ConfigError as exc:
+            # Normalise messages to begin with "Cannot read vault:" so the tool
+            # API surface stays stable.
             msg = str(exc)
             if not msg.startswith("Cannot read vault"):
                 msg = f"Cannot read vault: {msg}"
@@ -170,9 +181,7 @@ class SecretsTools:
                 "recoverable": False,
                 "suggestion": "Check vault file path and TOML validity.",
             }, "executed")
-
-        value = vault.get(key)
-        if value is None and key not in vault:
+        if entry is None:
             return with_execution({
                 "success": False,
                 "output": "",
@@ -182,27 +191,8 @@ class SecretsTools:
                 "recoverable": False,
                 "suggestion": "Add the key to the vault file.",
             }, "executed")
+        value = entry.value
 
-        # Per-key type check: siblings may be non-string (require_all_strings=False),
-        # but the value we hand back must be a string secret.
-        if not isinstance(value, str):
-            return with_execution({
-                "success": False,
-                "output": "",
-                "error": (
-                    f"Vault key '{key}' is not a string secret "
-                    f"(got {type(value).__name__})."
-                ),
-                "exit_code": -1,
-                "error_type": "config_error",
-                "recoverable": False,
-                "suggestion": (
-                    "Store the secret as a top-level string key "
-                    '(e.g. api_key = "sk-...") in the vault file.'
-                ),
-            }, "executed")
-
-        # value is guaranteed to be a string by the per-key check above.
         return with_execution({
             "success": True,
             "output": value,
@@ -318,15 +308,6 @@ class LogQueryTools:
             trace = str(structlog.contextvars.get_contextvars().get("trace", "") or "")
             all_traces = trace in ("*", "")
 
-        logger.info(
-            "log_query: trace=%s level=%s event_type=%s tool=%s since=%s text=%s "
-            "prompt_id=%s limit=%d before_id=%s",
-            trace or "<all>", level_arg or "-", event_type_arg or "-",
-            tool_arg or "-", since_arg or "-", text_arg or "-",
-            prompt_id_arg or "-", limit,
-            before_id if before_id is not None else "-",
-        )
-
         path = self._owner._log_store_path
         if not path:
             return with_execution(self._log_query_result([], 0, False), "refused")
@@ -335,7 +316,7 @@ class LogQueryTools:
             conn = connect_store(path)
             conn.execute("PRAGMA busy_timeout = 3000")
         except (OSError, sqlite3.OperationalError, sqlite3.DatabaseError) as exc:
-            logger.warning("log_query: cannot open log store %s: %s", path, exc)
+            _log_tool_failure("Log store could not be opened", exc, tool="log_query", path=path)
             return self._log_query_result([], 0, False)
 
         filters = LogQueryFilters(
@@ -367,7 +348,7 @@ class LogQueryTools:
         )
         where_count, params_count = _log_query_compile_where(count_filters)
 
-        # Read-time pass against the CURRENT vault before projection/truncation
+        # Read-time pass against the shared masking set before projection/truncation
         # (same two-layer trust model as log_detail): field truncation alone
         # does not protect a credential shorter than the field cap.
         secrets_list = self._current_vault_secrets()
@@ -398,13 +379,13 @@ class LogQueryTools:
                     for row in rows
                 ]
         except (OSError, sqlite3.Error) as exc:
-            logger.warning("log_query: query failed for store %s: %s", path, exc)
+            _log_tool_failure("Log store query failed", exc, tool="log_query", path=path)
             return self._log_query_result([], 0, False)
         finally:
             try:
                 conn.close()
-            except sqlite3.Error:
-                pass
+            except sqlite3.Error as exc:
+                _log_tool_failure("Log store close failed", exc, level=logging.DEBUG, tool="log_query")
 
         if before_id is not None:
             for rec in records:
@@ -543,32 +524,17 @@ class LogQueryTools:
         }, "executed")
 
     def _current_vault_secrets(self) -> list[str]:
-        """Return the startup secrets plus string values re-read from the vault file now.
+        """Return the shared read-time masking values (design D2).
 
-        Best-effort on the vault read: an absent or unreadable vault falls back
-        to the startup list so log_detail never fails because of the vault.
+        Every non-empty value of the boot-time ``SecretRegistry`` — ``[secrets]``
+        vault values, declared config credentials, MCP ``env``/``headers``
+        values and secrets registered at run time — with no minimum length
+        (ingestion uses ``SecretRegistry.log_needles``, >= 6 chars; read time
+        must not). A very short value can therefore replace a whole line that
+        merely decodes to it; that over-redaction is an accepted, conservative
+        tradeoff. The vault file is never read here.
         """
-        from config_schema import parse_vault_content  # noqa: PLC0415 — import-cycle avoidance
-        from exceptions import ConfigError  # noqa: PLC0415
-
-        secrets_list = list(getattr(self._owner, "_vault_secrets", []) or [])
-        vault_path = getattr(self._owner, "_vault_path", "")
-        if not vault_path:
-            return secrets_list
-        try:
-            with open(vault_path, encoding="utf-8") as fh:
-                vault = parse_vault_content(
-                    fh.read(), vault_path, require_all_strings=False
-                )
-        except (OSError, ConfigError) as exc:
-            logger.warning("log_detail: cannot re-read vault for redaction: %s", exc)
-            return secrets_list
-        # Deliberate: every non-empty vault string is redacted, with no minimum
-        # length (ingestion uses _MIN_REDACTION_LEN; read time must not). A very
-        # short value can therefore replace a whole line that merely decodes to
-        # it; that over-redaction is an accepted, conservative tradeoff.
-        secrets_list.extend(v for v in vault.values() if isinstance(v, str) and v)
-        return secrets_list
+        return list(masking_needles(self._owner))
 
     def _exec_log_detail(self, args: dict, caller_depth: int = 0, caller_tag: str = "") -> dict:
         """Return one full log record by its store ``id`` at full fidelity.
@@ -612,29 +578,29 @@ class LogQueryTools:
             conn = connect_store(path)
             conn.execute("PRAGMA busy_timeout = 3000")
         except (OSError, sqlite3.OperationalError, sqlite3.DatabaseError) as exc:
-            logger.warning("log_detail: cannot open log store %s: %s", path, exc)
+            _log_tool_failure("Log store could not be opened", exc, tool="log_detail", path=path)
             return self._log_detail_empty()
 
         try:
             row = conn.execute("SELECT * FROM events WHERE id = ?", (raw_id,)).fetchone()
         except (OSError, sqlite3.Error) as exc:
-            logger.warning("log_detail: query failed for store %s: %s", path, exc)
+            _log_tool_failure("Log store query failed", exc, tool="log_detail", path=path)
             return self._log_detail_empty()
         finally:
             try:
                 conn.close()
-            except sqlite3.Error:
-                pass
+            except sqlite3.Error as exc:
+                _log_tool_failure("Log store close failed", exc, level=logging.DEBUG, tool="log_detail")
 
         if row is None:
             return self._log_detail_empty()
 
         # Trust model (design D5), two layers: (1) structured records are
         # vault-redacted at ingestion by the shared structlog chain, but that
-        # pass only knows the secrets present at process start, so credentials
-        # logged before being added to the vault slip through; (2) this
-        # read-time pass re-redacts the record against the CURRENT vault (file
-        # re-read plus the startup list) before anything is returned or dumped.
+        # pass masks only values of >= 6 chars known when the record was written;
+        # (2) this read-time pass re-redacts the record against the shared
+        # masking set (every non-empty value, including secrets registered after
+        # the record was written) before anything is returned or dumped.
         # Both the full-fidelity record and the oversized preview/artifact are
         # derived from the redacted record, so they cannot disagree.
         secrets_list = self._current_vault_secrets()
@@ -700,7 +666,7 @@ class LogQueryTools:
             os.makedirs(dest_dir, mode=0o700, exist_ok=True)
             os.chmod(dest_dir, 0o700)
         except OSError as exc:
-            logger.warning("log_detail: cannot create dump directory %s: %s", dest_dir, exc)
+            _log_tool_failure("log_detail dump directory could not be created", exc, path=dest_dir)
             note = (
                 f"Full record exceeds the 65536-character cap but the dump "
                 f"directory could not be created ({exc}); returning a "
@@ -754,7 +720,7 @@ class LogQueryTools:
             abs_path = os.path.abspath(final_path)
             return self._log_detail_result(preview, dumped=True, dump_path=abs_path)
         except (OSError, ValueError) as exc:
-            logger.warning("log_detail: cannot write dump %s: %s", final_path, exc)
+            _log_tool_failure("log_detail dump could not be written", exc, path=final_path)
             note = (
                 f"Full record exceeds the 65536-character cap but the dump "
                 f"could not be written ({exc}); returning a projected preview only."

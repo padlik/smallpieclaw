@@ -1066,3 +1066,28 @@ def test_root_scheduled_pinned_capability_or_context_failure_has_no_fallback(
     assert after.toml == probe.toml_before
     assert after.llm_clients == 1 and after.llm_closed == [True] and after.http_open == []
     assert scheduled_root.unexpected == [] and scheduled_root.open_clients_at_exit == []
+
+
+# ---------------------------------------------------------------------------
+# improve-log-quality 8.3 — registration failure keeps its cause in the log
+# ---------------------------------------------------------------------------
+
+def test_invalid_cron_registration_logs_job_error_type_and_message(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import structlog
+
+    s = _fallback_scheduler(tmp_path, monkeypatch)
+    meta = {"task": "summarize", "enabled": True, "cron": "61 * * * *"}
+    s._jobs_meta["nightly"] = meta
+
+    with structlog.testing.capture_logs() as captured:
+        s._register_job("nightly", meta)
+
+    (warning,) = [r for r in captured if r.get("job") == "nightly"]
+    assert warning["log_level"] == "warning"
+    assert warning["error_type"] in {"CroniterBadCronError", "ValueError"}
+    assert isinstance(warning["err"], str) and warning["err"]
+    assert warning["err"] != meta["config_error"]
+    # The operator-visible config_error stays the safe class-only text.
+    assert meta["config_error"].startswith("Registration failed (")

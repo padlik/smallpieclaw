@@ -25,6 +25,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import pytest
+from structlog.testing import capture_logs
 
 import mcp_oauth
 from mcp_client import MCPManager, _SdkClientWrapper
@@ -904,21 +905,21 @@ class TestProbePostRetry:
             raise httpx.ConnectError("post failed")
 
         self._fake_client(monkeypatch, handler)
-        caplog.set_level(logging.WARNING, logger="mcp_client")
-
-        saw, status, error = asyncio.run(
-            manager._probe_oauth_challenge(
-                "srv", "https://example.com", MagicMock(spec=httpx.Auth), {"timeout": 30}
+        with capture_logs() as logs:
+            saw, status, error = asyncio.run(
+                manager._probe_oauth_challenge(
+                    "srv", "https://example.com", MagicMock(spec=httpx.Auth), {"timeout": 30}
+                )
             )
-        )
 
         assert saw is False
         assert status is None
         assert error is not None
         assert "post failed" in error
-        assert any(
-            "OAuth probe failed" in rec.message for rec in caplog.records
-        )
+        probe_records = [r for r in logs if r["event"].startswith("MCP OAuth probe failed")]
+        assert len(probe_records) == 1
+        assert probe_records[0]["error_type"] == "ConnectError"
+        assert probe_records[0]["server"] == "srv"
 
     def test_get_405_post_raises_no_stale_status(
         self, tmp_path: Path, monkeypatch, caplog
@@ -939,21 +940,21 @@ class TestProbePostRetry:
             raise httpx.ConnectError("post failed")
 
         self._fake_client(monkeypatch, handler)
-        caplog.set_level(logging.WARNING, logger="mcp_client")
-
-        saw, status, error = asyncio.run(
-            manager._probe_oauth_challenge(
-                "srv", "https://example.com", MagicMock(spec=httpx.Auth), {"timeout": 30}
+        with capture_logs() as logs:
+            saw, status, error = asyncio.run(
+                manager._probe_oauth_challenge(
+                    "srv", "https://example.com", MagicMock(spec=httpx.Auth), {"timeout": 30}
+                )
             )
-        )
 
         assert saw is False
         assert status is None
         assert error is not None
         assert "post failed" in error
-        assert any(
-            "OAuth probe failed" in rec.message for rec in caplog.records
-        )
+        probe_records = [r for r in logs if r["event"].startswith("MCP OAuth probe failed")]
+        assert len(probe_records) == 1
+        assert probe_records[0]["error_type"] == "ConnectError"
+        assert probe_records[0]["server"] == "srv"
 
 
 class TestProbePostRetryFlow:
@@ -1362,21 +1363,21 @@ class TestProbeTwoStepDiscovery:
             raise httpx.ConnectError("tools/list failed")
 
         self._fake_client(monkeypatch, handler)
-        caplog.set_level(logging.WARNING, logger="mcp_client")
-
-        saw, status, error = asyncio.run(
-            manager._probe_oauth_challenge(
-                "srv", "https://example.com", MagicMock(spec=httpx.Auth), {"timeout": 30}
+        with capture_logs() as logs:
+            saw, status, error = asyncio.run(
+                manager._probe_oauth_challenge(
+                    "srv", "https://example.com", MagicMock(spec=httpx.Auth), {"timeout": 30}
+                )
             )
-        )
 
         assert saw is False
         assert status is None
         assert error is not None
         assert "tools/list failed" in error
-        assert any(
-            "OAuth probe failed" in rec.message for rec in caplog.records
-        )
+        probe_records = [r for r in logs if r["event"].startswith("MCP OAuth probe failed")]
+        assert len(probe_records) == 1
+        assert probe_records[0]["error_type"] == "ConnectError"
+        assert probe_records[0]["server"] == "srv"
 
     def test_get_200_tools_list_200_tools_call_connect_error(
         self, tmp_path: Path, monkeypatch, caplog
@@ -1404,22 +1405,22 @@ class TestProbeTwoStepDiscovery:
             raise httpx.ConnectError("tools/call failed")
 
         self._fake_client(monkeypatch, handler)
-        caplog.set_level(logging.WARNING, logger="mcp_client")
-
-        saw, status, error = asyncio.run(
-            manager._probe_oauth_challenge(
-                "srv", "https://example.com", MagicMock(spec=httpx.Auth), {"timeout": 30}
+        with capture_logs() as logs:
+            saw, status, error = asyncio.run(
+                manager._probe_oauth_challenge(
+                    "srv", "https://example.com", MagicMock(spec=httpx.Auth), {"timeout": 30}
+                )
             )
-        )
 
         assert saw is False
         assert status is None
         assert error is not None
         assert "tools/call failed" in error
         assert requests_made == ["GET", "POST", "POST"]
-        assert any(
-            "OAuth probe failed" in rec.message for rec in caplog.records
-        )
+        probe_records = [r for r in logs if r["event"].startswith("MCP OAuth probe failed")]
+        assert len(probe_records) == 1
+        assert probe_records[0]["error_type"] == "ConnectError"
+        assert probe_records[0]["server"] == "srv"
 
 
 class TestProbeMalformedResponses:

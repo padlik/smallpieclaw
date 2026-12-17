@@ -72,9 +72,12 @@ def chat(
     error = data.get("error")
     if error is not None:
         raise_provider_api_error(error)
-    usage = data.get("usage") or {}
-    if isinstance(usage, dict):
+    usage = data.get("usage")
+    if isinstance(usage, dict) and usage:
         ctx.track_usage(usage.get("input_tokens", 0), usage.get("output_tokens", 0))
+    stop_reason = data.get("stop_reason")
+    if isinstance(stop_reason, str) and stop_reason:
+        ctx.track_finish(stop_reason)
     content = data.get("content")
     if not isinstance(content, list) or not content:
         raise LLMEmptyResponseError("Provider returned no content")

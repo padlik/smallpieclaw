@@ -2,10 +2,21 @@
 
 ### Requirement: Introspection activity is distinguishable in the log
 
-Every record emitted while `log_query` or `log_detail` executes — including their TOOL_START, TOOL_END and TOOL_FAILED records and any record emitted by their handlers — MUST carry `introspection = 1`. Their lifecycle records MUST describe the arguments only as a fingerprint (`fp=<12 hex characters of the SHA-256 of the canonical JSON arguments>`), and TOOL_END MUST add `rows` (the number of records returned). No record MAY contain the query text, filter values or search terms of an introspection call. `log_query` MUST NOT emit an audit record of its parameters.
+Every record emitted while `log_query` or `log_detail` executes — including their TOOL_START, TOOL_END and TOOL_FAILED records and any record emitted by their handlers — MUST carry `introspection = 1`.
 
 Feature: Runtime log introspection
 Rule: The agent's own log searches never become searchable data for later searches.
+
+#### Scenario: Ordinary records are marked as not introspection
+- **GIVEN** a `shell` tool call completes
+- **WHEN** its records are stored
+- **THEN** they carry `introspection = 0`
+
+### Requirement: Introspection records never contain search terms
+
+The lifecycle records of `log_query` and `log_detail` MUST describe the arguments only as a fingerprint (`fp=<12 hex characters of the SHA-256 of the canonical JSON arguments>`), and TOOL_END MUST add `rows` (the number of records returned). No record MAY contain the query text, filter values or search terms of an introspection call. `log_query` MUST NOT emit an audit record of its parameters.
+
+Feature: Runtime log introspection
 
 #### Scenario: Search terms are not logged
 - **GIVEN** the agent calls `log_query` with `text = "discovery"`
@@ -18,11 +29,6 @@ Rule: The agent's own log searches never become searchable data for later search
 - **GIVEN** the agent searched with `text = "catalog"` three times
 - **WHEN** it searches with `text = "catalog"` again
 - **THEN** none of the returned records originates from the earlier searches
-
-#### Scenario: Ordinary records are marked as not introspection
-- **GIVEN** a `shell` tool call completes
-- **WHEN** its records are stored
-- **THEN** they carry `introspection = 0`
 
 ### Requirement: Log tools expose the new record fields
 

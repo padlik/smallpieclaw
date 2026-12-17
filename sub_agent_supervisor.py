@@ -26,7 +26,14 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Callable, Optional
 
-from agent_logging import bind_run_context, clear_run_context
+from agent_logging import (
+    FailureInfo,
+    bind_run_context,
+    classify_failure,
+    clear_run_context,
+    current_call_id,
+    log_failure,
+)
 from model_registry import ModelRegistryError
 from outcome_utils import is_mcp_uncertain, is_runtime_failure_text
 from sub_agent_registry import SOURCE_ON_DEMAND
@@ -153,6 +160,9 @@ class SubmissionRequest:
         default_factory=lambda: ExecutionOwnership(ORIGIN_ON_DEMAND)
     )
     prompt_registry: Optional[object] = None
+    # call_id of the tool call that launched this run, captured on the
+    # submitting thread at construction; bound as the child's parent_call_id.
+    parent_call_id: str = field(default_factory=current_call_id)
 
 
 def _result_is_failure(result: object) -> bool:
@@ -174,6 +184,23 @@ def _result_is_failure(result: object) -> bool:
         if isinstance(parsed, dict) and isinstance(parsed.get("success"), bool):
             return not parsed["success"]
     return is_runtime_failure_text(result)
+
+
+def _result_failure(result: object) -> FailureInfo:
+    """Return the cause of a failed sub-agent *result* for its terminal record (D8)."""
+    if is_mcp_uncertain(result):
+        return FailureInfo("mcp_may_have_run", None, str(result))
+    if isinstance(result, str):
+        try:
+            parsed = json.loads(result.strip())
+        except json.JSONDecodeError:
+            parsed = None
+        if isinstance(parsed, dict) and parsed.get("success") is False:
+            return classify_failure(parsed)
+    return FailureInfo("runtime_failure", None, str(result))
+
+
+_CANCELLED_FAILURE = FailureInfo("cancelled", None, "Cancelled")
 
 
 @dataclass
@@ -634,12 +661,16 @@ class SubAgentSupervisor:
         for stage_name, stage in stages:
             try:
                 stage()
-            except BaseException:  # noqa: BLE001
+            except BaseException as stage_exc:  # noqa: BLE001
                 # Every stage must run and the caller's primary exception must
                 # survive, even if a stage is itself cancelled.
-                logger.warning(
-                    "spawn_agent: rollback stage %s failed for %s",
-                    stage_name, agent_id, exc_info=True,
+                log_failure(
+                    __name__,
+                    "Sub-agent submission rollback stage failed",
+                    classify_failure(stage_exc),
+                    stage=stage_name,
+                    agent_id=agent_id,
+                    exc_info=True,
                 )
 
     def _discard_owned(self, agent_id: str) -> None:
@@ -694,6 +725,7 @@ class SubAgentSupervisor:
                             if request.ownership.prompt_id is not None
                             else ""
                         ),
+                        parent_call_id=request.parent_call_id,
                     )
                     # Real SubAgentRunner.run() accepts a prompt_id kwarg; test fakes may
                     # not, so fall back to the legacy signature. Use inspect.signature
@@ -737,6 +769,7 @@ class SubAgentSupervisor:
                             log_msg=("spawn_agent: [%s] cancelled | id=%s"),
                             log_args=(label, runner.agent_id),
                             icon_verb=("🛑", "cancelled"),
+                            failure=_CANCELLED_FAILURE,
                         )
                     elif _result_is_failure(result):
                         # Failure, not success. Cancellation was handled above; then an
@@ -764,6 +797,7 @@ class SubAgentSupervisor:
                             ),
                             log_args=(label, runner.agent_id, runner.model_id, elapsed),
                             icon_verb=("❌", "failed"),
+                            failure=_result_failure(result),
                         )
                     else:
                         elapsed = int(time.time() - record.started_at)
@@ -783,10 +817,9 @@ class SubAgentSupervisor:
                             result_log_result=result,
                             result_log_success=True,
                             log_level="info",
-                            log_msg=(
-                                "spawn_agent: [%s] done | id=%s model=%s elapsed=%ds"
-                            ),
-                            log_args=(label, runner.agent_id, runner.model_id, elapsed),
+                            # The child's RUN_END already records completion (D9).
+                            log_msg=None,
+                            log_args=(),
                             icon_verb=("✅", "finished"),
                         )
                 except Exception as exc:  # noqa: BLE001
@@ -799,6 +832,10 @@ class SubAgentSupervisor:
                             logger.error(
                                 "spawn_agent: terminal stage fault | id=%s error_class=%s",
                                 runner.agent_id, type(exc).__name__,
+                                extra={
+                                    "error_type": type(exc).__name__,
+                                    "agent_id": runner.agent_id,
+                                },
                             )
                         except BaseException:  # noqa: BLE001
                             # Best-effort: a diagnostic failure (even cancellation)
@@ -829,6 +866,7 @@ class SubAgentSupervisor:
                         log_args=(label, runner.agent_id, runner.model_id, elapsed, exc),
                         icon_verb=("❌", "failed"),
                         exc_info=True,
+                        failure=classify_failure(exc),
                     )
             except BaseException as primary_exc:  # noqa: BLE001
                 primary = primary_exc
@@ -861,9 +899,12 @@ class SubAgentSupervisor:
                     request.context_key, runner.short_term, request.data_dir
                 )
             except Exception as save_exc:  # noqa: BLE001
-                logger.warning(
-                    "spawn_agent: [%s] context save failed for %s: %s",
-                    request.label, request.context_key, save_exc,
+                log_failure(
+                    __name__,
+                    "Sub-agent context save failed",
+                    classify_failure(save_exc),
+                    label=request.label,
+                    context_key=request.context_key,
                 )
 
         return save
@@ -909,7 +950,14 @@ class SubAgentSupervisor:
                 except BaseException as cleanup_exc:  # noqa: BLE001
                     error = f"{stage_name} failed for {runner.agent_id}: {cleanup_exc!r}"
                     cleanup_errors.append(error)
-                    logger.warning("spawn_agent: %s", error, exc_info=True)
+                    log_failure(
+                        __name__,
+                        "Sub-agent cleanup stage failed",
+                        classify_failure(cleanup_exc),
+                        stage=stage_name,
+                        agent_id=runner.agent_id,
+                        exc_info=True,
+                    )
                     if not isinstance(cleanup_exc, Exception) and deferred is None:
                         # Cancellation propagates only after every stage ran.
                         deferred = cleanup_exc
@@ -917,9 +965,12 @@ class SubAgentSupervisor:
             try:
                 self._signal_owned_cleanup(record, cleanup_errors)
             except BaseException as signal_exc:  # noqa: BLE001
-                logger.warning(
-                    "spawn_agent: owned cleanup signal failed for %s",
-                    runner.agent_id, exc_info=True,
+                log_failure(
+                    __name__,
+                    "Sub-agent owned cleanup signal failed",
+                    classify_failure(signal_exc),
+                    agent_id=runner.agent_id,
+                    exc_info=True,
                 )
                 if not isinstance(signal_exc, Exception) and deferred is None:
                     deferred = signal_exc
@@ -965,11 +1016,15 @@ class SubAgentSupervisor:
                 log_level="info",
                 log_msg="spawn_agent: [%s] cancelled before start | id=%s",
                 log_args=(request.label, runner.agent_id),
+                failure=_CANCELLED_FAILURE,
                 icon_verb=("🛑", "cancelled"),
             )
-        except Exception:  # noqa: BLE001
-            logger.warning(
-                "spawn_agent: terminal stage failed for %s", runner.agent_id,
+        except Exception as terminal_exc:  # noqa: BLE001
+            log_failure(
+                __name__,
+                "Sub-agent terminal stage failed",
+                classify_failure(terminal_exc),
+                agent_id=runner.agent_id,
                 exc_info=True,
             )
         except BaseException as primary_exc:  # noqa: BLE001
@@ -1023,10 +1078,11 @@ class SubAgentSupervisor:
         result_log_result: str,
         result_log_success: bool,
         log_level: str,
-        log_msg: str,
+        log_msg: Optional[str],
         log_args: tuple,
         icon_verb: tuple[str, str],
         exc_info: bool = False,
+        failure: Optional[FailureInfo] = None,
     ) -> None:
         """Handle the common terminal sequence for a sub-agent run.
 
@@ -1059,11 +1115,26 @@ class SubAgentSupervisor:
                 # A signal fault must not skip the remaining attempts.
                 defer(signal_exc)
             try:
-                log_fn = logger.error if log_level == "error" else logger.info
-                if exc_info:
-                    log_fn(log_msg, *log_args, exc_info=True)
-                else:
-                    log_fn(log_msg, *log_args)
+                level = logging.ERROR if log_level == "error" else logging.INFO
+                if failure is not None:
+                    # Failed/cancelled records carry the cause as fields (D8).
+                    log_failure(
+                        __name__,
+                        f"Sub-agent run {status}",
+                        failure,
+                        level=level,
+                        label=label,
+                        agent_id=runner.agent_id,
+                        model=model,
+                        elapsed_s=elapsed,
+                        **({"exc_info": True} if exc_info else {}),
+                    )
+                elif log_msg is not None:
+                    log_fn = logger.error if log_level == "error" else logger.info
+                    if exc_info:
+                        log_fn(log_msg, *log_args, exc_info=True)
+                    else:
+                        log_fn(log_msg, *log_args)
             except BaseException as lifecycle_exc:  # noqa: BLE001
                 defer(lifecycle_exc)
             try:
@@ -1091,9 +1162,14 @@ class SubAgentSupervisor:
                     )
                 )
             except Exception as notify_exc:  # noqa: BLE001
-                logger.warning(
-                    "spawn_agent: [%s] completion handoff failed (%s): %s",
-                    label, icon_verb[1], notify_exc,
+                log_failure(
+                    __name__,
+                    "Sub-agent completion handoff failed",
+                    classify_failure(notify_exc),
+                    label=label,
+                    status=status,
+                    verb=icon_verb[1],
+                    agent_id=runner.agent_id,
                 )
             except BaseException as notify_cancel:  # noqa: BLE001
                 defer(notify_cancel)
@@ -1126,9 +1202,12 @@ class SubAgentSupervisor:
                 model=model,
             )
         except Exception as log_exc:  # noqa: BLE001
-            logger.warning(
-                "spawn_agent: [%s] result_log_cb failed (%s): %s",
-                tag, "success" if success else "terminal", log_exc,
+            log_failure(
+                __name__,
+                "Sub-agent result log callback failed",
+                classify_failure(log_exc),
+                label=tag,
+                outcome="success" if success else "terminal",
             )
 
     # ------------------------------------------------------------------
@@ -1179,9 +1258,12 @@ class SubAgentSupervisor:
             except BaseException as exc:  # noqa: BLE001
                 # One entry's failure or cancellation must not abandon the
                 # remaining claimed entries or the drain; re-raise afterwards.
-                logger.warning(
-                    "Shutdown: terminal cleanup failed for %s",
-                    entry.runner.agent_id, exc_info=True,
+                log_failure(
+                    __name__,
+                    "Shutdown: sub-agent terminal cleanup failed",
+                    classify_failure(exc),
+                    agent_id=entry.runner.agent_id,
+                    exc_info=True,
                 )
                 if not isinstance(exc, Exception):
                     defer(exc)

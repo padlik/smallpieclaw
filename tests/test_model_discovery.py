@@ -1037,3 +1037,75 @@ def test_wide_container_walk_stops_at_the_node_limit_without_expanding_children(
         tracemalloc.stop()
     assert error.value.code == "invalid_response"
     assert ticks[0] <= 4 and peak < 50_000  # eager expansion of the children would take MBs
+
+
+# ---------------------------------------------------------------------------
+# improve-log-quality 8.1 — discovery failures keep their cause in the log
+# ---------------------------------------------------------------------------
+
+def _discovery_warnings(captured: list[dict]) -> list[dict]:
+    return [r for r in captured if r.get("event") == "Model discovery request failed"]
+
+
+def test_http_401_logs_structured_warning_without_message_or_url() -> None:
+    import structlog
+
+    def provider(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(401, json={"error": {"message": "bad key sk-synthetic"}})
+
+    connection = Connection(base_url="https://models.example.test/v1")
+    with structlog.testing.capture_logs() as captured:
+        with pytest.raises(ModelDiscoveryError) as error:
+            _discovery(provider).fetch(connection)
+
+    assert error.value.code == "provider_request_failed"
+    assert error.value.http_status == 401
+    assert error.value.cause == "HTTPStatusError"
+    (warning,) = _discovery_warnings(captured)
+    assert warning["log_level"] == "warning"
+    assert warning["provider"] == "account"
+    assert warning["error_type"] == "provider_request_failed"
+    assert warning["http_status"] == 401
+    assert warning["cause"] == "HTTPStatusError"
+    assert warning["reason"] == "Unauthorized"
+    assert "err" not in warning
+    rendered = repr(warning)
+    assert "models.example.test" not in rendered
+    assert "sk-synthetic" not in rendered
+    assert "test-secret" not in rendered
+
+
+def test_transport_failure_logs_cause_without_status() -> None:
+    import structlog
+
+    def provider(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError(f"cannot reach {request.url}", request=request)
+
+    with structlog.testing.capture_logs() as captured:
+        with pytest.raises(ModelDiscoveryError) as error:
+            _discovery(provider).fetch(Connection(base_url="https://models.example.test/v1"))
+
+    assert error.value.code == "provider_request_failed"
+    assert error.value.http_status is None
+    assert error.value.cause == "ConnectError"
+    (warning,) = _discovery_warnings(captured)
+    assert warning["cause"] == "ConnectError"
+    assert "http_status" not in warning and "reason" not in warning
+    assert "models.example.test" not in repr(warning)
+
+
+def test_pre_request_authentication_required_has_no_status() -> None:
+    from config_schema import ResolvedProviderConnection
+
+    connection = ResolvedProviderConnection("cloud", "ollama", "https://ollama.com", 3.0, "")
+    with pytest.raises(ModelDiscoveryError) as error:
+        _discovery(lambda _r: httpx.Response(200, json={})).fetch(connection)
+
+    assert error.value.code == "authentication_required"
+    assert error.value.http_status is None
+    assert error.value.cause is None
+
+
+def test_discovery_error_message_stays_code_only() -> None:
+    error = ModelDiscoveryError("provider_request_failed", http_status=401, cause="HTTPStatusError")
+    assert str(error) == "model discovery provider request failed"

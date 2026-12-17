@@ -5,7 +5,6 @@ from __future__ import annotations
 import httpx
 import pytest
 
-import embedding_client
 from config_schema import EmbeddingsConfig
 from embedding_client import EmbeddingClient, EmbeddingUnavailableError
 
@@ -89,10 +88,10 @@ def test_client_takes_no_chat_connections_so_a_missing_key_cannot_be_borrowed() 
 def test_credential_references_resolve_only_inside_embedding_client(
     source: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from vault import VaultSnapshot
+
     monkeypatch.setenv("EMBED_TEST_KEY", "fake-environment-secret")
-    monkeypatch.setattr(
-        embedding_client, "_load_vault", lambda _path: {"embed_test_key": "fake-vault-secret"}
-    )
+    snapshot = VaultSnapshot.from_mapping({"embed_test_key": "fake-vault-secret"})
     requests: list[httpx.Request] = []
     injected = httpx.Client(transport=httpx.MockTransport(lambda request: (
         requests.append(request)
@@ -100,7 +99,7 @@ def test_credential_references_resolve_only_inside_embedding_client(
     )))
     client = EmbeddingClient(
         EmbeddingsConfig(provider="openai", model="embed", api_key=source, base_url="https://api.openai.com/v1"),
-        vault_file="mock-vault-path",
+        vault=snapshot,
         http_client=injected,
     )
     try:
@@ -261,3 +260,68 @@ def test_provider_errors_are_sanitized_and_bad_batch_cardinality_fails() -> None
     finally:
         client.close()
         injected.close()
+
+
+# ---------------------------------------------------------------------------
+# improve-log-quality 9.1 — embedding failures keep their cause in the log
+# ---------------------------------------------------------------------------
+
+def _embedding_warnings(captured: list[dict], event: str) -> list[dict]:
+    return [r for r in captured if r.get("event") == event]
+
+
+def test_request_failure_logs_cause_status_without_message() -> None:
+    import structlog
+
+    injected = httpx.Client(transport=httpx.MockTransport(
+        lambda request: httpx.Response(429, json={"error": "slow down SYNTHETIC-BODY"})
+    ))
+    client = _client(
+        EmbeddingsConfig(provider="openai", model="embed", api_key="synthetic-key-123456",
+                         base_url="https://embeddings.example.test/v1"),
+        http_client=injected,
+    )
+    try:
+        with structlog.testing.capture_logs() as captured:
+            with pytest.raises(EmbeddingUnavailableError):
+                client.embed("x")
+    finally:
+        client.close()
+        injected.close()
+
+    (warning,) = _embedding_warnings(captured, "Embedding request failed")
+    assert warning["log_level"] == "warning"
+    assert warning["error_type"] == "HTTPStatusError"
+    assert warning["http_status"] == 429
+    assert warning["provider"] == "openai"
+    assert "err" not in warning
+    rendered = repr(warning)
+    for secret in ("SYNTHETIC-BODY", "synthetic-key-123456", "embeddings.example.test"):
+        assert secret not in rendered
+
+
+def test_credential_resolution_failure_logs_cause_class_only(monkeypatch) -> None:
+    import structlog
+
+    monkeypatch.delenv("SYNTHETIC_EMBED_KEY", raising=False)
+    with structlog.testing.capture_logs() as captured:
+        client = _client(EmbeddingsConfig(
+            provider="openai", model="embed", api_key="env:SYNTHETIC_EMBED_KEY",
+            base_url="https://embeddings.example.test/v1",
+        ))
+    client.close()
+
+    (warning,) = _embedding_warnings(captured, "Embedding credential could not be resolved")
+    assert warning["error_type"]
+    assert "err" not in warning
+    assert "SYNTHETIC_EMBED_KEY" not in repr(warning)
+    assert client.unavailable_error_type == "ValueError"
+
+
+def test_settings_failure_exposes_error_type() -> None:
+    client = _client(EmbeddingsConfig(provider="openai", model="", api_key="k", base_url="https://e.test"))
+    client.close()
+
+    assert client.available is False
+    assert client.unavailable_error_type == "ValueError"
+    assert "embeddings.model" in client.unavailable_reason

@@ -363,13 +363,15 @@ class TestFileTokenStorage:
             encoding="utf-8",
         )
 
-        with caplog.at_level(logging.WARNING, logger="mcp_oauth"):
+        from structlog.testing import capture_logs
+
+        with capture_logs() as logs:
             info = asyncio.run(storage.get_client_info())
 
         assert info is not None, "malformed client_info must not abort the OAuth flow"
         assert info.client_id == "cid", "expected the pre-seed, not the malformed block"
         assert info.token_endpoint_auth_method == "client_secret_basic"
-        assert "malformed" in caplog.text
+        assert any("malformed" in r["event"] and r["server"] == "srv" for r in logs)
 
     def test_token_endpoint_auth_method_defaults_to_basic(self, tmp_path: Path):
         """Existing construction sites that omit the param keep working."""
@@ -817,14 +819,19 @@ class TestOAuthProviderFactory:
             with pytest.raises(RuntimeError, match="non-interactive OAuth redirect"):
                 await handler("https://example.com?state=abc123")
 
-        with caplog.at_level(logging.ERROR, logger="mcp_oauth"):
+        from structlog.testing import capture_logs
+
+        with capture_logs() as logs:
             try:
                 loop.run_until_complete(_run())
             finally:
                 loop.run_until_complete(cb_server.stop())
                 loop.close()
 
-        assert "on_non_interactive callback raised" in caplog.text
+        raised = [r for r in logs if r["event"] == "MCP on_non_interactive callback raised"]
+        assert len(raised) == 1
+        assert raised[0]["log_level"] == "error"
+        assert (raised[0]["server"], raised[0]["error_type"]) == ("srv", "RuntimeError")
         assert cb_server._server is None
 
 
@@ -1475,11 +1482,14 @@ class TestOAuthMetadataStorage:
             json.dumps({"token": {"access_token": "A1"}, "oauth_metadata": {"issuer": "not-a-url"}}),
             encoding="utf-8",
         )
-        with caplog.at_level(logging.WARNING, logger="mcp_oauth"):
+        from structlog.testing import capture_logs
+
+        with capture_logs() as logs:
             loaded = asyncio.run(storage.get_oauth_metadata())
         assert loaded is None, "malformed oauth_metadata must not raise"
-        assert "srv" in caplog.text, "the warning must name the server"
-        assert "oauth_metadata" in caplog.text
+        (record,) = [r for r in logs if "oauth_metadata" in r["event"]]
+        assert record["server"] == "srv", "the warning must name the server"
+        assert record["log_level"] == "warning"
 
     def test_malformed_block_of_wrong_type_returns_none(self, tmp_path: Path):
         """A schema-drifted non-dict block degrades to None, not an exception."""
@@ -1875,7 +1885,9 @@ class TestHandleTokenResponseMetadataPersist:
             },
         )
 
-        with caplog.at_level(logging.WARNING, logger="mcp_oauth"):
+        from structlog.testing import capture_logs
+
+        with capture_logs() as logs:
             asyncio.run(provider._handle_token_response(response))
 
         payload = json.loads((tmp_path / "srv.json").read_text(encoding="utf-8"))
@@ -1884,7 +1896,9 @@ class TestHandleTokenResponseMetadataPersist:
         )
         assert provider.context.current_tokens is not None
         assert provider.context.current_tokens.access_token == "A2"
-        assert "srv" in caplog.text, "the warning must name the server"
+        (record,) = [r for r in logs if "persist oauth_metadata" in r["event"]]
+        assert record["server"] == "srv", "the warning must name the server"
+        assert record["error_type"] == "OSError"
 
     def test_exchange_without_metadata_persists_no_metadata_block(
         self, tmp_path: Path
@@ -2208,3 +2222,57 @@ class TestBoundedCallAuthorization:
         assert MCP_MAY_HAVE_RUN_TEXT in box["result"]["error"]
         assert "/mcp auth srv" in box["result"]["error"]
         assert {s["name"]: s["status"] for s in mgr.list_servers()}["srv"] == "needs_auth"
+
+
+class TestOAuthTokenRegistration:
+    """Task 3.7: obtained and refreshed OAuth tokens join the shared masking set."""
+
+    def test_obtained_access_and_refresh_tokens_are_registered(self, tmp_path: Path):
+        from secret_masking import SecretRegistry
+
+        registry = SecretRegistry()
+        storage = FileTokenStorage(
+            server_name="srv", mcp_tokens_dir=tmp_path, client_id="cid",
+            client_secret="csec", secret_registry=registry,
+        )
+        asyncio.run(storage.set_tokens(
+            OAuthToken(access_token="synthetic-access-A1", refresh_token="synthetic-refresh-R1")
+        ))
+        assert set(registry.all_needles()) == {"synthetic-access-A1", "synthetic-refresh-R1"}
+
+    def test_refreshed_access_token_is_registered_through_the_factory(self, tmp_path: Path):
+        from secret_masking import SecretRegistry
+
+        registry = SecretRegistry()
+        cert_path, key_path = _make_self_signed_cert(tmp_path)
+        oauth = {
+            "client_id": "cid", "client_secret": "csec",
+            "redirect_uri": "https://localhost/callback", "scope": "read",
+            "cert_path": cert_path, "key_path": key_path,
+            "callback_port": 8124, "callback_bind": "127.0.0.1",
+        }
+        loop = asyncio.new_event_loop()
+        try:
+            cb_server = CallbackServer(
+                port=8124, bind="127.0.0.1", cert_path=cert_path, key_path=key_path, loop=loop,
+            )
+            tokens_dir = tmp_path / "tokens"
+            tokens_dir.mkdir()
+            provider = OAuthProviderFactory.build(
+                {"name": "srv", "url": "https://mcp.example.com/sse", "oauth": oauth},
+                tokens_dir, cb_server, secret_registry=registry,
+            )
+            loop.run_until_complete(provider.context.storage.set_tokens(OAuthToken(
+                access_token="synthetic-access-A1", refresh_token="synthetic-refresh-R1",
+                scope="read", expires_in=3600,
+            )))
+            loop.run_until_complete(provider._initialize())
+            response = httpx.Response(200, json={
+                "access_token": "synthetic-access-A2", "token_type": "Bearer",
+                "expires_in": 3600, "scope": "read",
+            })
+            assert loop.run_until_complete(provider._handle_refresh_response(response)) is True
+        finally:
+            loop.close()
+        assert "synthetic-access-A2" in registry.all_needles()
+        assert "synthetic-refresh-R1" in registry.all_needles()

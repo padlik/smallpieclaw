@@ -25,7 +25,33 @@ import httpx
 from mcp.client.auth import OAuthClientProvider
 from mcp.shared.auth import OAuthClientInformationFull, OAuthClientMetadata, OAuthMetadata, OAuthToken
 
+import agent_logging
+from secret_masking import SecretRegistry
+
 logger = logging.getLogger(__name__)
+
+
+def _log_oauth_failure(
+    msg: str,
+    exc: BaseException,
+    *,
+    level: int = logging.WARNING,
+    with_message: bool = True,
+    **fields: Any,
+) -> None:
+    """Record a handled OAuth failure with its cause class as a field (design D8).
+
+    Token-store content errors pass ``with_message=False``: parser messages can
+    quote stored credential material.
+    """
+    agent_logging.log_failure(
+        __name__,
+        msg,
+        agent_logging.classify_failure(exc, with_message=with_message),
+        level=level,
+        with_message=with_message,
+        **fields,
+    )
 
 
 class FileTokenStorage:
@@ -44,8 +70,11 @@ class FileTokenStorage:
         client_id: str,
         client_secret: str,
         token_endpoint_auth_method: str = "client_secret_basic",
+        secret_registry: SecretRegistry | None = None,
     ) -> None:
         self.server_name = server_name
+        # Shared masking set (design D2): tokens written here are registered.
+        self._secret_registry = secret_registry
         self.mcp_tokens_dir = mcp_tokens_dir
         self.client_id = client_id
         self.client_secret = client_secret
@@ -57,14 +86,30 @@ class FileTokenStorage:
             return None
         try:
             with open(self._token_file, encoding="utf-8") as fh:
-                return json.load(fh)
+                data = json.load(fh)
         except (OSError, json.JSONDecodeError) as exc:
-            logger.warning(
-                "MCP token file for %s is unreadable or corrupt: %s",
-                self.server_name,
+            _log_oauth_failure(
+                "MCP token file is unreadable or corrupt",
                 exc,
+                with_message=False,
+                server=self.server_name,
             )
             return None
+        # Persisted tokens enter the masking set on every load (design D2).
+        if isinstance(data, dict):
+            token_data = data.get("token") or data
+            if isinstance(token_data, dict):
+                self._register_tokens(token_data)
+        return data
+
+    def _register_tokens(self, token_data: dict[str, Any]) -> None:
+        """Add the access/refresh token strings in *token_data* to the masking set."""
+        if self._secret_registry is None:
+            return
+        for key in ("access_token", "refresh_token"):
+            value = token_data.get(key)
+            if isinstance(value, str) and value:
+                self._secret_registry.register_secret(value)
 
     def _atomic_write(self, payload: dict[str, Any]) -> None:
         """Write payload to the token file atomically with 0600 permissions.
@@ -80,11 +125,11 @@ class FileTokenStorage:
             os.chmod(tmp_path, 0o600)
             os.replace(tmp_path, self._token_file)
         except BaseException as exc:  # broad catch intentional: ensure tmp cleanup on KeyboardInterrupt/SystemExit
-            logger.warning(
-                "MCP [%s] failed to write token file %s: %s",
-                self.server_name,
-                self._token_file,
+            _log_oauth_failure(
+                "MCP failed to write token file",
                 exc,
+                server=self.server_name,
+                path=str(self._token_file),
             )
             try:
                 os.unlink(tmp_path)
@@ -108,10 +153,8 @@ class FileTokenStorage:
                 refresh_token=token_data.get("refresh_token"),
             )
         except (KeyError, TypeError) as exc:
-            logger.warning(
-                "MCP token data for %s is malformed: %s",
-                self.server_name,
-                exc,
+            _log_oauth_failure(
+                "MCP token data is malformed", exc, with_message=False, server=self.server_name
             )
             return None
 
@@ -145,8 +188,10 @@ class FileTokenStorage:
         ``refresh_token`` always overwrites the stored one, so full
         re-authorization and real token rotation still replace the value.
         """
-        existing = self._read_file() or {}
         token_dict = tokens.model_dump(mode="json", exclude_none=True)
+        # Register before any I/O so a read/write failure leaves no masking gap.
+        self._register_tokens(token_dict)
+        existing = self._read_file() or {}
         if token_dict.get("refresh_token") is None:
             existing_token = existing.get("token") or {}
             stored_refresh = existing_token.get("refresh_token")
@@ -162,11 +207,9 @@ class FileTokenStorage:
             payload["oauth_metadata"] = existing["oauth_metadata"]
         self._atomic_write(payload)
         has_refresh = token_dict.get("refresh_token") is not None
-        scope = tokens.scope or "unknown"
-        logger.info(
-            "MCP [%s] tokens written to disk (scope=%s, has_refresh=%s)",
+        logger.debug(
+            "MCP [%s] tokens written to disk (has_refresh=%s)",
             self.server_name,
-            scope,
             has_refresh,
         )
 
@@ -242,10 +285,11 @@ class FileTokenStorage:
             try:
                 cached = OAuthClientInformationFull(**info)
             except (TypeError, ValueError) as exc:
-                logger.warning(
-                    "MCP client_info for %s is malformed, using pre-seed: %s",
-                    self.server_name,
+                _log_oauth_failure(
+                    "MCP client_info is malformed; using pre-seeded credentials",
                     exc,
+                    with_message=False,
+                    server=self.server_name,
                 )
             else:
                 if cached.client_secret == self.client_secret:
@@ -283,10 +327,11 @@ class FileTokenStorage:
         try:
             return OAuthMetadata.model_validate(data["oauth_metadata"])
         except (TypeError, ValueError) as exc:
-            logger.warning(
-                "MCP oauth_metadata for %s is malformed, ignoring: %s",
-                self.server_name,
+            _log_oauth_failure(
+                "MCP oauth_metadata is malformed; ignoring",
                 exc,
+                with_message=False,
+                server=self.server_name,
             )
             return None
 
@@ -418,18 +463,18 @@ class RefreshPreservingOAuthProvider(OAuthClientProvider):
             if set_oauth_metadata is not None:
                 try:
                     await set_oauth_metadata(self.context.oauth_metadata)
-                except Exception:  # noqa: BLE001 - see comment: must not fail the auth
+                except Exception as exc:  # noqa: BLE001 - see comment: must not fail the auth
                     # The exchange has already succeeded and set_tokens has
                     # persisted the new tokens, so a failed metadata write is
                     # only a cosmetic degradation: the next session falls back
                     # to the <server-base>/token endpoint until the next
                     # /mcp auth. It must not surface as an auth failure to
                     # the operator.
-                    logger.warning(
-                        "MCP [%s] failed to persist oauth_metadata; silent "
-                        "refresh will use the fallback endpoint until the "
-                        "next authorization",
-                        getattr(self.context.storage, "server_name", "?"),
+                    _log_oauth_failure(
+                        "MCP failed to persist oauth_metadata; silent refresh will use "
+                        "the fallback endpoint until the next authorization",
+                        exc,
+                        server=getattr(self.context.storage, "server_name", "?"),
                         exc_info=True,
                     )
 
@@ -573,7 +618,7 @@ class CallbackServer:
             writer.write(response.encode("utf-8"))
             await writer.drain()
         except Exception as exc:  # noqa: BLE001 - resilience for malformed callbacks
-            logger.warning("OAuth callback handler error: %s", exc)
+            _log_oauth_failure("OAuth callback handler error", exc)
         finally:
             writer.close()
             try:
@@ -617,6 +662,7 @@ class OAuthProviderFactory:
         tg_iface: object | None = None,
         chat_id: int | None = None,
         on_non_interactive: Callable[[], None] | None = None,
+        secret_registry: SecretRegistry | None = None,
     ) -> OAuthClientProvider:
         """Build an ``OAuthClientProvider`` for an HTTP MCP server.
 
@@ -638,6 +684,8 @@ class OAuthProviderFactory:
                 non-interactive startup flows mark the server as needing
                 authorization and abort the SDK flow cleanly instead of timing
                 out waiting for a callback.
+            secret_registry: Shared masking set; tokens obtained or refreshed
+                through this provider's storage are registered with it.
 
         Returns:
             A configured ``OAuthClientProvider``.
@@ -659,6 +707,7 @@ class OAuthProviderFactory:
             mcp_tokens_dir=mcp_tokens_dir,
             client_id=oauth_cfg["client_id"],
             client_secret=oauth_cfg["client_secret"],
+            secret_registry=secret_registry,
         )
 
         trace = oauth_cfg.get("trace", False)
@@ -777,15 +826,24 @@ def make_redirect_handler(
                 # the SDK flow so connect() returns cleanly instead of timing out.
                 try:
                     on_non_interactive()
-                except Exception:
-                    logger.exception(
-                        "MCP [%s] on_non_interactive callback raised", server_name,
+                except Exception as exc:
+                    _log_oauth_failure(
+                        "MCP on_non_interactive callback raised",
+                        exc,
+                        level=logging.ERROR,
+                        server=server_name,
+                        exc_info=True,
                     )
                 # Stop the callback server since callback_handler won't run to stop it.
                 try:
                     await cb_server.stop()
-                except Exception:
-                    logger.debug("MCP [%s] cb_server stop after non-interactive redirect", server_name)
+                except Exception as exc:
+                    _log_oauth_failure(
+                        "MCP cb_server stop after non-interactive redirect failed",
+                        exc,
+                        level=logging.DEBUG,
+                        server=server_name,
+                    )
                 raise RuntimeError(
                     f"MCP [{server_name}] non-interactive OAuth redirect — "
                     f"token expired, needs manual authorization"
@@ -825,10 +883,11 @@ def make_redirect_handler(
                 chat_id,
             )
         except Exception as exc:  # noqa: BLE001
-            logger.debug(
-                "MCP [%s] failed to deliver auth URL via Telegram: %s",
-                server_name,
+            _log_oauth_failure(
+                "MCP failed to deliver auth URL via Telegram",
                 exc,
+                level=logging.DEBUG,
+                server=server_name,
             )
             raise
 

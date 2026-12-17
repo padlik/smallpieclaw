@@ -17,8 +17,10 @@ from pathlib import Path
 
 import httpx
 import pytest
+from structlog.testing import capture_logs
 
 from agent_controller import AgentController
+from agent_logging import classify_failure
 from call_attempt_state import CallAttemptState
 from checkpoint_store import CheckpointStore
 from config_schema import (
@@ -529,7 +531,7 @@ def test_unexpected_close_error_propagates_exactly_before_any_mutation(world, op
 
 
 @pytest.mark.parametrize("op", OPS)
-def test_close_failure_does_not_replace_propagating_primary_exception(world, caplog, op) -> None:
+def test_close_failure_does_not_replace_propagating_primary_exception(world, op) -> None:
     primary, error = _Primary("primary"), OSError("close boom")
     world.chat_error = primary
     factory = _Factory(world, close_error=error)
@@ -537,15 +539,22 @@ def test_close_failure_does_not_replace_propagating_primary_exception(world, cap
     world.seed()
     before = world.state()
 
-    with caplog.at_level(logging.ERROR):
+    with capture_logs() as logs:
         with pytest.raises(_Primary) as caught:
             world.invoke(op)
 
     assert caught.value is primary
     assert factory.clients[0].close_count == 1 and len(world.requests) == 1
     assert world.state() == before
-    assert any(r.name == "agent_controller" and r.exc_info and r.exc_info[1] is error
-               for r in caplog.records), "secondary close failure must be logged"
+    expected = classify_failure(error)
+    assert any(
+        e.get("log_level") == "error"
+        and e.get("event") == "Failed to close summary chat client while another error was propagating"
+        and e.get("error_type") == expected.error_type
+        and e.get("err") == expected.message
+        and e.get("exc_info") is True
+        for e in logs
+    ), f"secondary close failure must be logged: {logs}"
     world.assert_no_events_registered()
 
 

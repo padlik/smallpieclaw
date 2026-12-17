@@ -1672,3 +1672,219 @@ class TestShellBackendNsjailOnly:
         assert sentinel not in msg
         assert "SHELL_BACKEND_SENTINEL_VAR" not in msg
         assert "agent.shell_backend" in msg and '"nsjail"' in msg
+
+
+# ---------------------------------------------------------------------------
+# Task 1.2 — boot-time VaultSnapshot feeds every vault reader (design D1)
+# ---------------------------------------------------------------------------
+
+_SECTIONED_VAULT = (
+    '[secrets]\nBOT_TOKEN = "999:secret-token"\nPROVIDER_KEY = "sk-from-snapshot"\n'
+    '[values]\nMCP_HOST = "http://10.0.0.5:8080"\n'
+)
+
+
+def _snapshot(tmp_path, text: str = _SECTIONED_VAULT):
+    from vault import VaultSnapshot
+
+    path = tmp_path / "secrets.toml"
+    path.write_text(text, encoding="utf-8")
+    return VaultSnapshot.load(str(path)), path
+
+
+class TestParseConfigWithVaultSnapshot:
+    def test_sec_references_resolve_from_both_sections(self, minimal_config, tmp_path):
+        snapshot, _ = _snapshot(tmp_path)
+        minimal_config["telegram"]["bot_token"] = "sec:BOT_TOKEN"
+        minimal_config["mcp_servers"] = [{
+            "name": "fs", "transport": "stdio", "command": ["srv"],
+            "env": {"HOST": "sec:MCP_HOST"},
+        }]
+        cfg = parse_config(minimal_config, vault=snapshot)
+        assert cfg.telegram.bot_token == "999:secret-token"
+        assert cfg.mcp_servers[0].env == {"HOST": "http://10.0.0.5:8080"}
+
+    def test_vault_file_keyword_adapts_to_a_sectioned_snapshot(self, minimal_config, tmp_path):
+        _, path = _snapshot(tmp_path)
+        minimal_config["mcp_servers"] = [{
+            "name": "fs", "transport": "stdio", "command": ["srv"],
+            "env": {"HOST": "sec:MCP_HOST"},
+        }]
+        cfg = parse_config(minimal_config, vault_file=str(path))
+        assert cfg.mcp_servers[0].env == {"HOST": "http://10.0.0.5:8080"}
+
+
+class TestLaterResolutionUsesSnapshot:
+    """Credentials resolved after startup keep the startup values (file not re-read)."""
+
+    def test_provider_connection_uses_snapshot_after_file_changed(self, tmp_path):
+        from config_schema import ProviderConfig
+
+        snapshot, path = _snapshot(tmp_path)
+        path.write_text('[secrets]\nPROVIDER_KEY = "sk-edited"\n', encoding="utf-8")
+        connection = ProviderConfig(
+            name="acme", type="openai", api_key="sec:PROVIDER_KEY",
+            base_url="https://api.example.invalid/v1", request_timeout=10,
+        )
+        resolved = resolve_provider_connection(connection, vault=snapshot)
+        assert resolved.api_key == "sk-from-snapshot"
+
+    def test_embedding_credential_uses_snapshot_after_file_changed(self, tmp_path):
+        from config_schema import EmbeddingsConfig
+        from embedding_client import validate_embedding_settings
+
+        snapshot, path = _snapshot(tmp_path)
+        path.write_text('[secrets]\nPROVIDER_KEY = "sk-edited"\n', encoding="utf-8")
+        embeddings = EmbeddingsConfig(
+            provider="openai", base_url="https://embed.example.invalid/v1",
+            api_key="sec:PROVIDER_KEY", model="text-embedding-3-small",
+        )
+        settings = validate_embedding_settings(embeddings, vault=snapshot)
+        assert settings.api_key == "sk-from-snapshot"
+
+    def test_graph_extraction_credential_uses_snapshot_after_file_changed(self, tmp_path):
+        from graph_memory import _resolve_extraction_credential
+
+        snapshot, path = _snapshot(tmp_path)
+        path.write_text('[secrets]\nPROVIDER_KEY = "sk-edited"\n', encoding="utf-8")
+        resolved = _resolve_extraction_credential("sec:PROVIDER_KEY", None, vault=snapshot)
+        assert resolved == "sk-from-snapshot"
+
+
+# ---------------------------------------------------------------------------
+# Task 3.2 — credential declaration (design D2)
+# ---------------------------------------------------------------------------
+
+import dataclasses as _dc  # noqa: E402
+import inspect as _inspect  # noqa: E402
+import re as _re  # noqa: E402
+
+import config_schema as _cs  # noqa: E402
+
+_CREDENTIAL_NAME = _re.compile(r"(?i)(key|token|secret|password|passwd|credential|auth)")
+# Fields whose names look credential-like but hold no secret value.
+_CREDENTIAL_NAME_ALLOWLIST = frozenset({
+    "AgentConfig.max_tokens",
+    "AgentConfig.compaction_threshold_tokens",
+    "AgentConfig.ctx_max_tokens",
+    "AgentConfig.required_output_cap_tokens",
+    "ModelConfig.max_tokens",
+    "OAuthConfig.key_path",
+    "OAuthConfig.extra_auth_params",
+    "MCPServerConfig.oauth",
+    "ExecutorPaths.secret_registry",  # the masking registry object, not a credential
+})
+
+
+def _undeclared_credential_fields(classes) -> list[str]:
+    """Credential-like field names that are neither tagged secret nor allowlisted."""
+    found = []
+    for cls in classes:
+        for f in _dc.fields(cls):
+            name = f"{cls.__name__}.{f.name}"
+            if (
+                _CREDENTIAL_NAME.search(f.name)
+                and not f.metadata.get("secret")
+                and name not in _CREDENTIAL_NAME_ALLOWLIST
+            ):
+                found.append(name)
+    return found
+
+
+def _config_dataclasses() -> list[type]:
+    return [
+        obj for _, obj in _inspect.getmembers(_cs, _inspect.isclass)
+        if _dc.is_dataclass(obj) and obj.__module__ == _cs.__name__
+    ]
+
+
+class TestCredentialDeclaration:
+    @pytest.mark.parametrize("name", [
+        "TelegramConfig.bot_token", "ModelConfig.api_key", "EmbeddingsConfig.api_key",
+        "ProviderConfig.api_key", "ResolvedProviderConnection.api_key",
+        "GraphMemoryConfig.extraction_api_key", "OAuthConfig.client_secret",
+    ])
+    def test_credential_field_is_tagged_secret(self, name):
+        cls_name, field_name = name.split(".")
+        field = {f.name: f for f in _dc.fields(getattr(_cs, cls_name))}[field_name]
+        assert field.metadata.get("secret") is True
+
+    def test_undeclared_credential_field_fails_the_check(self):
+        @_dc.dataclass(frozen=True)
+        class WebhookConfig:
+            url: str = ""
+            webhook_token: str = ""
+
+        assert _undeclared_credential_fields([WebhookConfig]) == ["WebhookConfig.webhook_token"]
+
+    def test_every_credential_like_config_field_is_declared(self):
+        assert _undeclared_credential_fields(_config_dataclasses()) == []
+
+
+class TestIterSecretValues:
+    def test_yields_resolved_declared_credentials(self, minimal_config, monkeypatch, tmp_path):
+        from config_schema import iter_secret_values
+
+        snapshot, _ = _snapshot(tmp_path)
+        monkeypatch.setenv("OPENAI_KEY", "sk-live-123456")
+        minimal_config["telegram"]["bot_token"] = "sec:BOT_TOKEN"
+        minimal_config["providers"] = {
+            "openai": {"type": "openai", "api_key": "env:OPENAI_KEY"},
+            "other": {"type": "anthropic", "api_key": "sec:PROVIDER_KEY"},
+        }
+        cfg = parse_config(minimal_config, vault=snapshot)
+        assert set(iter_secret_values(cfg, vault=snapshot)) >= {
+            "999:secret-token", "sk-live-123456", "sk-from-snapshot",
+        }
+        assert "env:OPENAI_KEY" not in set(iter_secret_values(cfg, vault=snapshot))
+
+    def test_already_expanded_env_shaped_credential_is_yielded_verbatim(
+        self, minimal_config, monkeypatch, tmp_path,
+    ):
+        """A parse-time-expanded credential whose value looks like ``env:X`` is not re-resolved."""
+        from config_schema import iter_secret_values
+
+        snapshot, _ = _snapshot(tmp_path)
+        monkeypatch.setenv("BOT_TOKEN_SRC", "env:SYNTH_SECOND_HOP")
+        monkeypatch.setenv("SYNTH_SECOND_HOP", "synthetic-second-hop-value")
+        minimal_config["telegram"]["bot_token"] = "env:BOT_TOKEN_SRC"
+        cfg = parse_config(minimal_config, vault=snapshot)
+        assert cfg.telegram.bot_token == "env:SYNTH_SECOND_HOP"
+        values = set(iter_secret_values(cfg, vault=snapshot))
+        assert "env:SYNTH_SECOND_HOP" in values
+        assert "synthetic-second-hop-value" not in values
+
+    def test_already_expanded_sec_shaped_credential_is_yielded_verbatim(
+        self, minimal_config, monkeypatch, tmp_path,
+    ):
+        """A parse-time-expanded credential whose value looks like ``sec:K`` is not re-resolved."""
+        from config_schema import iter_secret_values
+
+        snapshot, _ = _snapshot(tmp_path)
+        monkeypatch.setenv("BOT_TOKEN_SRC", "sec:PROVIDER_KEY")
+        minimal_config["telegram"]["bot_token"] = "env:BOT_TOKEN_SRC"
+        cfg = parse_config(minimal_config, vault=snapshot)
+        assert cfg.telegram.bot_token == "sec:PROVIDER_KEY"
+        values = set(iter_secret_values(cfg, vault=snapshot))
+        assert "sec:PROVIDER_KEY" in values
+        assert "sk-from-snapshot" not in values
+
+    def test_deferred_references_still_resolve(self, minimal_config, monkeypatch, tmp_path):
+        """Provider, embeddings and graph extraction keys stay deferred and are resolved."""
+        from config_schema import iter_secret_values
+
+        snapshot, _ = _snapshot(tmp_path)
+        monkeypatch.setenv("SYNTH_EMB_KEY", "synthetic-embedding-key")
+        minimal_config["providers"] = {
+            "p": {"type": "anthropic", "api_key": "sec:PROVIDER_KEY"},
+        }
+        minimal_config["embeddings"] = {
+            "provider": "openai", "model": "m", "base_url": "https://e.invalid",
+            "api_key": "env:SYNTH_EMB_KEY",
+        }
+        cfg = parse_config(minimal_config, vault=snapshot)
+        assert cfg.providers["p"].api_key == "sec:PROVIDER_KEY"
+        values = set(iter_secret_values(cfg, vault=snapshot))
+        assert {"sk-from-snapshot", "synthetic-embedding-key"} <= values
+        assert "sec:PROVIDER_KEY" not in values
+        assert "env:SYNTH_EMB_KEY" not in values

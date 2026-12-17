@@ -103,8 +103,40 @@ def _loop(wire, *, caplog, **ctx):
     return result, calls
 
 
+_STRUCTURED: list[list[dict]] = []
+
+
+@pytest.fixture(autouse=True)
+def _structured_records():
+    """Capture structured (structlog) records: the compaction failure is one (D8)."""
+    import structlog
+
+    with structlog.testing.capture_logs() as captured:
+        _STRUCTURED.append(captured)
+        try:
+            yield
+        finally:
+            _STRUCTURED.remove(captured)
+
+
 def _failure_records(caplog):
-    return [r for r in caplog.records if "Automatic compaction failed" in r.getMessage()]
+    """Return the current test's structured compaction-failure records.
+
+    Each item exposes ``levelno`` and ``args = (reason,)`` like the former
+    stdlib record, plus the structured ``fields``.
+    """
+    import types
+
+    del caplog
+    return [
+        types.SimpleNamespace(
+            levelno=logging.getLevelName(r["log_level"].upper()),
+            args=(r.get("reason"),),
+            fields=r,
+        )
+        for r in _STRUCTURED[-1]
+        if "Automatic compaction failed" in r.get("event", "")
+    ]
 
 
 def _assert_only_client_request_failures(caplog, summary_requests):
@@ -121,6 +153,9 @@ def _assert_only_client_request_failures(caplog, summary_requests):
 
 
 def _assert_content_free(caplog):
+    for fields in (r.fields for r in _failure_records(caplog)):
+        for canary in (CANARY_HISTORY, CANARY_BODY, CANARY_KEY, "alpha beta", "earlier steps"):
+            assert canary not in repr(fields), (canary, fields)
     for record in caplog.records:
         blob = repr(record.__dict__) + record.getMessage()
         for canary in (CANARY_HISTORY, CANARY_BODY, CANARY_KEY, "alpha beta", "earlier steps"):

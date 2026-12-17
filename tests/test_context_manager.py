@@ -745,3 +745,102 @@ def test_cancellation_propagates_through_compaction():
             messages, "s", client, threshold=200,
             input_tokens=10_000, summarize=summarize,
         )
+
+
+# ---------------------------------------------------------------------------
+# improve-log-quality 8.3 — compaction failure cause and once-per-run warning
+# ---------------------------------------------------------------------------
+
+def _prepare_ctx():
+    """Minimal context for ``react_loop._prepare_request`` (compaction only)."""
+    ctx = MagicMock()
+    ctx.compaction_threshold_tokens = 10
+    ctx.cancel_event = threading.Event()
+    return ctx
+
+
+def _loop_state():
+    from react_loop import _LoopState
+
+    return _LoopState(messages=[_msg("user", "goal"), _msg("assistant", "a")],
+                      goal_idx=0, max_steps=10)
+
+
+class TestThresholdWarningHook:
+    def test_hook_replaces_the_module_warning(self, caplog):
+        msgs = [_msg("user", "goal")] + [_msg("assistant", "x" * 4000) for _ in range(6)]
+        llm = MagicMock()
+        llm.chat.return_value = "summary"
+        calls: list[tuple[int, int]] = []
+
+        maybe_compact(msgs, "system", llm, threshold=10,
+                      threshold_warning=lambda total, limit: calls.append((total, limit)))
+
+        assert len(calls) == 1 and calls[0][1] == 10
+        assert not [r for r in caplog.records if "exceeds threshold" in r.getMessage()]
+
+
+class TestCompactionLoggingPerRun:
+    def test_threshold_warning_is_emitted_at_most_once_per_run(self, monkeypatch, caplog):
+        import logging
+
+        import react_loop
+
+        def _fake_compact(messages, system, llm, **kwargs):
+            kwargs["threshold_warning"](500, kwargs["threshold"])
+            return messages, kwargs["goal_idx"]
+
+        monkeypatch.setattr(react_loop, "maybe_compact", _fake_compact)
+        ctx, state = _prepare_ctx(), _loop_state()
+
+        with caplog.at_level(logging.WARNING):
+            for _ in range(10):  # ten over-threshold steps of one run
+                react_loop._prepare_request(ctx, state, "system", 0)
+
+        warnings = [r for r in caplog.records if "exceeds threshold" in r.getMessage()]
+        assert len(warnings) == 1
+        assert warnings[0].levelno == logging.WARNING
+
+    def test_failed_summary_logs_error_type_and_message(self, monkeypatch):
+        import structlog
+
+        import react_loop
+        from context_manager import CompactionFailedError
+        from providers._errors import LLMError
+
+        def _failing(messages, system, llm, **kwargs):
+            try:
+                raise LLMError("summary request was rejected")
+            except LLMError as exc:
+                raise CompactionFailedError("summary_failed", type(exc).__name__) from exc
+
+        monkeypatch.setattr(react_loop, "maybe_compact", _failing)
+        ctx, state = _prepare_ctx(), _loop_state()
+
+        with structlog.testing.capture_logs() as captured:
+            react_loop._prepare_request(ctx, state, "system", 0)
+
+        (warning,) = [r for r in captured if "Automatic compaction failed" in r.get("event", "")]
+        assert warning["log_level"] == "warning"
+        assert warning["error_type"] == "LLMError"
+        assert warning["err"] == "summary request was rejected"
+        assert warning["reason"] == "summary_failed"
+        assert state.auto_compaction_disabled is True
+
+    def test_empty_summary_logs_reason_as_error_type(self, monkeypatch):
+        import structlog
+
+        import react_loop
+        from context_manager import CompactionFailedError
+
+        def _empty(messages, system, llm, **kwargs):
+            raise CompactionFailedError("empty_summary")
+
+        monkeypatch.setattr(react_loop, "maybe_compact", _empty)
+
+        with structlog.testing.capture_logs() as captured:
+            react_loop._prepare_request(_prepare_ctx(), _loop_state(), "system", 0)
+
+        (warning,) = [r for r in captured if "Automatic compaction failed" in r.get("event", "")]
+        assert warning["error_type"] == "empty_summary"
+        assert warning["err"]

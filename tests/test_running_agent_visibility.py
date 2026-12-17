@@ -621,12 +621,16 @@ class TestDiagnosticRunnerOwnership:
 
         assert runner.close_count == 1
 
-    def test_close_failure_is_logged_and_contained(self, caplog):
+    def test_close_failure_is_logged_and_contained(self):
+        from structlog.testing import capture_logs
+
         runner = _CloseFailRunner(label="diagnose-a", run_impl=lambda r, t: "ok")
 
-        with caplog.at_level("ERROR", logger="execution_plan"):
+        with capture_logs() as logs:
             assert self._diagnose(runner) == "ok"
-        assert "'close' failed" in caplog.text
+        failed = [r for r in logs if r.get("event") == "Plan cleanup stage failed"]
+        assert [r["stage"] for r in failed] == ["close"]
+        assert failed[0]["log_level"] == "error"
         assert runner.close_count == 1
         assert get_registry().get(runner.agent_id) is None
 
@@ -880,7 +884,9 @@ class TestPlanStepCleanupIndependence:
 
         assert runner.close_count == 1
 
-    def test_cancelled_during_creation_close_failure_is_logged_once(self, caplog):
+    def test_cancelled_during_creation_close_failure_is_logged_once(self):
+        from structlog.testing import capture_logs
+
         runner = _CloseFailRunner(label="plan-a")
         executor = PlanExecutor(max_concurrent=1)
         cancel_event = threading.Event()
@@ -889,7 +895,7 @@ class TestPlanStepCleanupIndependence:
             cancel_event.set()
             return runner
 
-        with caplog.at_level("ERROR", logger="execution_plan"):
+        with capture_logs() as logs:
             result = executor._execute_step_with_recovery(
                 PlanStep(id="a", tool="shell", args={}),
                 _minimal_ctx(),
@@ -899,7 +905,8 @@ class TestPlanStepCleanupIndependence:
 
         assert result["success"] is False
         assert runner.close_count == 1
-        assert "close" in caplog.text and "failed" in caplog.text
+        failed = [r for r in logs if r.get("event") == "Plan cleanup stage failed"]
+        assert [r["stage"] for r in failed] == ["close"]
 
     def test_cleanup_cancellation_does_not_replace_outcome_error(self, monkeypatch):
         runner = _CloseFailRunner(label="plan-a")

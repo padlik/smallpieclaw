@@ -24,6 +24,7 @@ import structlog
 
 import agent_logging as al
 import sqlite_log
+from secret_masking import SecretRegistry
 from xdg import xdg_paths
 
 
@@ -121,7 +122,7 @@ class TestProcessorChain:
         assert {"ts", "level", "logger", "msg"} <= set(obj)
         assert obj["trace"] == "r-1" and obj["agent"] == "sa-9"
         assert obj["event_type"] == "TOOL_END"
-        assert obj["tool"] == "shell" and obj["exit"] == 0 and obj["dur_ms"] == 3
+        assert obj["tool"] == "shell" and obj["exit_code"] == 0 and obj["dur_ms"] == 3
 
         prose = _read(log_file)
         assert "[sa-9 r-1]" in prose  # prose prefix reproduced from structured fields
@@ -178,7 +179,7 @@ class TestProcessorChain:
         assert secret not in json.dumps(detail)
 
     def test_tuple_shape_preserved_during_redaction(self):
-        redact = al._make_redactor(frozenset({"NESTEDSECRET"}))
+        redact = al.redact_free_text(SecretRegistry({"NESTEDSECRET"}))
 
         redacted = redact(
             None,
@@ -192,14 +193,14 @@ class TestProcessorChain:
         )
 
     def test_dict_key_secret_redacted(self):
-        redact = al._make_redactor(frozenset({"KEYSECRET1"}))
+        redact = al.redact_free_text(SecretRegistry({"KEYSECRET1"}))
 
         redacted = redact(None, "info", {"request": {"KEYSECRET1": "v"}})
 
         assert redacted["request"] == {"***REDACTED***": "v"}
 
     def test_unicode_escaped_spelling_redacted_at_ingestion(self):
-        redact = al._make_redactor(frozenset({"KEYSECRET1"}))
+        redact = al.redact_free_text(SecretRegistry({"KEYSECRET1"}))
 
         redacted = redact(None, "info", {"msg": '"\\u004bEYSECRET1"'})
 
@@ -207,21 +208,21 @@ class TestProcessorChain:
 
     def test_python_repr_of_credential_redacted_at_ingestion(self):
         secret = "abc'def\"ghi"
-        redact = al._make_redactor(frozenset({secret}))
+        redact = al.redact_free_text(SecretRegistry({secret}))
 
         redacted = redact(None, "info", {"msg": repr({"token": secret})})
 
         assert redacted["msg"] == "***REDACTED***"
 
     def test_python_hex_escape_redacted_at_ingestion(self):
-        redact = al._make_redactor(frozenset({'ab12"ba21'}))
+        redact = al.redact_free_text(SecretRegistry({'ab12"ba21'}))
 
         redacted = redact(None, "info", {"msg": r"token=ab12\x22ba21"})
 
         assert redacted["msg"] == "***REDACTED***"
 
     def test_url_percent_escape_redacted_at_ingestion(self):
-        redact = al._make_redactor(frozenset({'ab12"ba21'}))
+        redact = al.redact_free_text(SecretRegistry({'ab12"ba21'}))
 
         redacted = redact(None, "info", {"msg": "token=ab12%22ba21"})
 
@@ -229,7 +230,7 @@ class TestProcessorChain:
 
     @pytest.mark.parametrize("terminator", ["\r\n", "\r"])
     def test_cr_line_continuation_redacted_at_ingestion(self, terminator):
-        redact = al._make_redactor(frozenset({"ab12ba21"}))
+        redact = al.redact_free_text(SecretRegistry({"ab12ba21"}))
 
         redacted = redact(
             None, "info", {"msg": "{'token': 'ab12" + "\\" + terminator + "ba21'}"}
@@ -239,14 +240,14 @@ class TestProcessorChain:
 
     def test_latin1_percent_escape_redacted_at_ingestion(self):
         secret = "p\u00c3\u00a9ssword"
-        redact = al._make_redactor(frozenset({secret}))
+        redact = al.redact_free_text(SecretRegistry({secret}))
 
         redacted = redact(None, "info", {"msg": "token=p%C3%A9ssword"})
 
         assert redacted["msg"] == "***REDACTED***"
 
     def test_malformed_named_escape_does_not_break_ingestion_redaction(self):
-        redact = al._make_redactor(frozenset({"KEYSECRET1"}))
+        redact = al.redact_free_text(SecretRegistry({"KEYSECRET1"}))
 
         redacted = redact(
             None,
@@ -259,7 +260,7 @@ class TestProcessorChain:
 
     def test_independent_percent_run_readings_redacted_at_ingestion(self):
         secret = "prefix\u00e9-\u00c3\u00a9suffix"
-        redact = al._make_redactor(frozenset({secret}))
+        redact = al.redact_free_text(SecretRegistry({secret}))
 
         redacted = redact(None, "info", {"msg": "token=prefix%C3%A9-%C3%A9suffix"})
 
@@ -275,7 +276,7 @@ class TestProcessorChain:
         ],
     )
     def test_replacement_reading_of_invalid_utf8_percent_redacted_at_ingestion(self, secret, msg):
-        redact = al._make_redactor(frozenset({secret}))
+        redact = al.redact_free_text(SecretRegistry({secret}))
 
         redacted = redact(None, "info", {"msg": msg})
 
@@ -338,7 +339,7 @@ class TestLogEventTaxonomy:
         obj = _last_row(db_path)
         assert obj["event_type"] == "TOOL_FAILED"
         assert obj["level"] == "error"
-        assert obj["tool"] == "git" and obj["exit"] == 1 and obj["dur_ms"] == 7
+        assert obj["tool"] == "git" and obj["exit_code"] == 1 and obj["dur_ms"] == 7
         assert obj["err"] == "nope"
 
 
@@ -463,7 +464,7 @@ class TestBuiltinExecutorLifecycle:
     def test_direct_error_emission_is_single_tool_failed(self, make_builtin_executor, monkeypatch):
         captured = self._capture_log_event(monkeypatch)
         ex = make_builtin_executor()
-        ex._emit_tool_lifecycle_error("shell", RuntimeError("boom"), 5)
+        ex._emit_tool_lifecycle_error("shell", {}, RuntimeError("boom"), 5)
         assert [event for event, _ in captured] == [al.LogEvent.TOOL_FAILED]
         assert all(event is not al.LogEvent.ERROR for event, _ in captured)
 
@@ -587,3 +588,332 @@ def test_ingestion_placeholder_is_protected_by_shared_core():
     text = f"x {al._REDACTION_PLACEHOLDER} REDACTED"
 
     assert redact_vault_secrets(text, ["REDACTED"]) == f"x {al._REDACTION_PLACEHOLDER} [REDACTED]"
+
+
+# ---------------------------------------------------------------------------
+# Task 2.1 — classify_failure / log_failure (design D6, D8)
+# ---------------------------------------------------------------------------
+
+
+class TestClassifyFailure:
+    def test_result_error_type_is_used(self):
+        info = al.classify_failure(
+            {"success": False, "error_type": "config_error", "error": "bad", "http_status": 400}
+        )
+        assert info == al.FailureInfo("config_error", 400, "bad")
+
+    def test_result_without_error_type_is_tool_error(self):
+        info = al.classify_failure({"success": False, "error": "it broke"})
+        assert info == al.FailureInfo("tool_error", None, "it broke")
+
+    def test_exception_snake_case_code_is_used(self):
+        class DiscoveryError(Exception):
+            code = "provider_request_failed"
+            http_status = 401
+
+        info = al.classify_failure(DiscoveryError("listing failed"))
+        assert info == al.FailureInfo("provider_request_failed", 401, "listing failed")
+
+    def test_http_exception_gives_class_name_and_response_status(self):
+        class HTTPStatusError(Exception):
+            def __init__(self) -> None:
+                super().__init__("Too Many Requests")
+                self.response = type("R", (), {"status_code": 429})()
+
+        info = al.classify_failure(HTTPStatusError())
+        assert info == al.FailureInfo("HTTPStatusError", 429, "Too Many Requests")
+
+    def test_plain_exception_gives_class_name_without_status(self):
+        assert al.classify_failure(ValueError("nope")) == al.FailureInfo("ValueError", None, "nope")
+
+    def test_non_snake_case_code_falls_back_to_class_name(self):
+        class Coded(Exception):
+            code = 42
+
+        assert al.classify_failure(Coded("x")).error_type == "Coded"
+
+
+class TestLogFailure:
+    def test_failure_fields_are_stored_as_event_keys(self, tmp_path):
+        db_path = al.setup_logging(str(tmp_path / "agent.log"))
+        failure = al.FailureInfo("provider_request_failed", 401, "listing failed")
+        al.log_failure("model_discovery", "Model discovery request failed", failure, provider="openai")
+        _flush()
+        obj = _last_row(db_path)
+        assert (obj["level"], obj["logger"], obj["msg"]) == (
+            "warning", "model_discovery", "Model discovery request failed",
+        )
+        assert (obj["error_type"], obj["http_status"], obj["provider"]) == (
+            "provider_request_failed", 401, "openai",
+        )
+
+    def test_failure_message_is_stored_as_err(self, tmp_path):
+        db_path = al.setup_logging(str(tmp_path / "agent.log"))
+        al.log_failure("scheduler", "Job registration failed", al.classify_failure(ValueError("bad cron")))
+        _flush()
+        assert _last_row(db_path)["err"] == "bad cron"
+
+    def test_message_is_withheld_when_contract_forbids(self, tmp_path):
+        db_path = al.setup_logging(str(tmp_path / "agent.log"))
+        al.log_failure(
+            "model_discovery", "Model discovery request failed",
+            al.FailureInfo("provider_request_failed", 401, "https://key@host"), with_message=False,
+        )
+        _flush()
+        assert "err" not in _last_row(db_path)
+
+
+# ---------------------------------------------------------------------------
+# Task 3.3 — boot identity and stdlib extra fields (design D3, D4)
+# ---------------------------------------------------------------------------
+
+
+def _all_rows(db_path: str) -> list[dict]:
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    try:
+        rows = conn.execute("SELECT * FROM events ORDER BY id").fetchall()
+    finally:
+        conn.close()
+    out = []
+    for row in rows:
+        obj = {k: v for k, v in dict(row).items() if v is not None}
+        obj.update(json.loads(obj.pop("extra")))
+        out.append(obj)
+    return out
+
+
+class TestBootIdentity:
+    def test_processor_order_puts_boot_fields_and_extra_before_rename(self):
+        chain = al._shared_processors(frozenset())
+        kinds = [getattr(p, "__name__", type(p).__name__) for p in chain]
+        assert kinds[:7] == [
+            "merge_contextvars", "add_boot_fields", "add_log_level", "add_logger_name",
+            "TimeStamper", "ExtraAdder", "EventRenamer",
+        ]
+
+    def test_main_thread_record_carries_boot_id_and_pid(self, tmp_path):
+        import os
+
+        db_path = al.setup_logging(str(tmp_path / "agent.log"))
+        logging.getLogger("t").info("hello")
+        _flush()
+        row = _last_row(db_path)
+        assert len(row["boot_id"]) == 32 and row["pid"] == os.getpid()
+
+    def test_unbound_worker_thread_record_carries_the_same_boot_id(self, tmp_path):
+        db_path = al.setup_logging(str(tmp_path / "agent.log"))
+        logging.getLogger("t").info("main")
+        worker = threading.Thread(target=lambda: logging.getLogger("t").info("worker"))
+        worker.start()
+        worker.join()
+        _flush()
+        main_row, worker_row = _all_rows(db_path)[-2:]
+        assert worker_row["msg"] == "worker"
+        assert (worker_row["boot_id"], worker_row["pid"]) == (main_row["boot_id"], main_row["pid"])
+
+    def test_record_outside_any_run_has_boot_id_without_run_identity(self, tmp_path):
+        db_path = al.setup_logging(str(tmp_path / "agent.log"))
+        logging.getLogger("t").warning("startup")
+        _flush()
+        row = _last_row(db_path)
+        assert "boot_id" in row and "pid" in row
+        assert not ({"trace", "agent", "prompt_id"} & row.keys())
+
+    def test_new_setup_logging_gives_a_new_boot_id(self, tmp_path):
+        db_path = al.setup_logging(str(tmp_path / "agent.log"))
+        logging.getLogger("t").info("first")
+        _flush()
+        first = _last_row(db_path)["boot_id"]
+        al.shutdown_log_store()
+        db_path = al.setup_logging(str(tmp_path / "agent.log"))
+        logging.getLogger("t").info("second")
+        _flush()
+        assert _last_row(db_path)["boot_id"] != first
+
+    def test_stdlib_extra_fields_reach_the_store_record(self, tmp_path):
+        db_path = al.setup_logging(str(tmp_path / "agent.log"))
+        logging.getLogger("t").warning("job skipped", extra={"job": "nightly", "error_type": "ValueError"})
+        _flush()
+        row = _last_row(db_path)
+        assert (row["job"], row["error_type"]) == ("nightly", "ValueError")
+
+    def test_prose_line_does_not_render_process_identity(self, tmp_path):
+        log_file = str(tmp_path / "agent.log")
+        al.setup_logging(log_file)
+        logging.getLogger("t").info("plain line")
+        _flush()
+        line = [ln for ln in _read(log_file).splitlines() if "plain line" in ln][-1]
+        assert line.endswith("t: plain line")
+
+
+# ---------------------------------------------------------------------------
+# Task 3.4 — free-text redaction from the SecretRegistry (design D2, D3)
+# ---------------------------------------------------------------------------
+
+_NEVER_MASKED = (
+    "ts", "level", "logger", "agent", "trace", "prompt_id", "event_type", "boot_id", "pid",
+    "call_id", "parent_call_id", "step", "tool", "server", "model", "provider", "error_type",
+    "outcome", "introspection", "dur_ms", "exit_code", "http_status", "tokens_in", "tokens_out",
+    "job", "job_run_id",
+)
+
+
+class TestRedactFreeText:
+    def test_free_text_fields_are_masked_including_nested_values(self):
+        from secret_masking import SecretRegistry
+
+        redact = al.redact_free_text(SecretRegistry(["S3CR3T-VALUE"]))
+        out = redact(None, "info", {
+            "msg": "x S3CR3T-VALUE", "err": "S3CR3T-VALUE", "goal": "S3CR3T-VALUE",
+            "custom": {"inner": ["S3CR3T-VALUE"]},
+        })
+        assert "S3CR3T-VALUE" not in repr(out)
+
+    def test_never_masked_keys_are_unchanged(self):
+        from secret_masking import SecretRegistry
+
+        redact = al.redact_free_text(SecretRegistry(["abcdef123456"]))
+        event = {key: "id-abcdef123456" for key in _NEVER_MASKED}
+        assert redact(None, "info", dict(event)) == event
+
+
+class TestRegistryRedactionInStore:
+    def _store(self, tmp_path, registry):
+        return al.setup_logging(str(tmp_path / "agent.log"), registry=registry)
+
+    def test_values_section_entry_is_not_masked(self, tmp_path):
+        from vault import VaultSnapshot
+
+        vault = VaultSnapshot.from_mapping({"values": {"JIRA_USER": "admin-user"}})
+        db_path = self._store(tmp_path, SecretRegistry.from_boot(vault))
+        logging.getLogger("t").info("login as admin-user")
+        _flush()
+        assert _last_row(db_path)["msg"] == "login as admin-user"
+
+    def test_declared_config_credential_from_env_is_masked(self, tmp_path, monkeypatch):
+        from config_schema import iter_secret_values, parse_config
+        from vault import VaultSnapshot
+
+        monkeypatch.setenv("OPENAI_KEY", "sk-live-123456")
+        cfg = parse_config({
+            "telegram": {"bot_token": "t", "allowed_user_ids": [1]},
+            "providers": {"openai": {"type": "openai", "api_key": "env:OPENAI_KEY"}},
+        })
+        registry = SecretRegistry.from_boot(
+            VaultSnapshot.empty(), config_values=iter_secret_values(cfg),
+        )
+        db_path = self._store(tmp_path, registry)
+        logging.getLogger("t").warning("call failed", extra={"err": "401 for sk-live-123456"})
+        _flush()
+        assert "sk-live-123456" not in _last_row(db_path)["err"]
+
+    def test_runtime_registered_token_is_masked(self, tmp_path):
+        registry = SecretRegistry()
+        db_path = self._store(tmp_path, registry)
+        registry.register_secret("ya29.token-value")
+        logging.getLogger("t").info("refreshed ya29.token-value")
+        _flush()
+        assert "ya29.token-value" not in _last_row(db_path)["msg"]
+
+    def test_mcp_header_value_is_masked(self, tmp_path):
+        from types import SimpleNamespace
+
+        from vault import VaultSnapshot
+
+        server = SimpleNamespace(env={}, headers={"Authorization": "Bearer abcdef123"})
+        db_path = self._store(tmp_path, SecretRegistry.from_boot(VaultSnapshot.empty(), mcp_servers=[server]))
+        logging.getLogger("t").info("sent Bearer abcdef123")
+        _flush()
+        assert "abcdef123" not in _last_row(db_path)["msg"]
+
+    def test_four_char_secret_is_not_masked_in_log_records(self, tmp_path):
+        from vault import VaultSnapshot
+
+        vault = VaultSnapshot.from_mapping({"secrets": {"PIN": "1234"}})
+        db_path = self._store(tmp_path, SecretRegistry.from_boot(vault))
+        logging.getLogger("t").info("pin=1234")
+        _flush()
+        assert _last_row(db_path)["msg"] == "pin=1234"
+
+
+# ---------------------------------------------------------------------------
+# Task 3.5 — free-text caps after masking (design D3)
+# ---------------------------------------------------------------------------
+
+
+class TestCapFreeText:
+    @pytest.mark.parametrize("key", ["msg", "args", "goal"])
+    def test_short_text_fields_are_capped_at_8000(self, key):
+        out = al.cap_free_text(None, "info", {key: "a" * 8010})
+        assert out[key] == "a" * 8000 + "…[+10 chars]"
+
+    def test_err_is_capped_at_65536(self):
+        out = al.cap_free_text(None, "info", {"err": "e" * 100_000})
+        assert out["err"] == "e" * 65_536 + "…[+34464 chars]"
+
+    def test_normal_stack_trace_is_kept_whole(self):
+        trace = "Traceback line\n" * 800
+        assert al.cap_free_text(None, "info", {"err": trace[:12_000]})["err"] == trace[:12_000]
+
+    def test_cap_runs_after_redaction_in_the_chain(self):
+        kinds = [getattr(p, "__name__", type(p).__name__) for p in al._shared_processors(frozenset())]
+        assert kinds[kinds.index("redact") + 1] == "cap_free_text"
+
+    def test_argument_summary_masks_before_the_per_value_cut(self):
+        from tool_formatting import masked_args_repr
+
+        secret = "QZXsecretvalue123456"  # 20 chars at positions 55-75
+        command = "x" * 55 + secret + "y" * 5
+        summary = masked_args_repr("shell", {"command": command}, (secret,))
+        assert al._REDACTION_PLACEHOLDER[:3] in summary
+        assert "QZX" not in summary
+
+
+class TestLogEventMembership:
+    """improve-log-quality 7.1: closed 13-member vocabulary; ERROR is reserved."""
+
+    def test_exactly_thirteen_members(self):
+        assert [event.value for event in al.LogEvent] == [
+            "TOOL_START", "TOOL_END", "TOOL_FAILED",
+            "LLM_CALL", "LLM_END", "LLM_FAILED",
+            "STEP_BEGIN", "STEP_END", "RUN_BEGIN", "RUN_END",
+            "BOOT_BEGIN", "BOOT_END", "ERROR",
+        ]
+
+    def test_error_member_has_no_production_emitter(self):
+        from pathlib import Path
+
+        root = Path(al.__file__).resolve().parent
+        skip = {"tests", ".venv", "venv", "openspec", ".git"}
+        emitters = [
+            str(path.relative_to(root))
+            for path in root.rglob("*.py")
+            if not skip & set(path.relative_to(root).parts)
+            and "LogEvent.ERROR" in path.read_text(encoding="utf-8")
+        ]
+        assert emitters == []
+
+    def test_log_query_descriptor_lists_every_member(self):
+        from builtin_tools.descriptors import BUILTIN_TOOLS
+
+        text = BUILTIN_TOOLS["log_query"].description
+        assert all(event.value in text for event in al.LogEvent)
+
+
+class TestThirdPartyNoise:
+    """Task 10.1 (D9): httpcore and mcp.client INFO is not stored; warnings still are."""
+
+    @pytest.mark.parametrize("name", ["httpcore", "mcp.client", "mcp.client.streamable_http"])
+    def test_info_dropped_warning_kept(self, tmp_path, name):
+        db_path = al.setup_logging(str(tmp_path / "agent.log"))
+        noisy = logging.getLogger(name)
+        noisy.info("synthetic third-party info")
+        noisy.warning("synthetic third-party warning")
+        _flush()
+        conn = sqlite3.connect(db_path)
+        try:
+            msgs = [r[0] for r in conn.execute("SELECT msg FROM events WHERE logger = ?", (name,))]
+        finally:
+            conn.close()
+        assert msgs == ["synthetic third-party warning"]

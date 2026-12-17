@@ -251,3 +251,144 @@
    - `vault_file=` adapter (1.2).
  - **Order:** dependencies are sound: snapshot → classification → registry/redactor → `secret_get` → schema → correlation → lifecycle → first fixes → sweep → noise/introspection → digest → docs → verification.
  - **Coverage and scope:** every scenario in the nine delta specs now maps to a task with a concrete test, and no scope beyond D1-D12 / ADR-0055..0058 was found.
+
+## Apply-time amendment — 2026-12-16 (pending review)
+ - **startup-warning-digest:** the scenario "Telegram disabled" was replaced by "Startup ends before Telegram post-initialisation", and the requirement's completion rule was reworded to match. Rationale: there is no Telegram-disabled mode (`[telegram] bot_token` is required and `main._run` always runs `TelegramInterface`), so the scenario could not be implemented or tested. The only case where post-init never ends startup is an early stop or failure. Approved by the user before implementation; design D11, task 11.3 and the proposal were updated to match. This amendment has not had a spec review round.
+
+## Apply-time amendment — 2026-12-16 13.2 strict-warning repair (pending review)
+Purpose: clear the 17 `openspec validate --strict` warnings (requirement text over 500 characters) without changing meaning. Sentences were moved verbatim into new ADDED requirements unless marked *reworded*. Every base scenario stays in its MODIFIED block. Only scenarios that are new in this change were moved; a scenario marked *dup* is a copy of a base scenario that still stays in place.
+
+**Split map (original requirement → new requirement: content moved)**
+- **log-error-cause-capture**
+  - → "Failure cause fields are derived in a fixed order": sentences 2–3 and 5 scenarios.
+- **provider-model-catalog**
+  - → "Discovery failure codes are enumerated": the code list, *reworded* as "The specific discovery failure code MUST be one of …", plus the Timeout scenario.
+  - → "Discovery failure warnings carry HTTP facts without payloads": the http_status and no-payload sentences, plus the Auth scenario.
+- **runtime-log-introspection**
+  - → "Introspection records never contain search terms": *reworded* subject from "Their lifecycle records" to "The lifecycle records of `log_query` and `log_detail`".
+- **startup-warning-digest**
+  - → "Startup collection has a fixed window".
+  - → "Startup digest text is grouped and bounded".
+  - → "Startup digest delivery failures are isolated".
+- **secure-secret-resolution**
+  - → "Vault is read once into an immutable snapshot": Rule sentence 2.
+  - → "Legacy flat vault is accepted as secrets".
+  - → "Invalid vault layouts stop startup": *reworded* as "Any layout other than `[secrets]`/`[values]` tables of string values or the legacy flat format MUST stop startup…".
+- **vault-config-resolution**
+  - → "Later credential resolution uses the startup snapshot": *reworded* as "…MUST use the startup vault snapshot used for `sec:` resolution…".
+- **vault-runtime-lookup**
+  - → "Plain values are returned without confirmation": *reworded* opening "For `secret_get`, a key held in `[values]` …", plus the full Rule line.
+  - → "Retrieved vault values are never logged": *reworded* subject "The value returned by `secret_get` MUST NOT …".
+- **sqlite-log-store**, "SQLite WAL store as the structured log sink": the single column sentence was split into two.
+  - → "Records map to wide columns": the column list, the `exit`→`exit_code` sentence, and scenarios "Tool failure fields land in columns" and "Legacy exit key is stored as exit_code".
+  - → "Remaining fields are kept in extra and search_text": *reworded* as "All remaining operational fields (…) MUST be stored in an `extra` JSON column, and each row MUST carry a `search_text` column …". Also takes Rule sentence 1 and *dup* "A structured record is stored as a row".
+  - → "Typed columns hold only typed values": the integer and introspection sentences, plus "Non-integer measure stays in extra".
+- **structured-event-logging**, "Structured run identity on every record"
+  - → "Every record carries process identity": the process sentence and its Rule sentence, plus both worker-thread and restart scenarios.
+  - → "Prompt id is bound at run start": *reworded* the Rule statement into "MUST be bound … and MUST be inherited …", plus *dup* "Sub-agent logs inherit the parent prompt id".
+- **structured-event-logging**, "Closed event taxonomy at hot call sites"
+  - → "Each lifecycle moment is recorded once": sentence 2, the LLM_END sentence and the duplicate-prose Rule sentence, plus "LLM success is recorded exactly once".
+  - → "Unexpected tool exceptions close their span once": *dup* of the unexpected-exception scenario.
+  - → "Event vocabulary has thirteen members": *reworded* "stays closed" as "MUST stay closed", plus the ERROR-reserved and STEP DEBUG sentences and *dup* "Event vocabulary is closed and discoverable".
+- **structured-event-logging**, "Secret redaction in logs"
+  - → "Masking set covers every secret source", with its 4 scenarios.
+  - The free-text/generated-field sentence was split and *reworded*:
+    - → "Masking applies to free-text fields before truncation": "…any other string field that is not a generated field", plus the truncation sentence.
+    - → "Generated log fields are never masked": "Masking MUST NOT alter the generated fields …", same list.
+  - → "Short secrets are masked only outside log records": *reworded* the six-character sentence and the Rule's per-consumer sentence into one MUST sentence with the same thresholds.
+  - → "Credential configuration fields are declared".
+- **structured-event-logging**, ADDED "Calls, steps and child runs are correlated", retitled "Calls are correlated by call id"
+  - → "Records carry their step number".
+  - → "Child runs point at their launching call".
+  - → "Deferred calls close with their original identity".
+- **structured-event-logging**, "Startup is bracketed …"
+  - → "Startup end level reflects errors".
+  - The completion sentence now uses the approved 11.3 wording: "at the end of Telegram's post-initialisation, or on exit when startup stops or fails before it".
+- **structured-event-logging**, "Tool and LLM records are self-contained"
+  - → "Closing tool records carry duration and outcome".
+- **structured-event-logging**, "Routine and duplicate records are not stored"
+  - → "Noisy routine records are suppressed": the OAuth, compaction and logger-level sentences.
+
+**Flagged, not changed**
+- secure-secret-resolution scenario "Vault file is overridden by environment variable" has no implementation counterpart.
+- startup-warning-digest delivery requirement still says "and Telegram is enabled". Kept verbatim; it is always true.
+
+**REQ-01 (implementation)**
+- `main._run` now registers `finish_startup` and the error-flush callback on the root `ExitStack` right after `setup_logging`. Invalid `[security]` config and early failures therefore store BOOT_END and flush the store.
+- The flush now also drains on non-zero `SystemExit`, and still never drains on `GraphMemoryStopError`/`DrainUnconfirmedError`.
+
+No spec review round yet.
+
+## Apply-time amendment — 2026-12-17 `SPC_VAULT_FILE` retirement (pending review)
+Approved by the user ("retire that SPC_VAULT_FILE setting"). Not yet reviewed.
+
+**Audit evidence.** Exact search across tracked files, all of `*.py`/`*.md`/`*.toml`/`*.example`, for `SPC_VAULT`, `VAULT_FILE`, `vault_file`, `vault_path`, `file_vault`, plus `os.environ`/`getenv` in non-test code. The repository has no CodeGraph index.
+- **Runtime.** No code reads `SPC_VAULT_FILE`.
+  - `main.main()` loads the vault from `xdg_paths(agent_name).secrets_file` (`main.py:599`) and passes that path to `load_config`.
+  - `_run` uses `paths.secrets_file` (`main.py:672`, `main.py:739`).
+  - `backfill_graph_memory.py` uses `xdg.secrets_file`.
+  - The only environment inputs to the path are `XDG_*_HOME` (`xdg.py:76-79`).
+- **Not overrides.** `vault_file=`/`vault_path=` are internal parameters that callers fill with the XDG path.
+- **Config.** `file_vault` appears only in the removed-`[paths]`-keys list (`config_schema.py:1313`). `config.toml.example:154,249` already state that the path is not configurable.
+- **Already retired.** ADR-0019 decision 4 and the canonical spec `openspec/specs/agent-scoped-directories` ("Vault is always at the XDG state path", with an "is ignored" scenario) retired the variable in the xdg-directories change.
+- **Stale active claims.**
+  - The delta `specs/secure-secret-resolution/spec.md` scenario "Vault file is overridden by environment variable".
+  - The same scenario in canonical `openspec/specs/secure-secret-resolution/spec.md`. The canonical file was not edited; archiving this change syncs it.
+  - Archived changes (vault-secret-manager, file-access-zones, nsjail-directory-access, xdg-directories) are kept as historical evidence.
+
+**Disposition (spec).**
+- OpenSpec rejects a MODIFIED block that drops a base scenario. "File-backed vault storage" therefore moved to REMOVED, with Reason and Migration, and was replaced by ADDED "File-backed vault at the XDG state path".
+- The new requirement keeps the body sentence 1, the Feature/Rule lines and the three remaining scenarios verbatim.
+- Sentence 2 is *reworded*: "The default vault path is …" became "The vault path is always … ; no environment variable or config field overrides it."
+- It adds the scenario "Retired vault path environment variable is ignored".
+- `openspec validate improve-log-quality --type change --strict` → valid.
+
+**Disposition (tests).**
+- No code change was needed.
+- New regression: `tests/test_main.py::TestVaultSnapshotStartup::test_retired_vault_env_override_is_ignored`. It sets `SPC_VAULT_FILE` to a decoy vault and asserts:
+  - the decoy is never opened;
+  - the XDG vault is opened once;
+  - `HOST` comes from the XDG vault;
+  - `load_config` receives the XDG path.
+- A temporary mutant (`os.environ.get("SPC_VAULT_FILE") or …` at `main.py:599`) failed the new test on the decoy-open assertion. The mutant was reverted; `main.py` has no `SPC_VAULT` reference.
+
+**Flagged, not changed (out of scope).**
+- `README.md:892` still says "a relative `[paths] log_file` lands here; an absolute path overrides". This describes the sibling retired `log_file`/`SPC_LOG_DIR` override.
+- `README.md:980` heading "File storage defaults (override in `[paths]`)".
+
+## Review outcomes — 2026-12-17 (read-only reviewer, as reported by the coordinator)
+- **11.3 / REQ-01 — verified fixed.** BOOT_END is stored and flushed from `setup_logging` onward. This includes the invalid `[security]` config and failures before root resources exist. Unsafe drain failures keep the store.
+- **13.2 strict split — behaviour preserved.** The requirement splits and rewordings in the 2026-12-16 mapping change no normative meaning; base scenarios stay in their MODIFIED blocks.
+- **`SPC_VAULT_FILE` retirement — confirmed correct, no defect.** The REMOVED/ADDED replacement of "File-backed vault storage" and the regression test match the audit.
+- **CHANGE-01 — addressed:** the proposal now records the retirement under What Changes, under `secure-secret-resolution` in Modified Capabilities, and in Impact (operator-visible).
+- **LIFECYCLE-01 — addressed:** task 1.4 traces the regression test `tests/test_main.py::TestVaultSnapshotStartup::test_retired_vault_env_override_is_ignored` to the new scenario. 13.x checkboxes are untouched.
+
+## Apply-time amendment — 2026-12-17 REQ-01/REQ-02 handled-failure fields (pending review)
+Approved by the user: keep the class-free fixed-`error_type` paths and record them as narrow spec exceptions. Not yet reviewed.
+
+- **REQ-01.** `/models` refresh now logs one structured, class-only WARNING per stale provider through `model_registry.log_refresh_failures`, which `main._refresh_model_catalog` also uses (the private `main._log_catalog_refresh_failure` was removed). No duplicate: startup logs only first-start discovery; each `/models` refresh logs only its own report.
+- **REQ-02.** `error_type` added at `telegram_commands.py` (`cmd_effort` both branches; unexpected refresh exception → fixed `catalog_refresh_failed`), `telegram_callbacks.py` (effort ack, effort select, model select both branches), `mcp_client.py` OAuth timeout (`oauth_timeout`, `server`, `timeout_s`), `scheduler.py` spawn exception (`_log_spawn_exception`, fixed `launch_failed`, `job`), `builtin_tools/shell.py` nsjail setup failure (result `error_type`, `mode`, `exit_code`, `stderr`, `artifact`). Telegram class-only helpers add `cause` when `error_type` is a code.
+- **Spec.** `log-error-cause-capture`: new ADDED requirements "Class-free failure sites carry a fixed cause" (exempts exactly the two fixed-`error_type` sites from the derivation order and cause-class rule) and "Class-only records name the cause class"; existing requirement text unchanged. Design D8 records the exceptions.
+- **Tests.** `tests/test_handled_failure_fields_req02.py` (13 tests); `tests/test_builtin_executor.py::TestNsjailSetupFailureDiagnostics` warning tests moved from `caplog` to structlog `capture_logs`.
+
+**Review disposition — 2026-12-17 (reviewer, as reported by the coordinator).** Code, tests and design for REQ-01/REQ-02 confirmed. The remaining finding was spec-only and has been addressed in `specs/log-error-cause-capture/spec.md`: "Class-free failure sites carry a fixed cause" now states that it overrides "Failure cause fields are derived in a fixed order" and the withheld-message cause rule of "Handled failures that continue work are explained" for exactly the two approved sites (`launch_failed`, `catalog_refresh_failed`). Each of those two requirements gains a cross-reference scenario ("Class-free sites override the derivation order", "Class-free sites override the withheld-message cause rule"); scenarios were used because inline text exceeded the validator's 500-character requirement limit. The missing full stop after "the cause class" was fixed. No code changes. Strict validation: valid.
+
+## Review outcomes and spec cleanup — 2026-12-17 REQ-03/05/06 (pending independent spec review)
+**Runtime review (read-only reviewer, as reported by the coordinator): PASS** for REQ-03 (cancelled deferred TOOL_END carries `dur_ms` from deferral and `exit_code = -1`), REQ-05 (an unexpected ordinary LLM exception closes the span once with `err = "unexpected_error"` and is re-raised unchanged; racing cancellations and non-`Exception` interruptions are not recorded) and REQ-06 (`_post_init` awaits the startup notice flush up to 30 s without cancelling it before `finish_startup()`). Evidence: `tests/test_runtime_req03_05_06.py`; updated `tests/test_client_lifecycle.py` and `tests/test_startup_digest.py`.
+
+**Spec cleanup (user-authorized, spec-only; no runtime or test edits).**
+- `structured-event-logging`: TOOL_END requirement states the cancelled deferred call's `cancelled = true`, `exit_code = -1` and deferral-to-cancel `dur_ms`; new scenario "Cancelled call closes with its original id". New requirement "LLM failure records are fixed and racing cancellations are not failures" (completed request, fixed `err` category, re-raise unchanged, no `LLM_FAILED` for a racing non-cancellation failure or a non-`Exception` interruption) with scenarios for the unexpected adapter exception, a provider-raised cancellation (`err = "cancelled"`, verified against current code), and a 503 racing a cancel; "Each lifecycle moment is recorded once" gains the scenario "Interrupted LLM request gets no closing record". "Startup is bracketed by process lifecycle events" now references the single startup-completion definition instead of repeating it.
+- Misplaced scenario: "Start and end of a tool call share an id" moved from "Records carry their step number" to "Calls are correlated by call id"; the step requirement gains "Records inside a step carry its number" and "Records on an unbound thread may lack the step".
+- Dedup (ADDED copies only; baseline scenarios in MODIFIED blocks kept): ADDED "Prompt id is bound at run start", "Unexpected tool exceptions close their span once" and "Event vocabulary has thirteen members" now carry distinct focused scenarios ("Run start binds the prompt id", "Unexpected MCP tool exception closes its span once", "Enumeration holds exactly the thirteen members").
+- `startup-warning-digest`: "Startup collection has a fixed window" is the single definition (bot commands registered and notice flush finished or 30 s passed, flush never cancelled, later records — including from a still-running flush — not counted; early-exit case unchanged) with scenarios "Startup notice delivery warning is counted" and "A stuck notice flush does not hold startup". Collection scope is records reaching the root logger (verified: `StartupCollector` is a root handler; the graph-memory component logger and `sqlite_log_writer` set `propagate = False`), with scenario "Isolated component records are not collected". Digest lines always carry `×count`, `×1` for a singleton (verified in `telegram_formatter.format_startup_digest`).
+- Design D11 (diagram, window, collector scope, digest text), the D-table rows TOOL_END/LLM_FAILED and task 11.3 were aligned. Task checkboxes unchanged.
+- Observation, not changed: a provider-raised `LLMCancelledError` is still recorded as ERROR `LLM_FAILED` with `err = "cancelled"`; the spec now states this actual behaviour.
+- `openspec validate improve-log-quality --type change --strict` → valid.
+
+## Spec review findings B1/B2 — 2026-12-17 (pending re-review)
+Reviewer (read-only, as reported by the coordinator) confirmed runtime PASS and the existing cancellation behaviour; findings were spec-only.
+- **B1 (LLM closure wording).** The single LLM requirement was split and retitled: "LLM failure records carry a fixed category" (completion = reply or an `Exception` from the provider call; fixed non-sensitive `err`, `cancelled` at ERROR for a client/provider cancellation error; unclassified `Exception` → `unexpected_error`, same object propagates; a `BaseException` that is not an `Exception` gets no closing record and propagates unchanged) and "LLM failures racing a cancellation are not recorded" (classified failure converted to the cancellation error; unclassified exception propagates as the same object; no `LLM_FAILED` in either case). Same-object re-raise is limited to those cases. Scenarios: unexpected adapter exception, client/provider cancellation by category, classified race converted, unexpected race unchanged. Cross-reference in "Interrupted LLM request gets no closing record" updated to the new title. Baseline scenario "LLM failure is recorded exactly once" now says "a fixed, non-sensitive `err` category" instead of "error". Design D-table LLM_FAILED row aligned.
+- **B2 (startup window).** The definition now says bot-command registration was *attempted* (success or failure) and the notice flush has *ended, normally or with an error*, or 30 s passed; D11 window text aligned.
+- **Test docstring only.** `tests/test_cancellation_logging_6_7_prereq.py` module docstring no longer claims a client-owned cancellation is never an `LLM_FAILED`; it scopes the rule to failures racing a cancellation and notes the recorded `err = "cancelled"` path. No assertions changed.
+- **Coverage test (no runtime change).** `tests/test_startup_digest.py::test_startup_notice_flush_warning_is_counted` — a WARNING logged by the awaited flush is counted in the stored BOOT_END.
+- Evidence: `openspec validate improve-log-quality --type change --strict` → valid; `pytest tests/test_startup_digest.py tests/test_cancellation_logging_6_7_prereq.py tests/test_runtime_req03_05_06.py` → 83 passed; ruff, vulture, `git diff --check` clean.

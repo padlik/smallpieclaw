@@ -10,6 +10,7 @@ import logging
 import os
 from typing import TYPE_CHECKING
 
+import agent_logging
 from telegram import CallbackQuery, Update
 from telegram.error import TelegramError
 from telegram.constants import ParseMode
@@ -33,12 +34,33 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def _log_ui_failure(
+    msg: str, exc: BaseException, *, level: int = logging.DEBUG, **fields: object
+) -> None:
+    """Record a handled Telegram UI failure with ``error_type``/``err`` as fields (design D8)."""
+    agent_logging.log_failure(
+        __name__, msg, agent_logging.classify_failure(exc), level=level, **fields
+    )
+
+
+def _log_class_only(msg: str, exc: BaseException) -> None:
+    """Record a handled failure by ``error_type`` only, never its message (design D8).
+
+    Used where the handler's contract forbids echoing or logging error detail.
+    When ``error_type`` is a code, the exception class is added as ``cause``.
+    """
+    failure = agent_logging.classify_failure(exc, with_message=False)
+    cause = type(exc).__name__
+    fields = {"cause": cause} if failure.error_type != cause else {}
+    agent_logging.log_failure(__name__, msg, failure, with_message=False, **fields)
+
+
 async def _ack_query(query) -> None:
     """Best-effort button-press acknowledgment (Telegram requires within ~10 s)."""
     try:
         await query.answer()
     except Exception as exc:
-        logger.warning("query.answer() failed: %s", exc)
+        _log_ui_failure("Callback query answer failed", exc, level=logging.WARNING)
 
 
 def _require_cb_auth(fn):
@@ -54,8 +76,8 @@ def _require_cb_auth(fn):
         if caller_id is None or not iface._is_authorized(caller_id):
             try:
                 await query.answer("⛔ Not authorized.", show_alert=True)
-            except Exception:
-                pass
+            except Exception as exc:  # noqa: BLE001 - best-effort Telegram UI call
+                _log_ui_failure("Callback authorization answer failed", exc)
             return
         return await fn(iface, update, ctx)
 
@@ -104,9 +126,12 @@ async def cb_confirm(iface: "TelegramInterface", update: Update, ctx: ContextTyp
             for approved_path in zone_paths:
                 ledger.add(tool_name, os.path.dirname(approved_path), lifetime, scope_owner=None)
         except Exception as exc:
-            logger.warning(
-                "cb_confirm: grant bookkeeping failed for token=%s: %s",
-                token[:8], exc, exc_info=True,
+            _log_ui_failure(
+                "Confirmation grant bookkeeping failed",
+                exc,
+                level=logging.WARNING,
+                token=token[:8],
+                exc_info=True,
             )
 
     # Resume the agent FIRST — before any Telegram API calls that might fail
@@ -132,7 +157,7 @@ async def cb_confirm(iface: "TelegramInterface", update: Update, ctx: ContextTyp
             parse_mode=ParseMode.HTML,
         )
     except Exception as exc:
-        logger.debug("Could not edit confirmation message: %s", exc)
+        _log_ui_failure("Confirmation message edit failed", exc)
 
 
 _LLM_RETRY_EXPIRED_TEXT = (
@@ -154,7 +179,7 @@ async def cb_llm_retry(iface: "TelegramInterface", update: Update, ctx: ContextT
     try:
         await query.edit_message_text(_LLM_RETRY_EXPIRED_TEXT)
     except Exception as exc:
-        logger.debug("Could not edit expired LLM error message: %s", exc)
+        _log_ui_failure("Expired LLM button edit failed", exc)
 
 
 @_require_cb_auth
@@ -168,8 +193,8 @@ async def cb_model_switch(iface: "TelegramInterface", update: Update, ctx: Conte
     await _ack_query(query)
     try:
         await query.edit_message_text(_MODELS_REOPEN_TEXT)
-    except Exception:
-        pass
+    except Exception as exc:  # noqa: BLE001 - best-effort Telegram UI call
+        _log_ui_failure("Stale model button edit failed", exc)
 
 
 _EFFORT_REOPEN_TEXT = "⌛ This selection is no longer valid. Send /effort to see current choices."
@@ -180,8 +205,8 @@ async def _ack_effort_query(query: CallbackQuery) -> None:
     """Acknowledge an effort button press; a Telegram failure is logged by fixed label only."""
     try:
         await query.answer()
-    except TelegramError:
-        logger.warning("effort selection acknowledgement failed")
+    except TelegramError as exc:
+        _log_class_only("effort selection acknowledgement failed", exc)
 
 
 @_require_cb_auth
@@ -220,8 +245,8 @@ async def cb_effort_select(iface: "TelegramInterface", update: Update, ctx: Cont
         except ModelRegistryError as exc:
             if exc.code == "persistence_failed":
                 text = _EFFORT_SAVE_FAILED
-        except Exception:  # contain any ordinary registry failure; the outcome is unknown
-            logger.warning("effort selection failed unexpectedly")
+        except Exception as exc:  # contain any ordinary registry failure; the outcome is unknown
+            _log_class_only("effort selection failed unexpectedly", exc)
             text = _EFFORT_UNKNOWN_TEXT
         else:
             text = render_effort_saved(issuance.selector, issuance.choice, recovered=result.status == "recovered")
@@ -258,7 +283,8 @@ async def cb_models_refresh(iface: "TelegramInterface", update: Update, ctx: Con
                 return
             try:
                 await query.edit_message_text("❌ Model catalog not available.")
-            except Exception:
+            except Exception as exc:
+                _log_ui_failure("Models catalog unavailable edit failed", exc)
                 return
             gate.applied(ticket)
         return
@@ -275,7 +301,7 @@ async def cb_models_refresh(iface: "TelegramInterface", update: Update, ctx: Con
         try:
             await query.edit_message_text(result.text, parse_mode=ParseMode.HTML, reply_markup=keyboard)
         except Exception as exc:
-            logger.debug("Could not edit models catalog message: %s", exc)
+            _log_ui_failure("Models catalog message edit failed", exc)
             return
         gate.applied(ticket)
         message_id = _callback_message_id(update)
@@ -322,7 +348,7 @@ async def cb_models_nav(iface: "TelegramInterface", update: Update, ctx: Context
         try:
             await query.edit_message_text(result.text, parse_mode=ParseMode.HTML, reply_markup=keyboard)
         except Exception as exc:
-            logger.debug("Could not edit models catalog page: %s", exc)
+            _log_ui_failure("Models catalog page edit failed", exc)
 
 
 async def _reject_models_nav(query: CallbackQuery) -> None:
@@ -330,7 +356,7 @@ async def _reject_models_nav(query: CallbackQuery) -> None:
     try:
         await query.answer(_MODELS_NAV_REOPEN_TEXT, show_alert=True)
     except Exception as exc:
-        logger.warning("query.answer() failed: %s", exc)
+        _log_ui_failure("Models navigation reject answer failed", exc, level=logging.WARNING)
 
 
 def _callback_message_id(update: Update) -> int | None:
@@ -406,10 +432,10 @@ async def cb_model_select(iface: "TelegramInterface", update: Update, ctx: Conte
             elif exc.code in ("malformed_selector", "unknown_connection", "model_not_found", "connection_changed"):
                 text = _MODELS_REOPEN_TEXT
             else:
-                logger.warning("model selection was rejected by the registry")
+                _log_class_only("model selection was rejected by the registry", exc)
                 text = _MODELS_SELECT_FAILED_TEXT
-        except Exception:
-            logger.warning("model selection raised an unexpected error")
+        except Exception as exc:
+            _log_class_only("model selection raised an unexpected error", exc)
             text = _MODELS_SELECT_FAILED_TEXT
 
     if view is not None:
@@ -428,7 +454,7 @@ async def cb_model_select(iface: "TelegramInterface", update: Update, ctx: Conte
         try:
             await query.edit_message_text(text, parse_mode=ParseMode.HTML)
         except Exception as exc:
-            logger.debug("Could not edit model selection message: %s", exc)
+            _log_ui_failure("Model selection message edit failed", exc)
             return
         gate.applied(ticket)
         message_id = _callback_message_id(update)
@@ -455,8 +481,8 @@ async def cb_mode_switch(iface: "TelegramInterface", update: Update, ctx: Contex
 
     try:
         await query.edit_message_text(text, parse_mode=ParseMode.HTML)
-    except Exception:
-        pass
+    except Exception as exc:  # noqa: BLE001 - best-effort Telegram UI call
+        _log_ui_failure("Mode switch message edit failed", exc)
 
 
 @_require_cb_auth
@@ -503,8 +529,8 @@ async def cb_deferred(iface: "TelegramInterface", update: Update, ctx: ContextTy
     if peeked is not None and caller_id != peeked.user_id:
         try:
             await query.answer("⛔ This is not your deferred message.", show_alert=True)
-        except Exception:
-            pass
+        except Exception as exc:  # noqa: BLE001 - best-effort Telegram UI call
+            _log_ui_failure("Deferred owner-mismatch answer failed", exc)
         return
 
     # Atomically consume the entry **before** any await so that concurrent
@@ -528,8 +554,8 @@ async def cb_deferred(iface: "TelegramInterface", update: Update, ctx: ContextTy
                 "🗑 <b>Deferred message discarded.</b>" if deferred is not None else "⚠️ Deferred message expired.",
                 parse_mode=ParseMode.HTML,
             )
-        except Exception:
-            pass
+        except Exception as exc:  # noqa: BLE001 - best-effort Telegram UI call
+            _log_ui_failure("Deferred discard message edit failed", exc)
         return
 
     # action == "deferred_run"
@@ -538,8 +564,8 @@ async def cb_deferred(iface: "TelegramInterface", update: Update, ctx: ContextTy
             "▶️ <b>Running deferred message…</b>",
             parse_mode=ParseMode.HTML,
         )
-    except Exception:
-        pass
+    except Exception as exc:  # noqa: BLE001 - best-effort Telegram UI call
+        _log_ui_failure("Deferred run message edit failed", exc)
 
     # Re-use the original source_message as the effective message so progress
     # replies thread correctly beneath it.  Build a minimal Update-like wrapper
@@ -594,8 +620,8 @@ async def cb_subagent_confirm(iface: "TelegramInterface", update: Update, ctx: C
     if builtin is None or coordinator is None:
         try:
             await query.answer("⚠️ Executor/coordinator not available.", show_alert=True)
-        except Exception:
-            pass
+        except Exception as exc:  # noqa: BLE001 - best-effort Telegram UI call
+            _log_ui_failure("Sub-agent confirm unavailable answer failed", exc)
         return
 
     def _record_grants() -> None:
@@ -622,9 +648,12 @@ async def cb_subagent_confirm(iface: "TelegramInterface", update: Update, ctx: C
                         scope_owner=scope_owner,
                     )
         except Exception as exc:
-            logger.warning(
-                "cb_subagent_confirm: grant bookkeeping failed for token=%s: %s",
-                token[:8], exc, exc_info=True,
+            _log_ui_failure(
+                "Sub-agent confirmation grant bookkeeping failed",
+                exc,
+                level=logging.WARNING,
+                token=token[:8],
+                exc_info=True,
             )
 
     # Atomically signal the coordinator. Returns False if the token was already
@@ -643,8 +672,8 @@ async def cb_subagent_confirm(iface: "TelegramInterface", update: Update, ctx: C
                 "⚠️ Sub-agent confirmation already resolved or expired.",
                 parse_mode=ParseMode.HTML,
             )
-        except Exception:
-            pass
+        except Exception as exc:  # noqa: BLE001 - best-effort Telegram UI call
+            _log_ui_failure("Sub-agent confirm resolved message edit failed", exc)
         return
 
     if approved:
@@ -659,8 +688,8 @@ async def cb_subagent_confirm(iface: "TelegramInterface", update: Update, ctx: C
             f"🤖 <b>Sub-agent confirmation</b>\n\n{result_text}",
             parse_mode=ParseMode.HTML,
         )
-    except Exception:
-        pass
+    except Exception as exc:  # noqa: BLE001 - best-effort Telegram UI call
+        _log_ui_failure("Sub-agent confirm message edit failed", exc)
 
 
 @_require_cb_auth
@@ -696,7 +725,7 @@ async def cb_job_details(iface: "TelegramInterface", update: Update, ctx: Contex
                 show_alert=True,
             )
         except Exception as exc:
-            logger.warning("query.answer() failed: %s", exc)
+            _log_ui_failure("Job details answer failed", exc, level=logging.WARNING)
         return
 
     await _ack_query(query)
@@ -739,16 +768,16 @@ async def cb_oauth_cancel(iface: "TelegramInterface", update: Update, ctx: Conte
                 html.escape(result.get("error", "Unable to cancel OAuth flow.")),
                 show_alert=True,
             )
-        except Exception:
-            pass
+        except Exception as exc:  # noqa: BLE001 - best-effort Telegram UI call
+            _log_ui_failure("OAuth cancel error answer failed", exc)
         return
 
     try:
         await query.answer("OAuth flow cancelled.", show_alert=True)
-    except Exception:
-        pass
+    except Exception as exc:  # noqa: BLE001 - best-effort Telegram UI call
+        _log_ui_failure("OAuth cancel answer failed", exc)
 
     try:
         await query.edit_message_reply_markup(reply_markup=None)
     except Exception as exc:
-        logger.debug("Could not remove OAuth cancel reply markup: %s", exc)
+        _log_ui_failure("OAuth cancel reply markup removal failed", exc)

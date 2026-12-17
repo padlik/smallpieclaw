@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import shlex
 import sys
@@ -939,83 +940,34 @@ class TestSecretGet:
         assert "Cannot read vault" in result["error"]
         assert result["exit_code"] == -1
 
-    def test_secret_get_nested_key_not_found(self, make_builtin_executor, tmp_path):
-        """A sibling TOML table no longer poisons the whole vault parse.
+    @pytest.mark.parametrize(
+        ("text", "key", "message"),
+        [
+            ('[credentials]\napi_key = "secret"\n', "api_key",
+             "Vault table [credentials] is not supported: move its keys under [secrets] or [values]."),
+            ('api_key = "sk-abc"\n\n[jira]\ntoken = "jira-tok"\n', "api_key",
+             "Vault table [jira] is not supported: move its keys under [secrets] or [values]."),
+            ('api_key = "sk-abc"\nport = 8080\n', "port",
+             "Vault key 'port' must be a string (got int)."),
+        ],
+        ids=["unsupported-table", "sibling-table", "non-string-value"],
+    )
+    def test_secret_get_invalid_vault_layout_is_a_config_error(
+        self, make_builtin_executor, tmp_path, text, key, message,
+    ):
+        """The vault is validated as a whole (D1); an invalid layout is reported after approval.
 
-        With ``[credentials]`` present, ``api_key`` lives *inside* that table,
-        so it is not a top-level key: the lookup is a clean "not found" rather
-        than a whole-file rejection (the old strict-parse footgun).
+        Replaces the former per-key tolerance of sibling tables and non-string
+        values (requirement "Vault supports arbitrary string values" removed).
         """
         vault = tmp_path / "secrets.toml"
-        vault.write_text('[credentials]\napi_key = "secret"\n', encoding="utf-8")
+        vault.write_text(text, encoding="utf-8")
         ex = make_builtin_executor(data_dir=str(tmp_path), vault_path=str(vault))
-        staged = ex.execute("secret_get", {"key": "api_key"})
+        staged = ex.execute("secret_get", {"key": key})
+        assert staged["requires_confirmation"] is True
         result = ex.confirm(staged["token"])
         assert result["success"] is False
-        assert "not found" in result["error"]
-        assert "api_key" in result["error"]
-        assert result["error_type"] == "not_found"
-        assert result["exit_code"] == -1
-
-    def test_secret_get_string_key_with_sibling_table_succeeds(self, make_builtin_executor, tmp_path):
-        """Regression: a non-string SIBLING key must not break a string lookup.
-
-        A vault that mixes a top-level string secret with an idiomatic
-        ``[jira]`` table used to fail whole-file validation, so an unrelated
-        ``secret_get("api_key")`` errored.  It must now succeed.
-        """
-        vault = tmp_path / "secrets.toml"
-        vault.write_text(
-            'api_key = "sk-abc"\n\n[jira]\ntoken = "jira-tok"\n',
-            encoding="utf-8",
-        )
-        ex = make_builtin_executor(data_dir=str(tmp_path), vault_path=str(vault))
-        staged = ex.execute("secret_get", {"key": "api_key"})
-        result = ex.confirm(staged["token"])
-        assert result["success"] is True
-        assert result["output"] == "sk-abc"
-        assert result["error"] == ""
-        assert result["exit_code"] == 0
-
-    def test_secret_get_sibling_table_value_not_string(self, make_builtin_executor, tmp_path):
-        """Requesting a key whose value is a table returns a config error.
-
-        Only the *requested* key's type matters; a table-valued key cannot be
-        returned as a string secret.
-        """
-        vault = tmp_path / "secrets.toml"
-        vault.write_text(
-            'api_key = "sk-abc"\n\n[jira]\ntoken = "jira-tok"\n',
-            encoding="utf-8",
-        )
-        ex = make_builtin_executor(data_dir=str(tmp_path), vault_path=str(vault))
-        staged = ex.execute("secret_get", {"key": "jira"})
-        result = ex.confirm(staged["token"])
-        assert result["success"] is False
-        assert "not a string secret" in result["error"]
-        assert "jira" in result["error"]
-        assert result["error_type"] == "config_error"
-        assert result["recoverable"] is False
-        assert result["exit_code"] == -1
-
-    def test_secret_get_requested_scalar_value_not_string(self, make_builtin_executor, tmp_path):
-        """Requesting a key whose value is a non-string scalar returns a config error.
-
-        Only the *requested* key's type matters; an int-valued key cannot be
-        returned as a string secret, even when a valid string sibling exists.
-        """
-        vault = tmp_path / "secrets.toml"
-        vault.write_text(
-            'api_key = "sk-abc"\nport = 8080\n',
-            encoding="utf-8",
-        )
-        ex = make_builtin_executor(data_dir=str(tmp_path), vault_path=str(vault))
-        staged = ex.execute("secret_get", {"key": "port"})
-        result = ex.confirm(staged["token"])
-        assert result["success"] is False
-        assert "not a string secret" in result["error"]
-        assert "port" in result["error"]
-        assert "got int" in result["error"]
+        assert result["error"] == f"Cannot read vault: {message}"
         assert result["error_type"] == "config_error"
         assert result["recoverable"] is False
         assert result["exit_code"] == -1
@@ -1370,7 +1322,7 @@ class TestNsjailDescriptorLifecycle:
         assert result["error_type"] == "nsjail_config_handoff"
         assert fds == [] and calls == []
 
-    def test_close_error_is_logged_not_raised(self, tmp_path, monkeypatch, caplog):
+    def test_close_error_is_logged_not_raised(self, tmp_path, monkeypatch):
         shell, fds, _ = _nsjail_shell(tmp_path, monkeypatch, {"success": True})
         real_close = os.close
 
@@ -1379,10 +1331,13 @@ class TestNsjailDescriptorLifecycle:
             raise OSError(9, "Bad file descriptor")
 
         monkeypatch.setattr("builtin_tools.shell.os.close", _close)
-        with caplog.at_level("WARNING"):
+        from structlog.testing import capture_logs
+
+        with capture_logs() as logs:
             result = shell._run_shell_nsjail({"command": "echo", "timeout": 1})
         assert result["success"] is True
-        assert any("config descriptor" in r.getMessage() for r in caplog.records)
+        (record,) = [r for r in logs if r.get("event") == "nsjail config descriptor close failed"]
+        assert (record["error_type"], record["fd"]) == ("OSError", fds[0])
 
     def test_scope_launch_passes_same_descriptor(self, tmp_path, monkeypatch):
         from nsjail_config import NsjailLaunch
@@ -1609,13 +1564,16 @@ class TestNsjailSetupFailureDiagnostics:
         result = self._run(tmp_path, monkeypatch, self._setup(error="  \n"))
         assert "log_query" in result["suggestion"]
 
-    def test_warning_has_status_without_content(self, tmp_path, monkeypatch, caplog):
-        with caplog.at_level("WARNING"):
+    def test_warning_has_status_without_content(self, tmp_path, monkeypatch):
+        from structlog.testing import capture_logs
+
+        with capture_logs() as logs:
             self._run(tmp_path, monkeypatch, self._setup(), scope=True)
-        msgs = [r.getMessage() for r in caplog.records if "nsjail reported failure" in r.getMessage()]
-        assert len(msgs) == 1
-        msg = msgs[0]
-        assert "mode=scope" in msg and "exit=255" in msg and "stderr=present" in msg
+        records = [r for r in logs if "nsjail reported failure" in r.get("event", "")]
+        assert len(records) == 1
+        assert records[0]["error_type"] and records[0]["mode"] == "scope"
+        assert records[0]["exit_code"] == 255 and records[0]["stderr"] == "present"
+        msg = repr(records[0])
         for leak in ("SECRETISH", "do-not-leak", "hidden", "/proc/self/fd", "name: x"):
             assert leak not in msg
 
@@ -1631,11 +1589,13 @@ class TestNsjailSetupFailureDiagnostics:
         {"success": False, "exit_code": -1, "error_type": "tool_timeout", "suggestion": "s"},
         {"success": False, "exit_code": 1, "error_type": "command_not_found", "suggestion": "s"},
     ], ids=["success", "child_nonzero", "timeout", "child_not_found"])
-    def test_ordinary_results_unchanged(self, tmp_path, monkeypatch, caplog, outcome):
-        with caplog.at_level("WARNING"):
+    def test_ordinary_results_unchanged(self, tmp_path, monkeypatch, outcome):
+        from structlog.testing import capture_logs
+
+        with capture_logs() as logs:
             result = self._run(tmp_path, monkeypatch, outcome)
         assert result == outcome
-        assert not any("nsjail reported failure" in r.getMessage() for r in caplog.records)
+        assert not any("nsjail reported failure" in r.get("event", "") for r in logs)
 
     def test_config_load_result_keeps_artifact_path(self, make_builtin_executor, tmp_path):
         lines = [_WARN] * 60 + [_FATAL]
@@ -1661,3 +1621,234 @@ class TestFakeNsjailRejectsUnknownCommands:
         assert fake_nsjail.rejected == [sentinel]
         assert fake_nsjail.launches == []
         assert fake_nsjail.commands == []
+
+
+class TestShellRegistryMasking:
+    """Task 3.6: shell masking takes every non-empty registry value (no minimum)."""
+
+    @staticmethod
+    def _registry():
+        from secret_masking import SecretRegistry
+        from vault import VaultSnapshot
+
+        return SecretRegistry.from_boot(VaultSnapshot.from_mapping({"secrets": {"PIN": "1234"}}))
+
+    def test_short_secret_is_masked_in_returned_output(self, jailed_executor, tmp_path):
+        ex = jailed_executor(max_output=4000, data_dir=str(tmp_path), secret_registry=self._registry())
+        result = ex.execute("shell", {"command": "echo pin=1234"})
+        assert result["success"] is True
+        assert "1234" not in result["output"]
+        assert "pin=[REDACTED]" in result["output"]
+
+    def test_short_secret_is_masked_in_output_artifact(self, jailed_executor, tmp_path, monkeypatch):
+        monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+        ex = jailed_executor(
+            max_output=50, data_dir=str(tmp_path), agent_name="testagent",
+            secret_registry=self._registry(),
+        )
+        ex.conversation_id = "testconv"
+        result = ex.execute("shell", {"command": "python3 -c \"print('pin=1234 ' * 20)\""})
+        with open(result["full_log_path"], encoding="utf-8") as fh:
+            content = fh.read()
+        assert "1234" not in content and "pin=[REDACTED]" in content
+
+
+class TestSecretGetSections:
+    """Task 4.1 / D12: ``secret_get`` reads the startup snapshot and honours sections."""
+
+    VAULT = (
+        '[secrets]\nAPI_TOKEN = "synthetic-tok-abcdef"\n'
+        '[values]\nOLLAMA_HOST = "http://synthetic-host:11434"\n'
+    )
+
+    def _executor(self, make_builtin_executor, tmp_path):
+        from config_schema import ExecutorPaths
+        from vault import VaultSnapshot
+
+        vault = tmp_path / "secrets.toml"
+        vault.write_text(self.VAULT, encoding="utf-8")
+        snapshot = VaultSnapshot.load(str(vault))
+        ex = make_builtin_executor(
+            paths=ExecutorPaths(data_dir=str(tmp_path), vault_path=str(vault), vault=snapshot),
+        )
+        return ex, vault
+
+    def test_values_key_returns_without_confirmation(self, make_builtin_executor, tmp_path):
+        ex, _ = self._executor(make_builtin_executor, tmp_path)
+        result = ex.execute("secret_get", {"key": "OLLAMA_HOST"})
+        assert "requires_confirmation" not in result
+        assert (result["success"], result["output"]) == (True, "http://synthetic-host:11434")
+
+    @pytest.mark.parametrize("key", ["API_TOKEN", "NOT_IN_VAULT"])
+    def test_non_values_key_requires_confirmation_before_existence_check(
+        self, make_builtin_executor, tmp_path, key,
+    ):
+        ex, _ = self._executor(make_builtin_executor, tmp_path)
+        staged = ex.execute("secret_get", {"key": key})
+        assert staged["requires_confirmation"] is True
+        assert staged["description"] == f"Look up vault key '{key}'"
+
+    def test_approved_secret_comes_from_snapshot_after_file_change(
+        self, make_builtin_executor, tmp_path,
+    ):
+        ex, vault = self._executor(make_builtin_executor, tmp_path)
+        vault.write_text('[secrets]\nAPI_TOKEN = "synthetic-edited"\n', encoding="utf-8")
+        staged = ex.execute("secret_get", {"key": "API_TOKEN"})
+        result = ex.confirm(staged["token"])
+        assert (result["success"], result["output"]) == (True, "synthetic-tok-abcdef")
+
+    def test_approved_unknown_key_is_not_found(self, make_builtin_executor, tmp_path):
+        ex, _ = self._executor(make_builtin_executor, tmp_path)
+        result = ex.confirm(ex.execute("secret_get", {"key": "NOT_IN_VAULT"})["token"])
+        assert result["success"] is False
+        assert result["error_type"] == "not_found"
+        assert "NOT_IN_VAULT" in result["error"]
+
+    def test_vault_file_is_not_opened_by_lookups(self, make_builtin_executor, tmp_path, monkeypatch):
+        import builtins
+
+        ex, vault = self._executor(make_builtin_executor, tmp_path)
+        opened: list[str] = []
+        real_open = builtins.open
+        monkeypatch.setattr(builtins, "open", lambda f, *a, **k: (
+            opened.append(str(f)) if str(f) == str(vault) else None) or real_open(f, *a, **k))
+        ex.execute("secret_get", {"key": "OLLAMA_HOST"})
+        ex.confirm(ex.execute("secret_get", {"key": "API_TOKEN"})["token"])
+        assert opened == []
+
+    def test_no_log_record_contains_either_value(self, make_builtin_executor, tmp_path, caplog):
+        from structlog.testing import capture_logs
+
+        ex, _ = self._executor(make_builtin_executor, tmp_path)
+        with caplog.at_level(logging.DEBUG), capture_logs() as structured:
+            ex.execute("secret_get", {"key": "OLLAMA_HOST"})
+            ex.confirm(ex.execute("secret_get", {"key": "API_TOKEN"})["token"])
+        dumped = " ".join(f"{r.getMessage()} {r.__dict__!r}" for r in caplog.records) + repr(structured)
+        assert "synthetic-host" not in dumped and "synthetic-tok-abcdef" not in dumped
+        lifecycle = [rec for rec in structured if rec.get("event_type")]
+        assert {rec["event_type"] for rec in lifecycle} >= {"TOOL_START", "TOOL_END"}
+        assert all(rec.get("tool") == "secret_get" for rec in lifecycle)
+
+
+# ---------------------------------------------------------------------------
+# improve-log-quality 7.6 — built-in tool lifecycle fields
+# ---------------------------------------------------------------------------
+
+class TestBuiltinLifecycleFields:
+    SECRET = "Synthetic-Token-123456"
+
+    @pytest.fixture
+    def recorded(self, monkeypatch):
+        import builtin_executor as be
+
+        events: list[tuple[str, dict]] = []
+        monkeypatch.setattr(
+            be.agent_logging, "log_event",
+            lambda event, _message, **fields: events.append((str(event), fields)),
+        )
+        return events
+
+    def _executor(self, make_builtin_executor, handler):
+        from secret_masking import SecretRegistry
+
+        exc = make_builtin_executor(secret_registry=SecretRegistry([self.SECRET]))
+        exc._exec_table["memory_read"] = handler
+        return exc
+
+    @staticmethod
+    def _by_name(events, name):
+        (fields,) = [f for n, f in events if n == name]
+        return fields
+
+    def test_success_records_masked_args_exit_code_and_no_result(
+        self, make_builtin_executor, recorded
+    ):
+        exc = self._executor(make_builtin_executor, lambda _a, _c: {
+            "success": True, "output": "RESULT-PAYLOAD", "error": "", "exit_code": 0,
+        })
+
+        exc.execute("memory_read", {"text": f"token {self.SECRET}", "limit": 3})
+
+        start = self._by_name(recorded, "TOOL_START")
+        end = self._by_name(recorded, "TOOL_END")
+        for fields in (start, end):
+            assert fields["tool"] == "memory_read"
+            assert self.SECRET not in fields["args"]
+            assert "limit=3" in fields["args"]
+        assert end["exit_code"] == 0
+        assert isinstance(end["dur_ms"], int)
+        assert "exit" not in end
+        assert "RESULT-PAYLOAD" not in repr(recorded)
+
+    def test_failed_result_carries_error_type_http_status_and_err(
+        self, make_builtin_executor, recorded
+    ):
+        exc = self._executor(make_builtin_executor, lambda _a, _c: {
+            "success": False, "output": "", "error": "upstream refused",
+            "exit_code": 2, "error_type": "provider_error", "http_status": 503,
+        })
+
+        exc.execute("memory_read", {})
+
+        failed = self._by_name(recorded, "TOOL_FAILED")
+        assert failed["exit_code"] == 2
+        assert failed["error_type"] == "provider_error"
+        assert failed["http_status"] == 503
+        assert failed["err"] == "upstream refused"
+        assert "exit" not in failed
+
+    def test_failed_result_without_error_uses_masked_stderr_tail(
+        self, make_builtin_executor, recorded
+    ):
+        lines = [f"line {i}" for i in range(30)] + [f"fatal: auth {self.SECRET}"]
+        exc = self._executor(make_builtin_executor, lambda _a, _c: {
+            "success": False, "output": "", "stderr": "\n".join(lines), "error": "",
+            "exit_code": 1,
+        })
+
+        exc.execute("memory_read", {})
+
+        failed = self._by_name(recorded, "TOOL_FAILED")
+        assert failed["err"].splitlines()[0] == "line 11"
+        assert len(failed["err"].splitlines()) == 20
+        assert self.SECRET not in failed["err"]
+        assert failed["error_type"] == "tool_error"
+        assert "http_status" not in failed
+
+    def test_failed_result_without_any_text_reports_exit_code(
+        self, make_builtin_executor, recorded
+    ):
+        exc = self._executor(make_builtin_executor, lambda _a, _c: {
+            "success": False, "output": "", "error": "", "exit_code": 3,
+        })
+
+        exc.execute("memory_read", {})
+
+        assert self._by_name(recorded, "TOOL_FAILED")["err"] == "exit_code=3; no error text"
+
+    def test_raised_exception_is_classified(self, make_builtin_executor, recorded):
+        def _boom(_a, _c):
+            raise TimeoutError("backend timed out")
+
+        exc = self._executor(make_builtin_executor, _boom)
+
+        with pytest.raises(TimeoutError):
+            exc.execute("memory_read", {"limit": 1})
+
+        failed = self._by_name(recorded, "TOOL_FAILED")
+        assert failed["error_type"] == "TimeoutError"
+        assert failed["err"] == "backend timed out"
+        assert failed["exit_code"] == -1
+        assert "limit=1" in failed["args"]
+
+    def test_secret_get_args_are_key_only(self, make_builtin_executor, recorded):
+        exc = self._executor(make_builtin_executor, lambda _a, _c: {
+            "success": True, "output": "the-value", "error": "", "exit_code": 0,
+        })
+        exc._exec_table["secret_get"] = exc._exec_table["memory_read"]
+
+        exc.execute("secret_get", {"key": "api_token"})
+
+        start = self._by_name(recorded, "TOOL_START")
+        assert start["args"] == "key=api_token"
+        assert "the-value" not in repr(recorded)

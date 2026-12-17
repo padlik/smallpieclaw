@@ -22,6 +22,7 @@ from dataclasses import dataclass, field
 from functools import partial
 from typing import Any, Callable, Generator, Optional
 
+import agent_logging
 from error_registry import ErrorTypeRegistry
 from agent_runtime import RuntimeProfile
 from exceptions import AgentError
@@ -44,6 +45,15 @@ from sub_agent_registry import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _log_plan_failure(
+    msg: str, exc: BaseException, *, level: int = logging.ERROR, **fields: Any
+) -> None:
+    """Record a handled plan failure with ``error_type``/``err`` as fields (design D8)."""
+    agent_logging.log_failure(
+        __name__, msg, agent_logging.classify_failure(exc), level=level, **fields
+    )
 
 _PLACEHOLDER_RE = re.compile(r"\{\{([A-Za-z0-9_\-]+)\}\}")
 _STEP_MAX_ITERATIONS = 5
@@ -375,7 +385,9 @@ def _run_cleanup_stages(
         try:
             stage()
         except BaseException as exc:  # noqa: BLE001
-            logger.exception("%s cleanup stage '%s' failed", context, name)
+            _log_plan_failure(
+                "Plan cleanup stage failed", exc, stage=name, context=context, exc_info=True
+            )
             if deferred is None and not isinstance(exc, Exception):
                 deferred = exc
     if deferred is not None and primary is None:
@@ -442,8 +454,8 @@ def _report_progress(
     if progress_cb:
         try:
             progress_cb(msg)
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as exc:  # noqa: BLE001
+            _log_plan_failure("Plan progress callback failed", exc, level=logging.DEBUG)
     logger.debug("Plan '%s': %s", plan_description, msg)
 
 
@@ -640,6 +652,24 @@ class PlanExecutor:
         self._error_registry = ErrorTypeRegistry()
         self._active_runners: dict[str, Any] = {}  # step_id -> runner
         self._active_lock = threading.Lock()
+        # call_id of the plan tool call, captured in execute() on the plan's
+        # thread; step and diagnostic runs record it as parent_call_id.
+        self._parent_call_id = ""
+
+    @contextmanager
+    def _child_run_context(self, step: PlanStep) -> Generator[None, None, None]:
+        """Bind ``parent_call_id``/``plan_step`` for a step or diagnostic run.
+
+        Runs execute on pool threads, so the identity is bound there for the
+        run's duration (the child's RUN_BEGIN carries it) and then restored.
+        """
+        tokens = agent_logging.bind_run_context(
+            parent_call_id=self._parent_call_id, plan_step=step.id,
+        )
+        try:
+            yield
+        finally:
+            agent_logging.reset_run_context(tokens)
 
     def _uncertainty_latched(self) -> bool:
         """Return whether the owning workflow's MCP uncertainty is latched."""
@@ -692,7 +722,9 @@ class PlanExecutor:
             )
             return runner, None
         except Exception as exc:  # noqa: BLE001
-            logger.exception("Failed to create sub-agent for step '%s'", step.id)
+            _log_plan_failure(
+                "Failed to create plan step sub-agent", exc, step=step.id, exc_info=True
+            )
             error = fail_outcome(f"Failed to create sub-agent: {exc}")
             return None, error
 
@@ -712,7 +744,7 @@ class PlanExecutor:
             result_text = runner.run(task)
             return _standardize_sub_agent_result(result_text, response_format)
         except Exception as exc:  # noqa: BLE001
-            logger.exception("Sub-agent failed")
+            _log_plan_failure("Plan step sub-agent failed", exc, exc_info=True)
             return fail_outcome(f"Sub-agent execution failed: {exc}")
 
     def _dependencies_satisfied(self, step: PlanStep, results: dict[str, dict]) -> bool:
@@ -784,7 +816,9 @@ class PlanExecutor:
                 mcp_uncertainty=self._mcp_uncertainty,
             )
         except Exception as exc:  # noqa: BLE001
-            logger.exception("Diagnostic sub-agent failed to build for step '%s'", step.id)
+            _log_plan_failure(
+                "Diagnostic sub-agent failed to build", exc, step=step.id, exc_info=True
+            )
             return f"Diagnostic analysis unavailable: {exc}"
 
         # Registration happens only after construction succeeds. run()/close()
@@ -800,11 +834,12 @@ class PlanExecutor:
                     task_preview=task,
                 )
                 try:
-                    result = runner.run(task)
+                    with self._child_run_context(step):
+                        result = runner.run(task)
                     return str(result)
                 except Exception as exc:  # noqa: BLE001
-                    logger.exception(
-                        "Diagnostic sub-agent failed for step '%s'", step.id
+                    _log_plan_failure(
+                        "Diagnostic sub-agent failed", exc, step=step.id, exc_info=True
                     )
                     return f"Diagnostic analysis unavailable: {exc}"
             except BaseException as primary_exc:  # noqa: BLE001
@@ -895,9 +930,10 @@ class PlanExecutor:
             step_primary: BaseException | None = None
             try:
                 try:
-                    outcome = strip_execution(
-                        self._execute_runner(runner, task, response_format)
-                    )
+                    with self._child_run_context(step):
+                        outcome = strip_execution(
+                            self._execute_runner(runner, task, response_format)
+                        )
                     attempt_disposition = _step_disposition(attempt_dispositions)
                     if attempt_disposition != "unknown":
                         outcome = with_execution(outcome, attempt_disposition)  # type: ignore[arg-type]
@@ -1308,8 +1344,14 @@ class PlanExecutor:
                         if hasattr(runner, "cancel"):
                             try:
                                 runner.cancel()
-                            except Exception:  # noqa: BLE001
-                                pass
+                            except Exception as exc:  # noqa: BLE001
+                                _log_plan_failure(
+                                    "Plan step runner cancel failed",
+                                    exc,
+                                    level=logging.WARNING,
+                                    step=sid,
+                                    phase="grace",
+                                )
                     done2, pending_futures = wait(
                         pending_futures, timeout=_CANCELLATION_GRACE_SECONDS,
                     )
@@ -1343,7 +1385,9 @@ class PlanExecutor:
                     try:
                         outcome = future.result()
                     except Exception as exc:  # noqa: BLE001
-                        logger.exception("Step '%s' future raised", sid)
+                        _log_plan_failure(
+                            "Plan step future raised", exc, step=sid, exc_info=True
+                        )
                         outcome = fail_outcome(f"Execution error: {exc}")
                     results[sid] = outcome
                     self._record_step_outcome(sid, outcome, errors, progress)
@@ -1357,8 +1401,14 @@ class PlanExecutor:
                     if hasattr(runner, "cancel"):
                         try:
                             runner.cancel()
-                        except Exception:  # noqa: BLE001
-                            pass
+                        except Exception as exc:  # noqa: BLE001
+                            _log_plan_failure(
+                                "Plan step runner cancel failed",
+                                exc,
+                                level=logging.WARNING,
+                                step=sid,
+                                phase="final",
+                            )
                 with self._active_lock:
                     self._active_runners.clear()
                 for future in list(futures.keys()):
@@ -1390,6 +1440,7 @@ class PlanExecutor:
             and ``errors`` (list[str]). If the parent context has short-term
             memory, a summary message is also appended to it.
         """
+        self._parent_call_id = agent_logging.current_call_id()
         factory = self._get_factory(ctx)
         if factory is None:
             return {
@@ -1468,8 +1519,12 @@ class PlanExecutor:
                 add_fn = getattr(ctx.short_term, "add", None)
                 if callable(add_fn):
                     add_fn("user", _format_plan_result_message(plan, result))
-            except Exception:  # noqa: BLE001
-                logger.warning("Failed to append plan result to short-term memory")
+            except Exception as exc:  # noqa: BLE001
+                _log_plan_failure(
+                    "Failed to append plan result to short-term memory",
+                    exc,
+                    level=logging.WARNING,
+                )
 
         progress(
             f"Plan '{plan.description}' finished: success={result['success']}, "

@@ -11,6 +11,7 @@ from datetime import datetime
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Callable, Literal, Mapping
 
+import agent_logging
 from model_effort import EffortIntent, EffortSaveResult, ModelEffortStore, NamedEffort, ToggleEffort
 from models_dev_association import resolve_catalog_provider
 from models_dev_schema import PublicModelMetadata, PublicProvider, ReasoningControls
@@ -36,12 +37,43 @@ _SHARED_METADATA_FIELDS = (
 ProviderStatus = Literal["fresh", "stale"]
 SelectionStatus = Literal["active", "no_selection", "saved_selection_unavailable"]
 logger = logging.getLogger(__name__)
+
+
+def _log_handled(msg: str, exc: BaseException, **fields: object) -> None:
+    """Record a handled registry failure by cause class only (design D8).
+
+    Registry causes may carry credential, path or provider detail, so the
+    exception message is never logged.
+    """
+    agent_logging.log_failure(
+        __name__, msg, agent_logging.classify_failure(exc, with_message=False), with_message=False, **fields
+    )
 _SAFE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _SECRETISH = re.compile(
     r"(?i)(?:\b(?:bearer|authorization|api[_ -]?key|secret|password|token)\b\s*[:= ]|"
     r"\bsk-[A-Za-z0-9_-]{8,}|\b(?:env|sec):[A-Za-z0-9_.-]+)"
 )
-_SAFE_ERROR_CODES = frozenset(
+# Codes raised by model discovery (ModelDiscoveryError.code) that refresh keeps
+# as-is instead of collapsing into ``discovery_failed``.
+_DISCOVERY_ERROR_CODES = frozenset(
+    {
+        "authentication_required",
+        "clock_failed",
+        "discovery_timeout",
+        "duplicate_model",
+        "incomplete_inventory",
+        "invalid_connection",
+        "invalid_endpoint",
+        "invalid_inventory",
+        "invalid_pagination",
+        "invalid_response",
+        "pagination_cycle",
+        "pagination_limit",
+        "provider_request_failed",
+        "unsupported_adapter",
+    }
+)
+_SAFE_ERROR_CODES = _DISCOVERY_ERROR_CODES | frozenset(
     {
         "connection_changed",
         "credential_resolution_failed",
@@ -264,13 +296,61 @@ class CatalogView:
 
 @dataclass(frozen=True)
 class RefreshReport:
-    """Safe summary of provider refresh outcomes and persistence durability."""
+    """Safe summary of provider refresh outcomes and persistence durability.
+
+    ``failures`` repeats each provider failure of ``error_codes`` with its
+    safe facts (HTTP status, cause class) for structured logging.
+    """
 
     refreshed_provider_ids: tuple[str, ...] = ()
     stale_provider_ids: tuple[str, ...] = ()
     discarded_provider_ids: tuple[str, ...] = ()
     error_codes: tuple[tuple[str, str], ...] = ()
     persisted: bool = True
+    failures: tuple["RefreshFailure", ...] = ()
+
+
+@dataclass(frozen=True)
+class RefreshFailure:
+    """One provider's refresh failure: code, HTTP status and cause class.
+
+    ``code`` is the specific discovery code, or ``discovery_failed`` for a
+    failure without one; ``cause`` is the exception class name (never its
+    message), ``http_status`` the provider's status when it answered.
+    """
+
+    provider_id: str
+    code: str
+    http_status: int | None = None
+    cause: str | None = None
+
+
+def log_refresh_failures(report: RefreshReport, logger_name: str) -> None:
+    """Log one warning per stale provider of *report* with its specific code (D8).
+
+    Shared by startup discovery and ``/models`` refresh. ``error_type`` is the
+    discovery code; a failure without one (``discovery_failed``) logs its
+    exception class instead and keeps the generic code as ``code``. No
+    exception message, body or URL is logged.
+    """
+    for failure in report.failures:
+        if failure.provider_id not in report.stale_provider_ids:
+            continue
+        unclassified = failure.code == "discovery_failed" and failure.cause
+        fields: dict[str, object] = {"provider": failure.provider_id}
+        if failure.cause:
+            fields["cause"] = failure.cause
+        if unclassified:
+            fields["code"] = failure.code
+        agent_logging.log_failure(
+            logger_name,
+            "Model catalog refresh failed; keeping last-good entries as stale",
+            agent_logging.FailureInfo(
+                failure.cause if unclassified else failure.code, failure.http_status, "",
+            ),
+            with_message=False,
+            **fields,
+        )
 
 
 class ModelRegistryError(ValueError):
@@ -343,6 +423,7 @@ class ModelRegistry:
             loaded = cache.load()
         except (OSError, ValueError) as exc:
             self._settings_error_code = _safe_code(getattr(exc, "code", None), "settings_load_failed")
+            _log_handled("Model catalog cache load failed", exc, code=self._settings_error_code)
         else:
             if getattr(loaded, "status", None) == "valid" and isinstance(getattr(loaded, "document", None), CatalogDocument):
                 document = loaded.document
@@ -671,8 +752,8 @@ class ModelRegistry:
         if self._public_catalog is not None:
             try:
                 self._public_catalog.refresh()
-            except Exception:  # advisory only: never abort provider refresh; BaseException propagates
-                logger.warning("models.dev catalog refresh failed unexpectedly")
+            except Exception as exc:  # advisory only: never abort provider refresh; BaseException propagates
+                _log_handled("models.dev catalog refresh failed unexpectedly", exc)
         with self._lock:
             captures: list[tuple[str, ProviderConfig, int]] = []
             for provider_id, config in self._connections.items():
@@ -680,11 +761,17 @@ class ModelRegistry:
                 self._refresh_generation[provider_id] = generation
                 captures.append((provider_id, config, generation))
 
+        from model_discovery import ModelDiscoveryError  # noqa: PLC0415  (import cycle)
+
         outcomes: list[tuple[str, int, object | None, str | None]] = []
+        failure_facts: dict[str, RefreshFailure] = {}
         for provider_id, config, generation in captures:
             try:
                 connection = self._credential_resolver(config)
-            except Exception:
+            except Exception as exc:
+                _log_handled(
+                    "Model credential resolution failed during refresh", exc, provider=provider_id
+                )
                 outcomes.append(
                     (provider_id, generation, None, "credential_resolution_failed")
                 )
@@ -700,11 +787,17 @@ class ModelRegistry:
                 _reject_reflected_credential(connection, inventory)
                 outcomes.append((provider_id, generation, inventory, None))
             except (OSError, ValueError, RuntimeError) as exc:
-                code = _safe_code(getattr(exc, "code", None), "discovery_failed")
-                if code not in {"incomplete_inventory", "invalid_inventory"}:
-                    code = "discovery_failed"
+                code = _refresh_error_code(exc, ModelDiscoveryError)
+                status = getattr(exc, "http_status", None) if code != "discovery_failed" else None
+                failure_facts[provider_id] = RefreshFailure(
+                    provider_id,
+                    code,
+                    status if isinstance(status, int) and not isinstance(status, bool) else None,
+                    _cause_name(exc),
+                )
                 outcomes.append((provider_id, generation, None, code))
-            except (AttributeError, TypeError, KeyError):
+            except (AttributeError, TypeError, KeyError) as exc:
+                _log_handled("Model inventory rejected", exc, provider=provider_id)
                 outcomes.append((provider_id, generation, None, "invalid_inventory"))
 
         with self._lock:
@@ -766,7 +859,8 @@ class ModelRegistry:
                     from model_settings import _validate_document
 
                     _validate_document(candidate)
-                except (AttributeError, TypeError, ValueError):
+                except (AttributeError, TypeError, ValueError) as exc:
+                    _log_handled("Model catalog candidate rejected", exc)
                     self._settings_error_code = "invalid_inventory"
                     errors.append(("catalog", "invalid_inventory"))
                     persisted = False
@@ -776,7 +870,8 @@ class ModelRegistry:
                     # and never touches the preference or the active choice.
                     try:
                         self._cache.write(candidate)
-                    except (OSError, ValueError):
+                    except (OSError, ValueError) as exc:
+                        _log_handled("Model catalog cache write failed", exc)
                         self._settings_error_code = "persistence_failed"
                         errors.append(("catalog", "persistence_failed"))
                         persisted = False
@@ -789,7 +884,16 @@ class ModelRegistry:
                     self._publish_document(candidate)
             else:
                 persisted = self._settings_error_code is None
-            return RefreshReport(tuple(refreshed), tuple(stale), tuple(discarded), tuple(errors), persisted)
+            failures = tuple(
+                failure_facts[provider_id]
+                if provider_id in failure_facts and failure_facts[provider_id].code == code
+                else RefreshFailure(provider_id, code)
+                for provider_id, code in errors
+            )
+            return RefreshReport(
+                tuple(refreshed), tuple(stale), tuple(discarded), tuple(errors), persisted,
+                failures,
+            )
 
 
 def parse_selector(selector: object, connections: Mapping[str, object]) -> tuple[str, str]:
@@ -862,6 +966,27 @@ def _resolved_connection_matches(
         )
     except Exception:
         return False
+
+
+def _refresh_error_code(exc: BaseException, discovery_error: type) -> str:
+    """Return the refresh code for a discovery-stage exception.
+
+    A discovery error keeps its specific code; the registry's own inventory
+    validation keeps ``incomplete_inventory``/``invalid_inventory``; every
+    other failure is ``discovery_failed``.
+    """
+    code = getattr(exc, "code", None)
+    if isinstance(exc, discovery_error) and code in _DISCOVERY_ERROR_CODES:
+        return code
+    if code in {"incomplete_inventory", "invalid_inventory"}:
+        return code
+    return "discovery_failed"
+
+
+def _cause_name(exc: BaseException) -> str:
+    """Return the discovery error's recorded cause, else the exception class name."""
+    cause = getattr(exc, "cause", None)
+    return cause if isinstance(cause, str) and cause else type(exc).__name__
 
 
 def _safe_code(value: object, fallback: str) -> str:

@@ -8,7 +8,7 @@ import sqlite3
 import pytest
 import structlog
 
-from sqlite_log import SCHEMA_DDL, record_to_row
+from sqlite_log import INSERT_EVENT_SQL, SCHEMA_DDL, record_to_row
 
 
 def _insert_records(path: str, records: list[dict]) -> None:
@@ -18,11 +18,7 @@ def _insert_records(path: str, records: list[dict]) -> None:
     if records:
         rows = [record_to_row(rec) for rec in records]
         conn.executemany(
-            """
-            INSERT INTO events
-            (ts, level, logger, agent, trace, prompt_id, event_type, msg, extra, search_text)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
+            INSERT_EVENT_SQL,
             rows,
         )
     conn.commit()

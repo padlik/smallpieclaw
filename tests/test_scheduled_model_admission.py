@@ -446,7 +446,7 @@ def test_jobs_list_renders_label_for_non_string_model(
 # G. Task 7.3: the actual root classifies a fired job's raw selector
 # ---------------------------------------------------------------------------
 # Valid Main is acme/claude-a. ``VAULT_SECRET`` is a synthetic startup-known
-# vault value supplied at the vault-read boundary (``main._read_vault_secrets``)
+# ``[secrets]`` vault value supplied at the vault-read boundary (``main._load_vault_snapshot``)
 # before the root builds its real selector redactor; the harness's env-only
 # provider keys are NOT vault values and so are not redaction needles.
 
@@ -463,7 +463,10 @@ def scheduled_root(
     tmp_xdg: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
 ) -> Iterator[RootHarness]:
     """Real-scheduler root with a synthetic vault value; production assertions precede hygiene."""
-    monkeypatch.setattr(main_mod, "_read_vault_secrets", lambda _vault_file: [VAULT_SECRET])
+    from vault import VaultSnapshot
+
+    snapshot = VaultSnapshot.from_mapping({"SELECTOR_SECRET": VAULT_SECRET})
+    monkeypatch.setattr(main_mod, "_load_vault_snapshot", lambda _vault_file: snapshot)
     caplog.set_level(logging.WARNING, logger="model_registry")
     root = RootHarness(tmp_xdg, monkeypatch, real_scheduler=True)
     try:

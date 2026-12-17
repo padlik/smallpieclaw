@@ -24,6 +24,7 @@ import uuid
 from dataclasses import dataclass
 from typing import Callable, Optional
 
+import agent_logging
 from agent_logging import bind_run_context
 from agent_runtime import AgentRuntime, ControllerDeps
 from checkpoint_store import is_resume_eligible
@@ -45,6 +46,15 @@ from tool_index import ToolIndex
 from trace_context import child_trace_id
 
 logger = logging.getLogger(__name__)
+
+
+def _log_handled(
+    msg: str, exc: BaseException, *, level: int = logging.WARNING, **fields: object
+) -> None:
+    """Record a handled controller failure with ``error_type``/``err`` as fields (design D8)."""
+    agent_logging.log_failure(
+        __name__, msg, agent_logging.classify_failure(exc), level=level, **fields
+    )
 
 _SUMMARY_ADMISSION_REASONS = {
     "no_factory": "no summary model can be admitted (no run-client factory is configured)",
@@ -70,10 +80,14 @@ class _SummaryAdmissionError(Exception):
 
     def __init__(self, kind: str, code: str = "") -> None:
         """Build the controlled reason for ``kind`` (``no_factory``/``registry``/``untrusted``)."""
-        if kind == "registry" and _REGISTRY_CODE.fullmatch(code):
-            self.reason = f"model admission failed ({code.replace('_', ' ')})"
+        safe_code = code if kind == "registry" and _REGISTRY_CODE.fullmatch(code) else ""
+        if safe_code:
+            self.reason = f"model admission failed ({safe_code.replace('_', ' ')})"
         else:
             self.reason = _SUMMARY_ADMISSION_REASONS.get(kind, _SUMMARY_ADMISSION_REASONS["untrusted"])
+        # Log-safe identifiers (design D8): a whitelisted code, else a known kind.
+        self.code = safe_code
+        self.kind = kind if kind in _SUMMARY_ADMISSION_REASONS else "untrusted"
         super().__init__(self.reason)
 
 
@@ -314,8 +328,8 @@ def _announce_model_handoff(
     )
     try:
         progress(notice)
-    except Exception:  # noqa: BLE001 - notification resilience is independent of execution
-        logger.warning("Resume model-handoff notice could not be delivered", exc_info=True)
+    except Exception as exc:  # noqa: BLE001 - notification resilience is independent of execution
+        _log_handled("Resume model-handoff notice could not be delivered", exc, exc_info=True)
 
 
 class AgentController:
@@ -585,7 +599,8 @@ class AgentController:
             owner_trace = resume_from if resume_from is not None else run_trace_id
             try:
                 checkpoint_owner = self.checkpoint_store.acquire_owner(owner_trace)
-            except (ValueError, RuntimeError):
+            except (ValueError, RuntimeError) as exc:
+                _log_handled("Checkpoint ownership could not be acquired", exc, trace=owner_trace)
                 return "❌ Checkpoint ownership could not be acquired for this run."
             if checkpoint_owner is None:
                 return "❌ A run for this checkpoint trace is already active. Try again after it finishes."
@@ -756,6 +771,7 @@ class AgentController:
                     user_goal = checkpoint["user_goal"]
                     saved_model_id = checkpoint["model_id"]
                 except (ValueError, TypeError, KeyError) as exc:
+                    _log_handled("Cannot resume checkpoint", exc, trace=resume_from)
                     return f"❌ Cannot resume checkpoint: {exc}. Start a new task instead."
 
             prev_trace = getattr(run_llm, "_trace_id", "")
@@ -820,11 +836,16 @@ class AgentController:
                                 )
                             )
                             for drain_error in drain_errors or []:
-                                logger.error(
-                                    "sub-agent lifecycle cleanup failed: %s", drain_error
+                                agent_logging.log_failure(
+                                    __name__,
+                                    "Sub-agent lifecycle cleanup failed",
+                                    agent_logging.FailureInfo("drain_error", None, str(drain_error)),
+                                    level=logging.ERROR,
                                 )
-                        except Exception:  # noqa: BLE001
-                            logger.error("sub-agent turn drain failed", exc_info=True)
+                        except Exception as exc:  # noqa: BLE001
+                            _log_handled(
+                                "Sub-agent turn drain failed", exc, level=logging.ERROR, exc_info=True
+                            )
                         finally:
                             self.builtin_executor._coordinator = None
                             self.builtin_executor._current_prompt_id = None
@@ -838,10 +859,15 @@ class AgentController:
                 if owned_llm is not None:
                     try:
                         owned_llm.close()
-                    except Exception:  # noqa: BLE001
+                    except Exception as exc:  # noqa: BLE001
                         if not in_flight:
                             raise
-                        logger.error("run-owned LLM client close failed", exc_info=True)
+                        _log_handled(
+                            "Run-owned LLM client close failed",
+                            exc,
+                            level=logging.ERROR,
+                            exc_info=True,
+                        )
 
 
     def cancel(self) -> None:
@@ -949,9 +975,11 @@ class AgentController:
             except BaseException:
                 try:
                     owned.close()
-                except Exception:  # noqa: BLE001
-                    logger.error(
+                except Exception as exc:  # noqa: BLE001
+                    _log_handled(
                         "Failed to close summary chat client while another error was propagating",
+                        exc,
+                        level=logging.ERROR,
                         exc_info=True,
                     )
                 raise
@@ -1026,14 +1054,14 @@ class AgentController:
                 conv_path = os.path.join(state_dir, "conversations", old_id + ".json")
                 if self.short_term:
                     _save_conversation(conv_path, self.short_term)
-            except Exception:  # noqa: BLE001
-                logger.warning("Failed to save conversation on reset", exc_info=True)
+            except Exception as exc:  # noqa: BLE001
+                _log_handled("Failed to save conversation on reset", exc, exc_info=True)
         if state_dir and self.builtin_executor:
             try:
                 new_id = _load_or_create_conversation_id(state_dir, force_new=True)
                 self.builtin_executor.conversation_id = new_id
-            except Exception:  # noqa: BLE001
-                logger.warning("Failed to rotate conversation_id", exc_info=True)
+            except Exception as exc:  # noqa: BLE001
+                _log_handled("Failed to rotate conversation_id", exc, exc_info=True)
         if self.working:
             self.working.clear()
         if self.short_term:
@@ -1091,7 +1119,13 @@ class AgentController:
         except _SummaryAdmissionError as exc:
             # No summary client could be admitted: nothing was sent, so the
             # history is left exactly as it was (no deterministic fallback).
-            logger.warning("compress_context: summary admission failed: %s", exc.reason)
+            # Only the whitelisted admission code/kind and the fixed reason are
+            # logged: the untrusted cause (text and class) is never retained.
+            agent_logging.log_failure(
+                __name__,
+                "compress_context: summary admission failed",
+                agent_logging.FailureInfo(exc.code or exc.kind, None, exc.reason),
+            )
             return (
                 f"❌ Context not compressed: {exc.reason}. "
                 "Select a chat model with /models and retry. "
@@ -1284,8 +1318,14 @@ class SubAgentRunner:
                 continue
             try:
                 client.close()
-            except Exception:
-                self._log.debug("Client close failed", exc_info=True)
+            except Exception as exc:
+                agent_logging.log_failure(
+                    self._log.name,
+                    "Sub-agent client close failed",
+                    agent_logging.classify_failure(exc),
+                    level=logging.DEBUG,
+                    exc_info=True,
+                )
 
     @property
     def is_cancelled(self) -> bool:
@@ -1297,20 +1337,19 @@ class SubAgentRunner:
         Returns the final result string (or an error/cancellation message).
         Should be called from a background thread.
         """
+        # RUN_BEGIN/RUN_END (emitted by the react loop) carry model and duration (D9).
         start = time.time()
-        self._log.info(
-            "Starting (model: %s, context_key: %s)",
-            self._model_id,
-            self.context_key or "none",
-        )
         try:
-            result = self._agent.run(task, prompt_id=prompt_id)
-            elapsed = time.time() - start
-            self._log.info("Done in %.1fs | model: %s", elapsed, self._model_id)
-            return result
+            return self._agent.run(task, prompt_id=prompt_id)
         except Exception as exc:
             elapsed = time.time() - start
-            self._log.error(
-                "Failed after %.1fs: %s", elapsed, exc, exc_info=True
+            agent_logging.log_failure(
+                self._log.name,
+                "Sub-agent run failed",
+                agent_logging.classify_failure(exc),
+                level=logging.ERROR,
+                model=self._model_id,
+                elapsed_s=round(elapsed, 1),
+                exc_info=True,
             )
             raise

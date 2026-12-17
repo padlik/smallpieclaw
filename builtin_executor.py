@@ -26,6 +26,8 @@ Result dicts produced by built-in tools include the following recovery fields:
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import os
 import secrets
@@ -36,7 +38,10 @@ import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Callable, Optional
 
+import structlog
+
 import agent_logging
+from tool_formatting import failure_err_text, masked_args_repr
 from builtin_tools.agents import AgentTools
 from builtin_tools.context_io import (
     _save_context,  # noqa: F401  re-exported for tests
@@ -53,6 +58,7 @@ from builtin_tools.schedule import exec_schedule
 from builtin_tools.secrets_log import LogQueryTools, SecretsTools
 from builtin_tools.shell import ShellTools
 
+from vault import VaultSnapshot
 from xdg import xdg_paths
 from builtin_tools.shell_env import ShellEnvTools
 from config_schema import AgentConfig, ExecutorPaths
@@ -75,6 +81,32 @@ from sub_agent_supervisor import (
 )
 
 slog = agent_logging.get_logger(__name__)
+
+#: Log-inspection tools (design D10): every record of their calls carries
+#: ``introspection=1``, and their arguments are logged only as a fingerprint.
+INTROSPECTION_TOOLS = frozenset({"log_query", "log_detail"})
+
+
+def _args_fingerprint(args: dict) -> str:
+    """Return ``fp=<12 hex>``: SHA-256 of the canonical JSON arguments."""
+    canonical = json.dumps(
+        args, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str,
+    )
+    return "fp=" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:12]
+
+
+def _introspection_rows(tool_name: str, result: dict) -> int:
+    """Return the number of records an introspection result delivered."""
+    try:
+        payload = json.loads(result.get("output") or "{}")
+    except (TypeError, ValueError):
+        return 0
+    if not isinstance(payload, dict):
+        return 0
+    if tool_name == "log_detail":
+        return 1 if payload.get("found") else 0
+    records = payload.get("records")
+    return len(records) if isinstance(records, list) else 0
 
 logger = logging.getLogger(__name__)
 
@@ -121,6 +153,8 @@ class PendingConfirmations:
         self._zone_paths: dict[str, str] = {}
         self._extra_zone_paths: dict[str, tuple[str, ...]] = {}
         self._scope: dict[str, Optional[str]] = {}
+        self._log_context: dict[str, dict] = {}
+        self._staged_at: dict[str, float] = {}
 
     def stage(
         self,
@@ -131,9 +165,17 @@ class PendingConfirmations:
         extra_zone_paths: tuple[str, ...] = (),
         scope_owner: Optional[str] = None,
     ) -> None:
-        """Atomically stage a pending confirmation and its associated metadata."""
+        """Atomically stage a pending confirmation and its associated metadata.
+
+        The caller's logging identity (run and ``call_id``/``step``) is captured
+        so the deferred call can close with its TOOL_START identity.
+        """
+        log_context = agent_logging.capture_call_context()
+        staged_at = time.perf_counter()
         with self._lock:
             self._pending[token] = (tool_name, args)
+            self._log_context[token] = log_context
+            self._staged_at[token] = staged_at
             if zone_path:
                 self._zone_paths[token] = zone_path
             if extra_zone_paths:
@@ -145,6 +187,8 @@ class PendingConfirmations:
         """Atomically pop the payload and all associated metadata for *token*."""
         with self._lock:
             entry = self._pending.pop(token, None)
+            self._log_context.pop(token, None)
+            self._staged_at.pop(token, None)
             self._zone_paths.pop(token, None)
             self._extra_zone_paths.pop(token, None)
             self._scope.pop(token, None)
@@ -155,6 +199,8 @@ class PendingConfirmations:
         with self._lock:
             existed = token in self._pending
             self._pending.pop(token, None)
+            self._log_context.pop(token, None)
+            self._staged_at.pop(token, None)
             self._zone_paths.pop(token, None)
             self._extra_zone_paths.pop(token, None)
             self._scope.pop(token, None)
@@ -171,6 +217,16 @@ class PendingConfirmations:
             primary = self._zone_paths.get(token, "")
             return ((primary,) if primary else ()) + self._extra_zone_paths.get(token, ())
 
+    def log_context(self, token: str) -> dict:
+        """Return the logging identity captured when *token* was staged."""
+        with self._lock:
+            return dict(self._log_context.get(token, {}))
+
+    def staged_at(self, token: str) -> Optional[float]:
+        """Return the ``time.perf_counter()`` value captured when *token* was staged."""
+        with self._lock:
+            return self._staged_at.get(token)
+
     def scope(self, token: str) -> Optional[str]:
         """Return the stored scope_owner for *token*, or None."""
         with self._lock:
@@ -180,6 +236,8 @@ class PendingConfirmations:
         """Clear all staged confirmation state (run-scoped cleanup)."""
         with self._lock:
             self._pending.clear()
+            self._log_context.clear()
+            self._staged_at.clear()
             self._zone_paths.clear()
             self._extra_zone_paths.clear()
             self._scope.clear()
@@ -278,6 +336,9 @@ class BuiltinExecutor:
         self._vault_path = paths.vault_path  # Path to TOML vault file for secret_get
         self._log_store_path = paths.log_store_path  # Active SQLite log store for the log_query built-in
         self._vault_secrets: list[str] = list(paths.vault_secrets or [])
+        self._secret_registry = paths.secret_registry  # shared masking set (design D2)
+        self._vault_snapshot = paths.vault  # boot-time VaultSnapshot for secret_get (D1)
+        self._vault_lock = threading.Lock()
         self._graph_memory = None   # Optional[GraphMemoryStore] — set by main.py after init
         self._graph_memory_writer = None  # Optional[GraphMemoryWriter] — set by main.py after init
         # nsjail shell backend state
@@ -549,38 +610,74 @@ class BuiltinExecutor:
         (TOOL_FAILED on an unexpected exception). These lifecycle events wrap the
         existing dispatch without altering its result-dict contract or exception
         propagation. A deferred result (requires_confirmation) gets no completion
-        event — the underlying operation has not run yet.
+        event — the underlying operation has not run yet. A fresh ``call_id``
+        is bound for the whole call, so records emitted inside it carry the id.
         """
         args = args or {}
-        start = time.perf_counter()
-        agent_logging.log_event(
-            agent_logging.LogEvent.TOOL_START,
-            f"tool start: {tool_name}",
-            level=logging.INFO,
-            logger=slog,
-            tool=tool_name,
-        )
+        marked = tool_name in INTROSPECTION_TOOLS
+        tokens = structlog.contextvars.bind_contextvars(introspection=1) if marked else {}
         try:
-            result = self._dispatch(
-                tool_name, args, caller_depth=caller_depth, caller_tag=caller_tag,
-                chunk_callback=chunk_callback, trace_id=trace_id, scheduled=scheduled,
+            return self._execute_in_call_scope(
+                tool_name, args, caller_depth, caller_tag, chunk_callback, trace_id, scheduled,
             )
-        except Exception as exc:
-            dur_ms = int((time.perf_counter() - start) * 1000)
-            self._emit_tool_lifecycle_error(tool_name, exc, dur_ms)
-            raise
-        dur_ms = int((time.perf_counter() - start) * 1000)
-        self._emit_tool_lifecycle_end(tool_name, result, dur_ms)
-        return result
+        finally:
+            if tokens:
+                structlog.contextvars.reset_contextvars(**tokens)
 
-    def _emit_tool_lifecycle_end(self, tool_name: str, result: dict, dur_ms: int) -> None:
+    def _execute_in_call_scope(
+        self, tool_name: str, args: dict, caller_depth: int, caller_tag: str,
+        chunk_callback: Optional[Callable[[str], None]], trace_id: str, scheduled: bool,
+    ) -> dict:
+        """Run one call inside its ``call_id`` scope with TOOL_* lifecycle records."""
+        with agent_logging.call_scope():
+            start = time.perf_counter()
+            agent_logging.log_event(
+                agent_logging.LogEvent.TOOL_START,
+                f"tool start: {tool_name}",
+                level=logging.INFO,
+                logger=slog,
+                tool=tool_name,
+                args=self._log_args(tool_name, args),
+            )
+            try:
+                result = self._dispatch(
+                    tool_name, args, caller_depth=caller_depth, caller_tag=caller_tag,
+                    chunk_callback=chunk_callback, trace_id=trace_id, scheduled=scheduled,
+                )
+            except Exception as exc:
+                dur_ms = int((time.perf_counter() - start) * 1000)
+                self._emit_tool_lifecycle_error(tool_name, args, exc, dur_ms)
+                raise
+            dur_ms = int((time.perf_counter() - start) * 1000)
+            self._emit_tool_lifecycle_end(tool_name, args, result, dur_ms)
+            return result
+
+    def _log_needles(self) -> tuple[str, ...]:
+        """Return the shared masking set's log needles (empty without a registry)."""
+        registry = self._secret_registry
+        return tuple(registry.log_needles()) if registry is not None else ()
+
+    def _log_args(self, tool_name: str, args: dict) -> str:
+        """Return the compact ``args`` summary built from masked arguments.
+
+        Introspection tools log only an argument fingerprint, so their search
+        terms never become searchable log data (D10).
+        """
+        if tool_name in INTROSPECTION_TOOLS:
+            return _args_fingerprint(args if isinstance(args, dict) else {})
+        return masked_args_repr(tool_name, args if isinstance(args, dict) else {}, self._log_needles())
+
+    def _emit_tool_lifecycle_end(self, tool_name: str, args: dict, result: dict, dur_ms: int) -> None:
         """Emit TOOL_END on a successful result or TOOL_FAILED on an error result.
 
         A ``requires_confirmation`` result is a deferred operation (nothing has
-        executed yet), so no completion event is emitted for it.
+        executed yet), so no completion event is emitted for it. Result
+        payloads are never logged — only ``exit_code``, ``error_type``,
+        ``http_status`` (when known) and a never-empty ``err``.
         """
         if isinstance(result, dict) and result.get("requires_confirmation"):
             return
+        log_args = self._log_args(tool_name, args)
         if isinstance(result, dict) and result.get("success"):
             agent_logging.log_event(
                 agent_logging.LogEvent.TOOL_END,
@@ -588,24 +685,33 @@ class BuiltinExecutor:
                 level=logging.INFO,
                 logger=slog,
                 tool=tool_name,
+                args=log_args,
                 dur_ms=dur_ms,
-                exit=result.get("exit_code", 0),
+                exit_code=result.get("exit_code", 0),
+                **({"rows": _introspection_rows(tool_name, result)}
+                   if tool_name in INTROSPECTION_TOOLS else {}),
             )
-        else:
-            exit_code = result.get("exit_code", -1) if isinstance(result, dict) else -1
-            err = (result.get("error", "") if isinstance(result, dict) else "") or ""
-            agent_logging.log_event(
-                agent_logging.LogEvent.TOOL_FAILED,
-                f"tool failed: {tool_name}",
-                level=logging.ERROR,
-                logger=slog,
-                tool=tool_name,
-                dur_ms=dur_ms,
-                exit=exit_code,
-                err=err,
-            )
+            return
+        failed = result if isinstance(result, dict) else {"exit_code": -1}
+        failure = agent_logging.classify_failure(failed)
+        status = {} if failure.http_status is None else {"http_status": failure.http_status}
+        agent_logging.log_event(
+            agent_logging.LogEvent.TOOL_FAILED,
+            f"tool failed: {tool_name}",
+            level=logging.ERROR,
+            logger=slog,
+            tool=tool_name,
+            args=log_args,
+            dur_ms=dur_ms,
+            exit_code=failed.get("exit_code", -1),
+            error_type=failure.error_type,
+            err=failure_err_text(failed, self._log_needles()),
+            **status,
+        )
 
-    def _emit_tool_lifecycle_error(self, tool_name: str, exc: BaseException, dur_ms: int) -> None:
+    def _emit_tool_lifecycle_error(
+        self, tool_name: str, args: dict, exc: BaseException, dur_ms: int,
+    ) -> None:
         """Emit a single TOOL_FAILED for an unexpected exception during a tool run.
 
         Shared by the ``execute()`` dispatch wrapper and the confirmed-run path
@@ -614,15 +720,20 @@ class BuiltinExecutor:
         ERROR event would double-count the same failure (see ADR-0023 and the
         react_loop ``_emit_tool_lifecycle`` precedent).
         """
+        failure = agent_logging.classify_failure(exc)
+        status = {} if failure.http_status is None else {"http_status": failure.http_status}
         agent_logging.log_event(
             agent_logging.LogEvent.TOOL_FAILED,
             f"tool failed: {tool_name}",
             level=logging.ERROR,
             logger=slog,
             tool=tool_name,
+            args=self._log_args(tool_name, args),
             dur_ms=dur_ms,
-            exit=-1,
-            err=str(exc),
+            exit_code=-1,
+            error_type=failure.error_type,
+            err=failure.message or "exit_code=-1; no error text",
+            **status,
         )
 
     def _dispatch(self, tool_name: str, args: dict, caller_depth: int = 0, caller_tag: str = "",
@@ -653,16 +764,30 @@ class BuiltinExecutor:
         emits the matching completion here — with ``tool`` and ``dur_ms`` — to
         close the TOOL_START span. ``_emit_lifecycle`` is set False by the
         headless bridge, whose own execute() wrapper still owns the span and
-        would otherwise double-log the completion.
+        would otherwise double-log the completion. The run and its records
+        carry the identity captured at staging (``call_id``, ``step``, run),
+        even when confirmation arrives on another thread.
         """
         approved_zone_paths = self._pending_confirmations.zone_paths(token)
         scope_owner = self._pending_confirmations.scope(token)
+        log_context = self._pending_confirmations.log_context(token)
         entry = self._pending_confirmations.take(token)
         if entry is None:
             return with_execution(
                 {"success": False, "output": "", "error": "Confirmation token expired or unknown.", "exit_code": -1},
                 "refused",
             )
+        with agent_logging.restore_call_context(log_context):
+            return self._run_confirmed(
+                entry, token, approved_zone_paths, scope_owner, chunk_callback,
+                emit_lifecycle=_emit_lifecycle,
+            )
+
+    def _run_confirmed(self, entry: tuple[str, dict], token: str,
+                       approved_zone_paths: tuple[str, ...], scope_owner: Optional[str],
+                       chunk_callback: Optional[Callable[[str], None]], *,
+                       emit_lifecycle: bool) -> dict:
+        """Run a confirmed operation and close its span (see :meth:`confirm`)."""
         tool_name, args = entry
         logger.info("Executing confirmed built-in '%s' (token %s)", tool_name, token[:8])
         start = time.perf_counter()
@@ -674,13 +799,13 @@ class BuiltinExecutor:
             else:
                 result = self._run(tool_name, args, chunk_callback=chunk_callback)
         except Exception as exc:
-            if _emit_lifecycle:
+            if emit_lifecycle:
                 dur_ms = int((time.perf_counter() - start) * 1000)
-                self._emit_tool_lifecycle_error(tool_name, exc, dur_ms)
+                self._emit_tool_lifecycle_error(tool_name, args, exc, dur_ms)
             raise
-        if _emit_lifecycle:
+        if emit_lifecycle:
             dur_ms = int((time.perf_counter() - start) * 1000)
-            self._emit_tool_lifecycle_end(tool_name, result, dur_ms)
+            self._emit_tool_lifecycle_end(tool_name, args, result, dur_ms)
         return result
 
     def cancel(self, token: str) -> None:
@@ -688,24 +813,49 @@ class BuiltinExecutor:
 
         Closes the TOOL_START span left open when execute() deferred the
         operation: emits a cancelled TOOL_END (``cancelled=True``) when the
-        token was still pending. An unknown/expired token is a no-op.
+        token was still pending, with the identity captured at staging.
+        Like other cancelled results it carries ``exit_code = -1``; ``dur_ms``
+        spans staging to cancellation. An unknown/expired token is a no-op.
         """
+        log_context = self._pending_confirmations.log_context(token)
+        staged_at = self._pending_confirmations.staged_at(token)
         entry = self._pending_confirmations.take(token)
         if entry is None:
             return
-        tool_name = entry[0]
-        agent_logging.log_event(
-            agent_logging.LogEvent.TOOL_END,
-            f"tool cancelled: {tool_name}",
-            level=logging.INFO,
-            logger=slog,
-            tool=tool_name,
-            cancelled=True,
-        )
+        tool_name, args = entry
+        with agent_logging.restore_call_context(log_context):
+            agent_logging.log_event(
+                agent_logging.LogEvent.TOOL_END,
+                f"tool cancelled: {tool_name}",
+                level=logging.INFO,
+                logger=slog,
+                tool=tool_name,
+                args=self._log_args(tool_name, args),
+                dur_ms=(
+                    max(0, int((time.perf_counter() - staged_at) * 1000))
+                    if staged_at is not None else 0
+                ),
+                exit_code=-1,
+                cancelled=True,
+            )
 
     # ------------------------------------------------------------------
     # Internals
     # ------------------------------------------------------------------
+
+    def _vault(self) -> VaultSnapshot:
+        """Return the boot-time vault snapshot.
+
+        Executors built without one (tests, ad-hoc callers) load ``vault_path``
+        once on first use and keep that snapshot; the file is never re-read.
+
+        Raises:
+            ConfigError: When the fallback vault file is unreadable or invalid.
+        """
+        with self._vault_lock:
+            if self._vault_snapshot is None:
+                self._vault_snapshot = VaultSnapshot.load(self._vault_path)
+            return self._vault_snapshot
 
     def _requires_confirmation(self, tool_name: str, args: dict, description: str,
                                caller_depth: int = 0, caller_tag: str = "",

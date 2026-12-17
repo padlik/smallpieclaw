@@ -480,6 +480,26 @@ MALFORMED = {
 }
 
 
+def _assert_class_only_in_error_type(logged: str, db_path: str, name: str) -> None:
+    """Assert *name* appears in *logged* only as a structured ``error_type`` value.
+
+    Allowed spellings: the prose ``error_type=<name>`` pair, the record-dict
+    ``'error_type': '<name>'`` pair, and the store's ``error_type`` column
+    (one quoted value per row whose column holds *name*).
+    """
+    import sqlite3
+
+    conn = sqlite3.connect(db_path)
+    try:
+        (column_rows,) = conn.execute(
+            "SELECT COUNT(*) FROM events WHERE error_type = ?", (name,)
+        ).fetchone()
+    finally:
+        conn.close()
+    rest = logged.replace(f"error_type={name}", "").replace(f"'error_type': '{name}'", "")
+    assert rest.count(name) == rest.count(f"'{name}'") == column_rows
+
+
 @pytest.mark.parametrize("name", list(MALFORMED))
 def test_real_ollama_sdk_malformed_http200_is_controlled_failure(ollama_world, prod_logging, name) -> None:
     world = ollama_world
@@ -494,7 +514,12 @@ def test_real_ollama_sdk_malformed_http200_is_controlled_failure(ollama_world, p
     assert len(world.requests) == 1 and str(world.requests[0].url).startswith("https://ollama.com")
     assert [t.close_count for t in world.transports] == [1]
     for canary in ("ORACLE_UNREGISTERED_PROVIDER_CANARY", CANARY_KEY, CANARY_URL, "private.internal", "ValidationError"):
-        assert canary not in msg and canary not in logged, canary
+        assert canary not in msg, canary
+    for canary in ("ORACLE_UNREGISTERED_PROVIDER_CANARY", CANARY_KEY, CANARY_URL, "private.internal"):
+        assert canary not in logged, canary
+    # The exception class may reach the logs only as the structured LLM_FAILED
+    # error_type (improve-log-quality D6), never in prose or another field.
+    _assert_class_only_in_error_type(logged, prod_logging[1], "ValidationError")
 
 
 @pytest.mark.asyncio

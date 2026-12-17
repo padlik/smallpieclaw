@@ -72,15 +72,18 @@ def chat(
     if error is not None:
         raise_provider_api_error(error)
     if ctx.mode == "native":
-        usage = data.get("usage")
-        if isinstance(usage, dict):
-            ctx.track_usage(usage.get("prompt_tokens", 0), usage.get("completion_tokens", 0))
+        openai_provider.report_usage_and_finish(ctx, data)
     else:
         usage = data.get("usageMetadata")
-        if isinstance(usage, dict):
+        if isinstance(usage, dict) and usage:
             ctx.track_usage(
                 usage.get("promptTokenCount", 0), usage.get("candidatesTokenCount", 0)
             )
+        candidates = data.get("candidates")
+        if isinstance(candidates, list) and candidates and isinstance(candidates[0], dict):
+            reason = candidates[0].get("finishReason")
+            if isinstance(reason, str) and reason:
+                ctx.track_finish(reason)
 
     if tools is not None:
         return openai_provider.parse_chat_response(data, tools=tools is not None)

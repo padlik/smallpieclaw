@@ -60,6 +60,11 @@ class CompactionFailedError(Exception):
         self.cause_type = cause_type
 
 
+def log_threshold_exceeded(total: int, threshold: int) -> None:
+    """Log the context-size warning that precedes an automatic compaction."""
+    logger.warning("Context size ~%d tokens exceeds threshold %d — compacting…", total, threshold)
+
+
 def _active_model(llm: "LLMClient") -> str | None:
     """Best-effort active model name for tokenizer-aware estimation.
 
@@ -314,8 +319,12 @@ def maybe_compact(
     tool_defs_tokens: int = 0,
     input_tokens: int | None = None,
     summarize: Callable[[str], str] | None = None,
+    threshold_warning: Callable[[int, int], None] | None = None,
 ) -> tuple[list[dict], int]:
     """Summarize only nonempty middle history once when input exceeds threshold.
+
+    ``threshold_warning(total, threshold)`` replaces the module's own
+    context-size warning so a run can emit it at most once (D9).
 
     The goal and last two messages (whole native call/result spans) remain
     unchanged. An empty middle returns the original messages without truncation.
@@ -339,7 +348,10 @@ def maybe_compact(
     first, middle, last = _partition_compaction(messages, goal)
     if not middle:
         return messages, goal_idx
-    logger.warning("Context size ~%d tokens exceeds threshold %d — compacting…", total, threshold)
+    if threshold_warning is not None:
+        threshold_warning(total, threshold)
+    else:
+        log_threshold_exceeded(total, threshold)
     summary = _summarize_automatic(messages, middle, llm, summarize)
     compacted, new_goal_idx = _assemble(messages, first, middle, last, goal, summary)
     try:

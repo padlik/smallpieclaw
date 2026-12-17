@@ -68,13 +68,24 @@ from mcp.client.streamable_http import streamablehttp_client
 from mcp.client.sse import sse_client
 from mcp.types import CallToolResult
 
+import agent_logging
 import mcp_oauth
 import httpx
 from mcp_uncertainty import McpUncertainty
 from outcome_utils import MCP_MAY_HAVE_RUN_TEXT, with_execution
+from secret_masking import SecretRegistry
 from tool_registry import Tool
 
 logger = logging.getLogger(__name__)
+
+
+def _log_mcp_failure(
+    msg: str, exc: BaseException, *, level: int = logging.WARNING, **fields: Any
+) -> None:
+    """Record a handled MCP failure with ``error_type``/``err`` as fields (design D8)."""
+    agent_logging.log_failure(
+        __name__, msg, agent_logging.classify_failure(exc), level=level, **fields
+    )
 
 _MAX_TOOL_PAGES = 50
 _MAX_TOOLS = 500
@@ -477,6 +488,7 @@ class _SdkClientWrapper:
         self._mcp_tokens_dir: Path | None = None
         self._interactive: bool = False
         self._tg_iface: object | None = None
+        self._secret_registry: SecretRegistry | None = None
         self._session: Any | None = None
 
     @property
@@ -503,14 +515,17 @@ class _SdkClientWrapper:
         *,
         mcp_tokens_dir: Path | None,
         tg_iface: object | None,
+        secret_registry: SecretRegistry | None = None,
     ) -> None:
-        """Set the token directory and Telegram interface used by this wrapper.
+        """Set the token directory, Telegram interface and masking registry.
 
         These values are normally wired once by ``MCPManager`` before the
-        session runner is started.
+        session runner is started. OAuth tokens obtained or refreshed by this
+        wrapper's provider are registered with *secret_registry*.
         """
         self._mcp_tokens_dir = mcp_tokens_dir
         self._tg_iface = tg_iface
+        self._secret_registry = secret_registry
 
     def clear_tools(self) -> None:
         """Clear the cached tool list (used when revoking a server)."""
@@ -578,7 +593,7 @@ class _SdkClientWrapper:
         except Exception as exc:
             self.last_error = str(exc)
             self.connected = False
-            logger.error("MCP [%s] connect failed: %s", self.name, exc)
+            _log_mcp_failure("MCP connect failed", exc, level=logging.ERROR, server=self.name)
             return []
 
     @property
@@ -765,7 +780,9 @@ class _SdkClientWrapper:
                     logger.info("MCP [%s] session ended (needs_auth)", self.name)
                 else:
                     self.last_error = str(exc)
-                    logger.error("MCP [%s] session error: %s", self.name, exc)
+                    _log_mcp_failure(
+                        "MCP session error", exc, level=logging.ERROR, server=self.name
+                    )
 
     async def _prepare_oauth_provider(self, oauth_cfg: dict) -> None:
         """Resolve OAuth provider and detect whether an interactive flow is needed.
@@ -798,12 +815,14 @@ class _SdkClientWrapper:
             cb_server=cb_server,
             tg_iface=self._tg_iface,
             on_non_interactive=_on_non_interactive,
+            secret_registry=self._secret_registry,
         )
         storage = mcp_oauth.FileTokenStorage(
             server_name=self.name,
             mcp_tokens_dir=self._mcp_tokens_dir,
             client_id=oauth_cfg["client_id"],
             client_secret=oauth_cfg["client_secret"],
+            secret_registry=self._secret_registry,
         )
         existing = await storage.get_tokens()
         if existing is None:
@@ -925,7 +944,9 @@ class MCPManager:
         server_configs: list[dict],
         mcp_tokens_dir: Path | None = None,
         tg_iface: object | None = None,
+        secret_registry: SecretRegistry | None = None,
     ) -> None:
+        self._secret_registry: SecretRegistry | None = secret_registry
         self._cfgs: dict[str, dict] = {
             cfg["name"]: cfg for cfg in server_configs if "name" in cfg
         }
@@ -943,6 +964,14 @@ class MCPManager:
         self._oauth_flow_in_progress: bool = False
         self._oauth_cancel_requested: bool = False
         self._oauth_chat_id: int | None = None
+
+    def _configure_wrapper(self, wrapper: _SdkClientWrapper) -> None:
+        """Wire the token directory, Telegram interface and masking registry."""
+        wrapper.configure(
+            mcp_tokens_dir=self._mcp_tokens_dir,
+            tg_iface=self._tg_iface,
+            secret_registry=self._secret_registry,
+        )
 
     def set_tg_iface(self, tg_iface: object) -> None:
         """Set the Telegram interface used for OAuth redirect URL delivery.
@@ -1018,6 +1047,7 @@ class MCPManager:
             mcp_tokens_dir=self._mcp_tokens_dir,
             client_id=oauth_cfg["client_id"],
             client_secret=oauth_cfg["client_secret"],
+            secret_registry=self._secret_registry,
         )
         status = storage.read_status()
         if status is None:
@@ -1073,7 +1103,9 @@ class MCPManager:
             try:
                 token_file.unlink(missing_ok=True)
             except OSError as exc:
-                logger.warning("MCP revoke: could not delete token file for %s: %s", server_name, exc)
+                _log_mcp_failure(
+                    "MCP revoke: could not delete token file", exc, server=server_name
+                )
         with self._lock:
             wrapper = self._wrappers.get(server_name)
             for tool_name in [k for k, v in self._tool_to_server.items() if v == server_name]:
@@ -1082,7 +1114,7 @@ class MCPManager:
             try:
                 wrapper.close()
             except Exception as exc:
-                logger.warning("MCP revoke close error for %s: %s", server_name, exc)
+                _log_mcp_failure("MCP revoke close error", exc, server=server_name)
             wrapper.needs_auth = True
             wrapper.clear_tools()
         return True
@@ -1118,8 +1150,8 @@ class MCPManager:
         if self._loop is not None:
             try:
                 self._loop.close()
-            except Exception:
-                pass
+            except Exception as exc:
+                _log_mcp_failure("MCP event loop close failed", exc, level=logging.DEBUG)
         self._loop = None
         self._loop_thread = None
 
@@ -1137,10 +1169,7 @@ class MCPManager:
             self._start_loop()
         assert self._loop is not None
         wrapper = _SdkClientWrapper(cfg, self._loop)
-        wrapper.configure(
-            mcp_tokens_dir=self._mcp_tokens_dir,
-            tg_iface=self._tg_iface,
-        )
+        self._configure_wrapper(wrapper)
         tools = wrapper.connect()
         with self._lock:
             old = self._wrappers.get(name)
@@ -1175,7 +1204,7 @@ class MCPManager:
                     if task is not None:
                         tasks.append(task)
                 except Exception as exc:
-                    logger.warning("MCP [%s] close error: %s", name, exc)
+                    _log_mcp_failure("MCP close error", exc, server=name)
             self._wrappers.clear()
             self._tool_to_server.clear()
         # Drive cancellation to completion so stdio_client.__aexit__ runs and terminates children
@@ -1184,8 +1213,8 @@ class MCPManager:
                 asyncio.run_coroutine_threadsafe(
                     _cancel_and_wait(tasks), self._loop
                 ).result(timeout=10)
-            except Exception:
-                pass
+            except Exception as exc:
+                _log_mcp_failure("MCP close: waiting for session shutdown failed", exc)
         self._stop_loop()
 
     def has_tool(self, tool_name: str) -> bool:
@@ -1252,7 +1281,7 @@ class MCPManager:
                 self._list_resources_with_timeout(wrapper), self._loop
             ).result(timeout=wrapper.timeout)
         except Exception as exc:
-            logger.warning("MCP [%s] list_resources failed: %s", server_name, exc)
+            _log_mcp_failure("MCP list_resources failed", exc, server=server_name)
             return []
         return result
 
@@ -1275,7 +1304,7 @@ class MCPManager:
                 self._read_resource_with_timeout(wrapper, uri), self._loop
             ).result(timeout=wrapper.timeout)
         except Exception as exc:
-            logger.warning("MCP [%s] read_resource failed: %s", server_name, exc)
+            _log_mcp_failure("MCP read_resource failed", exc, server=server_name)
             return ""
         return result
 
@@ -1298,7 +1327,7 @@ class MCPManager:
                 self._list_prompts_with_timeout(wrapper), self._loop
             ).result(timeout=wrapper.timeout)
         except Exception as exc:
-            logger.warning("MCP [%s] list_prompts failed: %s", server_name, exc)
+            _log_mcp_failure("MCP list_prompts failed", exc, server=server_name)
             return []
         return result
 
@@ -1326,7 +1355,7 @@ class MCPManager:
                 self._loop,
             ).result(timeout=wrapper.timeout)
         except Exception as exc:
-            logger.warning("MCP [%s] get_prompt failed: %s", server_name, exc)
+            _log_mcp_failure("MCP get_prompt failed", exc, server=server_name)
             return []
         return result
 
@@ -1421,8 +1450,8 @@ class MCPManager:
                         if wrapper:
                             try:
                                 wrapper.close()
-                            except Exception:
-                                pass
+                            except Exception as exc:
+                                _log_mcp_failure("MCP close error", exc, server=name)
         else:
             with self._lock:
                 wrapper = self._wrappers.pop(name, None)
@@ -1433,8 +1462,8 @@ class MCPManager:
             if wrapper:
                 try:
                     wrapper.close()
-                except Exception:
-                    pass
+                except Exception as exc:
+                    _log_mcp_failure("MCP close error", exc, server=name)
             logger.info("MCP [%s] disabled and disconnected", name)
         return True
 
@@ -1549,15 +1578,14 @@ class MCPManager:
             )
             return future.result(timeout=timeout + 10)
         except concurrent.futures.TimeoutError:
-            logger.warning("MCP [%s] OAuth flow timed out after %ss", name, timeout)
+            agent_logging.log_failure(
+                __name__, "MCP OAuth flow timed out",
+                agent_logging.FailureInfo("oauth_timeout", None, ""),
+                server=name, timeout_s=timeout,
+            )
             return {"success": False, "error": "OAuth flow timed out"}
         except Exception as exc:
-            logger.warning(
-                "MCP [%s] OAuth flow error: %s",
-                name,
-                exc,
-                exc_info=True,
-            )
+            _log_mcp_failure("MCP OAuth flow error", exc, server=name, exc_info=True)
             return {"success": False, "error": str(exc)}
         finally:
             with self._lock:
@@ -1627,7 +1655,7 @@ class MCPManager:
             else:
                 parsed = list_response.json()
         except (json.JSONDecodeError, ValueError) as exc:
-            logger.debug("MCP probe tools/list parse error: %s", exc)
+            _log_mcp_failure("MCP probe tools/list parse error", exc, level=logging.DEBUG)
             return None
 
         if not isinstance(parsed, dict):
@@ -1843,17 +1871,14 @@ class MCPManager:
         except Exception as exc:
             error = str(exc)
             if probe_saw_auth_challenge:
-                logger.warning(
-                    "MCP [%s] OAuth probe failed after auth challenge: %s",
-                    name,
-                    exc,
+                _log_mcp_failure(
+                    "MCP OAuth probe failed after auth challenge", exc, server=name
                 )
             else:
-                logger.warning(
-                    "MCP [%s] OAuth probe failed: %s — proceeding to session "
-                    "connection as fallback",
-                    name,
+                _log_mcp_failure(
+                    "MCP OAuth probe failed; proceeding to session connection as fallback",
                     exc,
+                    server=name,
                 )
             return probe_saw_auth_challenge, final_status, error
 
@@ -1920,11 +1945,10 @@ class MCPManager:
         if probe_task in done:
             exc = probe_task.exception()
             if exc is not None:
-                logger.warning(
-                    "MCP [%s] OAuth probe task error: %s — proceeding to "
-                    "session connection as fallback",
-                    name,
+                _log_mcp_failure(
+                    "MCP OAuth probe task error; proceeding to session connection as fallback",
                     exc,
+                    server=name,
                 )
             else:
                 probe_saw_auth_challenge, final_status, probe_error = (
@@ -2136,6 +2160,7 @@ class MCPManager:
                 cb_server=cb_server,
                 tg_iface=self._tg_iface,
                 chat_id=self._oauth_chat_id,
+                secret_registry=self._secret_registry,
             )
 
             # --- Proactive OAuth probe (D1) ---
@@ -2157,10 +2182,7 @@ class MCPManager:
             # driving the full handshake: redirect → callback → token exchange →
             # set_tokens → retry with Bearer token.
             wrapper = _SdkClientWrapper(cfg, self._loop)
-            wrapper.configure(
-                mcp_tokens_dir=self._mcp_tokens_dir,
-                tg_iface=self._tg_iface,
-            )
+            self._configure_wrapper(wrapper)
             wrapper.set_oauth(provider, interactive=True)
 
             session_task = wrapper.create_session_runner()
@@ -2199,10 +2221,7 @@ class MCPManager:
             wrapper.close()
 
             fresh = _SdkClientWrapper(cfg, self._loop)
-            fresh.configure(
-                mcp_tokens_dir=self._mcp_tokens_dir,
-                tg_iface=self._tg_iface,
-            )
+            self._configure_wrapper(fresh)
             # Do NOT call set_oauth — the non-interactive path in _session_runner
             # calls _prepare_oauth_provider, which builds the non-interactive
             # provider (chat_id=None, on_non_interactive callback) itself.
@@ -2237,12 +2256,7 @@ class MCPManager:
             self._register_wrapper(name, fresh)
             return {"success": True}
         except Exception as exc:
-            logger.warning(
-                "MCP [%s] OAuth flow failed: %s",
-                name,
-                exc,
-                exc_info=True,
-            )
+            _log_mcp_failure("MCP OAuth flow failed", exc, server=name, exc_info=True)
             return {"success": False, "error": str(exc)}
         finally:
             self._oauth_cancel_requested = False
@@ -2261,4 +2275,4 @@ class MCPManager:
             try:
                 await cb_server.stop()
             except Exception as exc:
-                logger.warning("MCP [%s] callback server stop error: %s", name, exc)
+                _log_mcp_failure("MCP callback server stop error", exc, server=name)

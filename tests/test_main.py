@@ -2248,7 +2248,10 @@ class TestRootGraphStartupContainment:
                 _run_on_inline_loop(drive())
                 outcome["clients_at_hold"] = len(started.llm_clients)
 
-            root.start(saved_default=INVALID_SAVED, graph_enabled=True, hold=hold)
+            from structlog.testing import capture_logs
+
+            with capture_logs() as structured:
+                root.start(saved_default=INVALID_SAVED, graph_enabled=True, hold=hold)
 
             # The real Scheduler was built and contained its whole-file failure.
             scheduler = root.scheduler
@@ -2262,12 +2265,15 @@ class TestRootGraphStartupContainment:
                 assert scheduler_path.read_text() == _UNPARSEABLE
             else:
                 assert scheduler_path.is_dir()
+            # Structured scheduler records (design D8) are captured independently of
+            # whether structlog is routed to stdlib in this test order.
             scheduler_warnings = [
-                r.getMessage() for r in caplog.records
-                if r.name == "scheduler" and r.levelno == logging.WARNING
-                and r.getMessage().startswith(("Could not parse scheduler file", "Could not read scheduler file"))
+                r for r in structured
+                if r.get("log_level") == "warning"
+                and r.get("event") in ("Could not parse scheduler file", "Could not read scheduler file")
             ]
             assert len(scheduler_warnings) == 1, scheduler_warnings
+            assert scheduler_warnings[0]["error_type"]
 
             # Graph prerequisite failure disabled graph alone, before helper/store/dimension work.
             TestRootStartupGraphMemory._assert_prerequisite_rejection(
@@ -2840,3 +2846,302 @@ class TestRetiredCombinedCatalogFile:
                  or "models-config" in source.read_text(encoding="utf-8"))
         ]
         assert offenders == []
+
+
+# ---------------------------------------------------------------------------
+# Tasks 1.2 / 1.3 — boot-time vault snapshot (design D1)
+# ---------------------------------------------------------------------------
+
+
+def _count_opens(monkeypatch: pytest.MonkeyPatch, target: Path) -> list[str]:
+    """Record every ``open()`` of *target* (any mode) made through builtins."""
+    opened: list[str] = []
+    real_open = builtins.open
+
+    def spy(file: Any, *args: Any, **kwargs: Any) -> Any:
+        if isinstance(file, (str, os.PathLike)) and os.path.abspath(file) == str(target):
+            opened.append(str(file))
+        return real_open(file, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", spy)
+    return opened
+
+
+class TestVaultSnapshotStartup:
+    def _start_main(
+        self, monkeypatch: pytest.MonkeyPatch, vault_text: str | None,
+    ) -> tuple[dict[str, Any], dict[str, Any], list[str]]:
+        """Run ``main.main()`` with recording config/_run seams; return their kwargs."""
+        paths = xdg_paths("agent")
+        paths.config_file.parent.mkdir(parents=True)
+        paths.config_file.write_text("placeholder = true\n")
+        if vault_text is not None:
+            paths.secrets_file.parent.mkdir(parents=True, exist_ok=True)
+            paths.secrets_file.write_text(vault_text)
+        seen_config: dict[str, Any] = {}
+        seen_run: dict[str, Any] = {}
+
+        def record_config(*_args: Any, **kwargs: Any) -> tuple[dict, object]:
+            seen_config.update(kwargs)
+            return {"paths": {}}, object()
+
+        monkeypatch.setattr(main_mod, "load_config", record_config)
+        monkeypatch.setattr(main_mod, "_run", lambda **kwargs: seen_run.update(kwargs))
+        monkeypatch.setattr("sys.argv", ["main.py", "--agent-name", "agent"])
+        opened = _count_opens(monkeypatch, paths.secrets_file)
+        main_mod.main()
+        return seen_config, seen_run, opened
+
+    def test_main_opens_the_vault_once_and_shares_the_snapshot(self, tmp_xdg, monkeypatch):
+        seen_config, seen_run, opened = self._start_main(
+            monkeypatch, '[secrets]\nKEY = "secret-abcdef"\n[values]\nHOST = "h"\n',
+        )
+        assert len(opened) == 1
+        assert seen_config["vault"] is seen_run["vault"]
+        assert seen_run["vault"].get("HOST").value == "h"
+
+    def test_retired_vault_env_override_is_ignored(self, tmp_xdg, tmp_path, monkeypatch):
+        """``SPC_VAULT_FILE`` is retired: the vault always comes from the XDG state path."""
+        decoy = tmp_path / "decoy-secrets.toml"
+        decoy.write_text('[values]\nHOST = "decoy"\n')
+        monkeypatch.setenv("SPC_VAULT_FILE", str(decoy))
+        decoy_opens = _count_opens(monkeypatch, decoy)
+        seen_config, seen_run, opened = self._start_main(
+            monkeypatch, '[values]\nHOST = "xdg-host"\n',
+        )
+        assert decoy_opens == []
+        assert len(opened) == 1
+        assert seen_config["vault"].get("HOST").value == "xdg-host"
+        assert seen_config["vault_file"] == str(xdg_paths("agent").secrets_file)
+        assert seen_run["vault"] is seen_config["vault"]
+
+    def test_run_feeds_snapshot_secrets_to_the_registry_without_reopening(
+        self, root_harness: RootHarness, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from vault import VaultSnapshot
+
+        secrets_file = root_harness.paths.secrets_file
+        secrets_file.parent.mkdir(parents=True, exist_ok=True)
+        secrets_file.write_text('[secrets]\nKEY = "secret-abcdef"\n[values]\nUSER = "admin-user"\n')
+        snapshot = VaultSnapshot.load(str(secrets_file))
+        captured: dict[str, Any] = {}
+
+        def setup_logging(*_args: Any, **kwargs: Any) -> str:
+            captured.update(kwargs)
+            return str(root_harness.paths.log_store)
+
+        monkeypatch.setattr(main_mod.agent_logging, "setup_logging", setup_logging)
+        real_run = main_mod._run
+        monkeypatch.setattr(main_mod, "_run", lambda **kw: real_run(**kw, vault=snapshot))
+        opened = _count_opens(monkeypatch, secrets_file)
+        root_harness.start()
+        needles = captured["registry"].all_needles()
+        assert "secret-abcdef" in needles and "admin-user" not in needles
+        assert opened == []
+
+
+_LEGACY_WARNING = (
+    "Vault uses the legacy flat format; all keys are treated as [secrets]. "
+    "Move them under [secrets] or [values]."
+)
+
+
+class TestVaultStartupWarnings:
+    def _start_with(
+        self, root_harness: RootHarness, monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture, vault_text: str,
+    ) -> list[logging.LogRecord]:
+        """Start the real root with *vault_text* as the snapshot; return main's WARNINGs."""
+        from vault import VaultSnapshot
+
+        secrets_file = root_harness.paths.secrets_file
+        secrets_file.parent.mkdir(parents=True, exist_ok=True)
+        secrets_file.write_text(vault_text)
+        snapshot = VaultSnapshot.load(str(secrets_file))
+        real_run = main_mod._run
+        monkeypatch.setattr(main_mod, "_run", lambda **kw: real_run(**kw, vault=snapshot))
+        caplog.set_level(logging.WARNING, logger="main")
+        root_harness.start()
+        return [r for r in caplog.records if r.name == "main" and r.levelno == logging.WARNING]
+
+    def test_legacy_flat_vault_warns_once_per_startup(self, root_harness, monkeypatch, caplog):
+        records = self._start_with(
+            root_harness, monkeypatch, caplog, 'A = "value-one"\nB = "value-two"\n',
+        )
+        assert [r.getMessage() for r in records].count(_LEGACY_WARNING) == 1
+
+    def test_short_secret_keys_warn_once_naming_keys_only(self, root_harness, monkeypatch, caplog):
+        records = self._start_with(
+            root_harness, monkeypatch, caplog,
+            '[secrets]\nPIN = "1234"\nCODE = "98765"\nLONG = "abcdef"\n[values]\nPORT = "443"\n',
+        )
+        short = [r.getMessage() for r in records if "shorter than 6" in r.getMessage()]
+        assert short == [
+            "Vault [secrets] keys shorter than 6 characters are not masked in logs: PIN, CODE"
+        ]
+        assert "1234" not in short[0] and "98765" not in short[0]
+
+
+class TestSecretRegistryWiring:
+    def test_executor_paths_carry_the_logging_registry(
+        self, root_harness: RootHarness, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        captured: dict[str, Any] = {}
+
+        def setup_logging(*_args: Any, **kwargs: Any) -> str:
+            captured["logging"] = kwargs.get("registry")
+            return str(root_harness.paths.log_store)
+
+        real_build = main_mod._build_executor_paths
+
+        def build(*args: Any, **kwargs: Any) -> Any:
+            captured["paths"] = real_build(*args, **kwargs)
+            return captured["paths"]
+
+        monkeypatch.setattr(main_mod.agent_logging, "setup_logging", setup_logging)
+        monkeypatch.setattr(main_mod, "_build_executor_paths", build)
+        root_harness.start()
+        assert captured["logging"] is not None
+        assert captured["paths"].secret_registry is captured["logging"]
+
+    def test_mcp_manager_receives_the_logging_registry(
+        self, root_harness: RootHarness, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        captured: dict[str, Any] = {}
+
+        def setup_logging(*_args: Any, **kwargs: Any) -> str:
+            captured["logging"] = kwargs.get("registry")
+            return str(root_harness.paths.log_store)
+
+        real_manager = main_mod.MCPManager
+
+        def manager(*args: Any, **kwargs: Any) -> Any:
+            captured["mcp"] = kwargs.get("secret_registry")
+            return real_manager(*args, **kwargs)
+
+        import tests.root_startup_harness as harness_mod
+
+        real_config_text = harness_mod._config_text
+
+        def config_with_disabled_mcp(*args: Any, **kwargs: Any) -> str:
+            """Add one disabled MCP server so the root constructs MCPManager without connecting."""
+            return real_config_text(*args, **kwargs) + (
+                '\n[[mcp_servers]]\nname = "off"\ntransport = "stdio"\n'
+                'command = ["true"]\nenabled = false\n'
+            )
+
+        monkeypatch.setattr(harness_mod, "_config_text", config_with_disabled_mcp)
+        monkeypatch.setattr(main_mod.agent_logging, "setup_logging", setup_logging)
+        monkeypatch.setattr(main_mod, "MCPManager", manager)
+        root_harness.start()
+        assert captured["logging"] is not None
+        assert captured["mcp"] is captured["logging"]
+
+    def test_executor_paths_carry_the_startup_vault_snapshot(
+        self, root_harness: RootHarness, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from vault import VaultSnapshot
+
+        snapshot = VaultSnapshot.from_mapping({"values": {"HOST": "synthetic-host"}})
+        captured: dict[str, Any] = {}
+        real_build = main_mod._build_executor_paths
+        real_run = main_mod._run
+
+        def build(*args: Any, **kwargs: Any) -> Any:
+            captured["paths"] = real_build(*args, **kwargs)
+            return captured["paths"]
+
+        monkeypatch.setattr(main_mod, "_build_executor_paths", build)
+        monkeypatch.setattr(main_mod, "_run", lambda **kw: real_run(**kw, vault=snapshot))
+        root_harness.start()
+        assert captured["paths"].vault is snapshot
+
+
+# ---------------------------------------------------------------------------
+# improve-log-quality 8.2 — structured startup catalog warning
+# ---------------------------------------------------------------------------
+
+class TestStartupCatalogWarning:
+    @staticmethod
+    def _run(failures, tmp_path):
+        from unittest.mock import MagicMock
+
+        import structlog
+
+        import main as main_mod
+        from model_registry import RefreshReport
+
+        registry = MagicMock()
+        registry.needs_first_start_discovery = True
+        registry.refresh.return_value = RefreshReport(
+            stale_provider_ids=tuple(f.provider_id for f in failures),
+            error_codes=tuple((f.provider_id, f.code) for f in failures),
+            failures=tuple(failures),
+        )
+        registry.restore_selection.return_value = MagicMock(active_model_id="openai/m")
+        with structlog.testing.capture_logs() as captured:
+            main_mod._refresh_model_catalog(registry, tmp_path / "models.json")
+        return [r for r in captured if r.get("event", "").startswith("Model catalog refresh failed")]
+
+    def test_specific_code_and_status_are_fields(self, tmp_path):
+        from model_registry import RefreshFailure
+
+        (warning,) = self._run(
+            [RefreshFailure("openai", "provider_request_failed", 401, "HTTPStatusError")],
+            tmp_path,
+        )
+
+        assert warning["log_level"] == "warning"
+        assert warning["provider"] == "openai"
+        assert warning["error_type"] == "provider_request_failed"
+        assert warning["http_status"] == 401
+        assert warning["cause"] == "HTTPStatusError"
+        assert "err" not in warning
+
+    def test_unclassified_failure_logs_exception_class_as_error_type(self, tmp_path):
+        from model_registry import RefreshFailure
+
+        (warning,) = self._run(
+            [RefreshFailure("openai", "discovery_failed", None, "RuntimeError")], tmp_path,
+        )
+
+        assert warning["error_type"] == "RuntimeError"
+        assert warning["code"] == "discovery_failed"
+        assert "http_status" not in warning
+
+    def test_timeout_code_is_logged(self, tmp_path):
+        from model_registry import RefreshFailure
+
+        (warning,) = self._run([RefreshFailure("openai", "discovery_timeout")], tmp_path)
+
+        assert warning["error_type"] == "discovery_timeout"
+
+
+class TestEmbeddingsUnavailableWarning:
+    """improve-log-quality 9.1: degraded embeddings are logged with error_type."""
+
+    def test_warning_carries_error_type_and_reason(self):
+        import structlog
+
+        import main as main_mod
+
+        with structlog.testing.capture_logs() as captured:
+            main_mod._warn_embeddings_unavailable(
+                "embeddings.model must be configured explicitly", "ValueError",
+            )
+
+        (warning,) = [r for r in captured if r.get("event", "").startswith("Embeddings unavailable")]
+        assert warning["log_level"] == "warning"
+        assert warning["error_type"] == "ValueError"
+        assert warning["err"] == "embeddings.model must be configured explicitly"
+
+    def test_config_level_reason_uses_a_fixed_error_type(self):
+        import structlog
+
+        import main as main_mod
+
+        with structlog.testing.capture_logs() as captured:
+            main_mod._warn_embeddings_unavailable("invalid [embeddings] table", "")
+
+        (warning,) = [r for r in captured if r.get("event", "").startswith("Embeddings unavailable")]
+        assert warning["error_type"] == "config_error"

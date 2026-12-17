@@ -9,10 +9,23 @@ from __future__ import annotations
 
 import hashlib
 import logging
+
+import agent_logging
 import os
 import re
 
 logger = logging.getLogger(__name__)
+
+
+def _log_tool_failure(
+    msg: str, exc: BaseException, *, level: int = logging.WARNING,
+    with_message: bool = True, **fields: object,
+) -> None:
+    """Record a handled built-in tool failure with ``error_type``/``err`` as fields (design D8)."""
+    agent_logging.log_failure(
+        __name__, msg, agent_logging.classify_failure(exc, with_message=with_message),
+        level=level, with_message=with_message, **fields,
+    )
 
 _CONTEXT_KEY_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
 
@@ -82,8 +95,8 @@ def _save_context(context_key: str, short_term, data_dir: str) -> None:
     path = _context_path(context_key, data_dir)
     try:
         _atomic_save_json(path, short_term.to_dict(), attempts=1)
-    except OSError:
-        logger.warning("Failed to save context for %s", context_key, exc_info=True)
+    except OSError as exc:
+        _log_tool_failure("Failed to save context", exc, context_key=context_key)
 
 
 def _load_context(context_key: str, data_dir: str, max_turns: int = 50):
@@ -98,6 +111,6 @@ def _load_context(context_key: str, data_dir: str, max_turns: int = 50):
         with open(path, "r", encoding="utf-8") as f:
             data = _json.load(f)
         return ShortTermMemory.from_dict(data, max_turns=max_turns)
-    except (OSError, _json.JSONDecodeError):
-        logger.warning("Context file corrupted for %s — starting fresh", context_key, exc_info=True)
+    except (OSError, _json.JSONDecodeError) as exc:
+        _log_tool_failure("Context file corrupted; starting fresh", exc, context_key=context_key)
         return ShortTermMemory(max_turns=max_turns)

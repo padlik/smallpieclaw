@@ -571,7 +571,8 @@ def _fire_logged(
     json_hits = [msg for msg in msgs if msg.startswith(_RUNNING)]
     prose_hits = [line for line in sinks.prose_stream.getvalue().splitlines() if _RUNNING in line]
     assert len(json_hits) == 1 and len(prose_hits) == 1, (json_hits, prose_hits)
-    assert prose_hits[0].endswith(json_hits[0])
+    # The prose renderer appends structured fields (job, job_run_id) after the message.
+    assert f"scheduler: {json_hits[0]} job=nightly" in prose_hits[0]
     return json_hits[0], prose_hits[0]
 
 

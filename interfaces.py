@@ -30,6 +30,10 @@ from model_registry import ModelRecord
 # Provider Backend Context
 # ---------------------------------------------------------------------------
 
+def _ignore_finish_reason(_reason: str) -> None:
+    """Default ``track_finish`` for contexts built without an accumulator."""
+
+
 @dataclass(frozen=True)
 class ProviderContext:
     """Narrow pinned-model context passed to a concrete provider adapter."""
@@ -44,6 +48,8 @@ class ProviderContext:
     ollama_client: Any = field(default=None, repr=False)
     graph_extraction: bool = False
     effort: EffortIntent | None = None  # admitted effective effort; None = default
+    # Report the provider's finish/stop reason for the current request (LLM_END).
+    track_finish: Callable[[str], None] = field(default=_ignore_finish_reason, repr=False)
 
 
 # ---------------------------------------------------------------------------

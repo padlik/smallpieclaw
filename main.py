@@ -55,7 +55,7 @@ from config_schema import (  # noqa: E402
     AgentConfig,
     AppConfig,
     ExecutorPaths,
-    parse_vault_content,
+    iter_secret_values,
     resolve_provider_connection,
 )
 from context_monitor import ContextMonitor  # noqa: E402
@@ -76,7 +76,7 @@ from mcp_client import MCPManager  # noqa: E402
 from mcp_uncertainty import McpUncertainty  # noqa: E402
 from model_discovery import ModelDiscovery  # noqa: E402
 from model_effort import ModelEffortStore  # noqa: E402
-from model_registry import CatalogView, ModelRegistry  # noqa: E402
+from model_registry import CatalogView, ModelRegistry, log_refresh_failures  # noqa: E402
 from model_settings import ModelCache, ModelPreference  # noqa: E402
 from models_dev_cache import ModelsDevCache  # noqa: E402
 from models_dev_catalog import ModelsDevCatalog  # noqa: E402
@@ -90,6 +90,8 @@ from telegram_interface import TelegramInterface  # noqa: E402
 from token_usage import get_registry as get_token_registry  # noqa: E402
 from tool_index import ToolIndex  # noqa: E402
 from tool_registry import ToolRegistry  # noqa: E402
+from vault import VaultSnapshot  # noqa: E402
+from secret_masking import SecretRegistry  # noqa: E402
 from conversation_io import _load_or_create_conversation_id, _save_conversation  # noqa: E402
 import migrate  # noqa: E402
 from xdg import XDGPaths, xdg_paths  # noqa: E402
@@ -136,7 +138,12 @@ def _check_migration(paths: XDGPaths, agent_name: str) -> None:
         logger.info("migrate: %s", line)
 
 
-def load_config(path: Path, vault_file: str | None = None, agent_name: str = "piclaw"):
+def load_config(
+    path: Path,
+    vault_file: str | None = None,
+    agent_name: str = "piclaw",
+    vault: VaultSnapshot | None = None,
+):
     if not path.exists():
         logger.error("Config file not found: %s", path)
         sys.exit(f"No config found. Create: {path}")
@@ -152,7 +159,7 @@ def load_config(path: Path, vault_file: str | None = None, agent_name: str = "pi
     from config_schema import parse_config
     from exceptions import ConfigError
     try:
-        app_cfg = parse_config(cfg, vault_file=vault_file, agent_name=agent_name)
+        app_cfg = parse_config(cfg, vault_file=vault_file, agent_name=agent_name, vault=vault)
     except ConfigError as exc:
         logger.error("Configuration error: %s", exc)
         sys.exit(1)
@@ -266,21 +273,35 @@ def _cleanup_old_session_logs(state_dir: str, active_conv_id: str, retention_day
                 )
 
 
-def _read_vault_secrets(vault_file: str) -> list[str]:
-    """Return all string values stored in the vault, for log redaction.
+def _load_vault_snapshot(vault_file: str) -> VaultSnapshot | None:
+    """Read and validate the vault file once; ``None`` when the file is absent.
 
-    Best-effort: returns an empty list if the vault is absent or unreadable so
-    logging setup never fails on account of the vault.
+    An invalid vault (layout, value types, TOML) stops startup with the
+    actionable ``ConfigError`` message. An absent file returns ``None`` so
+    ``parse_config`` keeps reporting a missing vault for ``sec:`` references.
     """
+    if not os.path.exists(vault_file):
+        return None
     try:
-        if not os.path.exists(vault_file):
-            return []
-        with open(vault_file, encoding="utf-8") as f:
-            vault = parse_vault_content(f.read(), vault_file, require_all_strings=False)
-        return [v for v in vault.values() if isinstance(v, str) and v]
-    except Exception as exc:  # noqa: BLE001 — redaction is best-effort
-        logger.warning("Could not read vault secrets for log redaction: %s", exc)
-        return []
+        return VaultSnapshot.load(vault_file)
+    except ConfigError as exc:
+        logger.error("Vault error: %s", exc)
+        sys.exit(1)
+
+
+def _warn_vault_layout(vault: VaultSnapshot) -> None:
+    """Log the one-per-startup vault layout warnings (key names only, never values)."""
+    if vault.legacy_flat:
+        logger.warning(
+            "Vault uses the legacy flat format; all keys are treated as [secrets]. "
+            "Move them under [secrets] or [values]."
+        )
+    short_keys = vault.short_secret_keys()
+    if short_keys:
+        logger.warning(
+            "Vault [secrets] keys shorter than 6 characters are not masked in logs: %s",
+            ", ".join(short_keys),
+        )
 
 
 def _bootstrap_dot_home(agent_name: str, xdg_state_home: str) -> tuple[str, str]:
@@ -327,6 +348,8 @@ def _build_executor_paths(
     vault_secrets: list[str],
     log_store_path: str,
     results_dir: str = "",
+    secret_registry: SecretRegistry | None = None,
+    vault: VaultSnapshot | None = None,
 ) -> ExecutorPaths:
     """Assemble the runtime filesystem/limit bundle for BuiltinExecutor.
 
@@ -349,6 +372,8 @@ def _build_executor_paths(
         nsjail_agent_dir=str(Path(__file__).parent.resolve()),
         results_dir=results_dir,
         vault_secrets=vault_secrets,
+        secret_registry=secret_registry,
+        vault=vault,
     )
 
 
@@ -358,7 +383,7 @@ def _build_embedder(embedding: EmbeddingClient) -> Callable[[str], list[float]]:
 
 
 def _make_embedding_factory(
-    app_cfg: AppConfig, vault_file: str,
+    app_cfg: AppConfig, vault_file: str, vault: VaultSnapshot | None = None,
 ) -> Callable[[threading.Event], EmbeddingClient]:
     """Return a factory building one runner-owned embedding client per event.
 
@@ -369,7 +394,7 @@ def _make_embedding_factory(
     def embedding_factory(event: threading.Event) -> EmbeddingClient:
         """Build an embedding client bound to *event* from explicit settings."""
         return EmbeddingClient(
-            app_cfg.embeddings, vault_file=vault_file, cancel_event=event,
+            app_cfg.embeddings, vault_file=vault_file, cancel_event=event, vault=vault,
         )
 
     return embedding_factory
@@ -492,6 +517,7 @@ def _build_graph_memory(
     builtin: BuiltinExecutor,
     vault_file: str,
     embedder_fn: Callable[[str], list[float]],
+    vault: VaultSnapshot | None = None,
 ) -> tuple[GraphMemoryStore | None, GraphMemoryWriter | None]:
     """Initialise graph memory (opt-in) and wire it into agent + executor.
 
@@ -503,7 +529,7 @@ def _build_graph_memory(
         return None, None
 
     try:
-        prepared = resolve_graph_startup(app_cfg, vault_file=vault_file)
+        prepared = resolve_graph_startup(app_cfg, vault_file=vault_file, vault=vault)
     except GraphPrerequisiteError as exc:
         logger.warning(
             "Graph memory initialisation failed (continuing without it): %s",
@@ -569,7 +595,11 @@ def main():
         if not paths.config_file.exists():
             sys.exit(f"No config found. Create: {paths.config_file}")
 
-        cfg, app_cfg = load_config(paths.config_file, vault_file=str(paths.secrets_file), agent_name=agent_name)
+        # The vault is read exactly once per process; every consumer uses this snapshot.
+        vault = _load_vault_snapshot(str(paths.secrets_file))
+        cfg, app_cfg = load_config(
+            paths.config_file, vault_file=str(paths.secrets_file), agent_name=agent_name, vault=vault,
+        )
         _warn_relative_paths(cfg)
 
         workspace_dir = os.path.abspath(os.path.expanduser(
@@ -590,24 +620,29 @@ def main():
             workspace_dir=workspace_dir,
             agent_name=agent_name,
             shutdown=shutdown,
+            vault=vault if vault is not None else VaultSnapshot.empty(),
         )
 
 
 def _flush_log_store_on_safe_error(
     exc_type: type[BaseException] | None, exc: BaseException | None, _tb: object,
 ) -> bool:
-    """Drain the SQLite log sink when the root unwinds on a safe ordinary error.
+    """Drain the SQLite log sink when the root unwinds on a safe error.
 
-    Success flushes separately after the "Agent stopped." report. Unconfirmed
-    graph stop or owner drain keeps the sink (and its writer) alive with the
-    other retained dependencies, and non-``Exception`` exits are left alone.
-    A flush fault never masks the original error (it is reported on stderr,
-    since the log sink itself is what failed). Always returns False so the
-    original exception propagates.
+    Safe errors are ordinary exceptions and fatal startup exits
+    (``SystemExit`` with a non-zero code, e.g. invalid ``[security]`` config),
+    so their records and BOOT_END are persisted. Success flushes separately
+    after the "Agent stopped." report. Unconfirmed graph stop or owner drain
+    keeps the sink (and its writer) alive with the other retained
+    dependencies, and other non-``Exception`` exits are left alone. A flush
+    fault never masks the original error (it is reported on stderr, since the
+    log sink itself is what failed). Always returns False so the original
+    exception propagates.
     """
+    fatal_exit = isinstance(exc, SystemExit) and exc.code not in (None, 0)
     if (
         exc is None
-        or not isinstance(exc, Exception)
+        or not (isinstance(exc, Exception) or fatal_exit)
         or isinstance(exc, (GraphMemoryStopError, DrainUnconfirmedError))
     ):
         return False
@@ -623,127 +658,150 @@ def _run(
     downloads_dir, tmp_dir, workspace_dir,
     agent_name,
     shutdown: ShutdownRequest | None = None,
+    vault: VaultSnapshot | None = None,
 ):
     """Core startup after PID lock is acquired.
 
     *shutdown* is the daemon's sticky stop request (a fresh one when omitted).
+    *vault* is the boot-time vault snapshot built by ``main()``; callers that
+    omit it get one loaded here (empty when the vault file is absent).
     """
     if shutdown is None:
         shutdown = ShutdownRequest()
+    if vault is None:
+        vault = _load_vault_snapshot(str(paths.secrets_file)) or VaultSnapshot.empty()
     # Re-initialise logging with the resolved XDG log paths and structlog dual sink.
-    # Vault secret values are passed so they are redacted from every log record.
+    # The secret registry is passed so its values are redacted from every log record.
     # The graph-memory component log is routed explicitly (see ADR-0023).
-    _known_secrets = _read_vault_secrets(str(paths.secrets_file))
+    # One masking set (design D2): [secrets] values, declared config credentials,
+    # MCP env/headers values; OAuth tokens are registered at run time.
+    secret_registry = SecretRegistry.from_boot(
+        vault,
+        mcp_servers=app_cfg.mcp_servers,
+        config_values=iter_secret_values(app_cfg, vault=vault),
+    )
     log_store_path = agent_logging.setup_logging(
         str(paths.log_file),
         db_path=str(paths.log_store),
         graph_memory_log=str(paths.graph_memory_log),
         backup_count=int(cfg.get("paths", {}).get("log_backup_count", 30)),
-        secret_values=_known_secrets,
+        registry=secret_registry,
     )
-    # Saved scheduled selectors are redacted with the same startup secrets,
-    # under the same >= 6-character needle policy as log ingestion.
-    selector_redactor = functools.partial(
-        redact_vault_secrets,
-        secrets=tuple(s for s in _known_secrets if len(s) >= 6),
-        placeholder="***REDACTED***",
-    )
-
-    os.makedirs(downloads_dir, exist_ok=True)
-    os.makedirs(tmp_dir, exist_ok=True)
-    # nsjail_state_dir == paths.state_home — kept as a local alias since it's
-    # referenced heavily below (trusted_dirs.json, conversations, session_logs).
-    nsjail_state_dir = str(paths.state_home)
-    conversation_id = _load_or_create_conversation_id(nsjail_state_dir)
-    conversations_dir = os.path.join(nsjail_state_dir, "conversations")
-    os.makedirs(conversations_dir, mode=0o700, exist_ok=True)
-    try:
-        os.chmod(conversations_dir, 0o700)
-    except OSError:
-        pass
-    try:
-        _cleanup_old_session_logs(
-            nsjail_state_dir, conversation_id, app_cfg.agent.session_logs_retention_days
-        )
-    except OSError:
-        logger.warning("session_logs retention cleanup failed", exc_info=True)
-    os.environ["TMPDIR"] = tmp_dir
-    os.environ["TMP"] = tmp_dir
-    os.environ["TEMP"] = tmp_dir
-    logger.info("Downloads dir: %s | Tmp dir: %s", downloads_dir, tmp_dir)
-
-    # Per-session temp dir for nsjail /tmp bind mount — persists across nsjail
-    # invocations within a session, cleaned up at agent shutdown.
-    nsjail_session_tmpdir = tempfile.mkdtemp(prefix="nsjail-tmp-")
-    logger.info("nsjail session tmpdir: %s", nsjail_session_tmpdir)
-
-    vault_file = str(paths.secrets_file)
-    vault_secrets = _read_vault_secrets(vault_file)
-    data_dir = str(paths.data_home)
-    # Skills live in the agent dot-home (ADR-0028); the one-time migration
-    # from the legacy XDG state skills dir happens inside the bootstrap helper.
-    skills_dir_abs, results_dir_abs = _bootstrap_dot_home(agent_name, nsjail_state_dir)
-
-    # Frozen three-tier path policy (ADR-0026) — constructed once at startup;
-    # invalid [security] config fails startup (fail closed, no fallback).
-    try:
-        path_policy = PathPolicy.create(
-            agent_name=agent_name,
-            workspace_dir=workspace_dir,
-            downloads_dir=downloads_dir,
-            tmp_dir=tmp_dir,
-            skills_dir=skills_dir_abs,
-            results_dir=results_dir_abs,
-            data_home=str(paths.data_home),
-            state_home=str(paths.state_home),
-            config_home=str(paths.config_home),
-            vault_path=vault_file,
-            config_path=str(paths.config_file),
-            prohibited_dirs=app_cfg.security.prohibited_dirs,
-            allowed_dirs=app_cfg.security.allowed_dirs,
-        )
-    except ConfigError as exc:
-        logger.error("Invalid [security] configuration: %s", exc)
-        sys.exit(1)
-
-    # Separate step cap for scheduled/background agents (chat sessions use max_iterations)
-    _raw_sched_max = app_cfg.agent.scheduled_max_iterations
-    scheduled_max_iter = min(_raw_sched_max, 500) if _raw_sched_max > 0 else 500
-
-    executor_paths = _build_executor_paths(
-        cfg, paths, data_dir, skills_dir_abs, tmp_dir, downloads_dir, workspace_dir,
-        nsjail_state_dir, nsjail_session_tmpdir,
-        vault_file, vault_secrets, log_store_path,
-        results_dir=results_dir_abs,
-    )
-
-    logger.info("Initialising components...")
-
-    # Root-owned model services are closed on every exit of _run — normal,
-    # exceptional, and setup failures after allocation: the one explicit root
-    # embedding client and the discovery HTTP clients. One bounded exception:
-    # when graph worker termination is unconfirmed (GraphMemoryStopError), the
-    # root embedding client the worker may still use is left open; discovery
-    # clients still close. There is no standing chat client; ordinary runs
-    # build their own pinned client per admission.
-    retain_graph_dependencies = False
-
-    def close_root_embedding() -> None:
-        """Close the root embedding unless a live graph worker may still use it."""
-        if not retain_graph_dependencies:
-            root_embedding.close()
-
+    # Root resources are owned from logging setup onward, so every exit after
+    # this point (fatal config error, ordinary failure, stop or success) unwinds
+    # here. Pushed first so it runs last: the log store flush, after BOOT_END.
     with contextlib.ExitStack() as root_resources:
-        # Pushed first so it runs last, after every root client below closed.
         root_resources.push(_flush_log_store_on_safe_error)
+        # Startup that ends before Telegram post-initialisation (fatal config
+        # error, failure or stop) still records BOOT_END here; finish_startup()
+        # is idempotent, so the normal path (post-init already finished) emits
+        # nothing more. LIFO: this runs before the log store flush. No digest
+        # is delivered.
+        root_resources.callback(agent_logging.finish_startup)
+        agent_logging.emit_boot_begin(agent_name)
+        _warn_vault_layout(vault)
+        # Saved scheduled selectors are redacted with the same startup secrets,
+        # under the same >= 6-character needle policy as log ingestion.
+        selector_redactor = functools.partial(
+            redact_vault_secrets,
+            secrets=secret_registry.log_needles(),
+            placeholder="***REDACTED***",
+        )
+
+        os.makedirs(downloads_dir, exist_ok=True)
+        os.makedirs(tmp_dir, exist_ok=True)
+        # nsjail_state_dir == paths.state_home — kept as a local alias since it's
+        # referenced heavily below (trusted_dirs.json, conversations, session_logs).
+        nsjail_state_dir = str(paths.state_home)
+        conversation_id = _load_or_create_conversation_id(nsjail_state_dir)
+        conversations_dir = os.path.join(nsjail_state_dir, "conversations")
+        os.makedirs(conversations_dir, mode=0o700, exist_ok=True)
+        try:
+            os.chmod(conversations_dir, 0o700)
+        except OSError:
+            pass
+        try:
+            _cleanup_old_session_logs(
+                nsjail_state_dir, conversation_id, app_cfg.agent.session_logs_retention_days
+            )
+        except OSError:
+            logger.warning("session_logs retention cleanup failed", exc_info=True)
+        os.environ["TMPDIR"] = tmp_dir
+        os.environ["TMP"] = tmp_dir
+        os.environ["TEMP"] = tmp_dir
+        logger.info("Downloads dir: %s | Tmp dir: %s", downloads_dir, tmp_dir)
+
+        # Per-session temp dir for nsjail /tmp bind mount — persists across nsjail
+        # invocations within a session, cleaned up at agent shutdown.
+        nsjail_session_tmpdir = tempfile.mkdtemp(prefix="nsjail-tmp-")
+        logger.info("nsjail session tmpdir: %s", nsjail_session_tmpdir)
+
+        vault_file = str(paths.secrets_file)
+        vault_secrets = list(vault.secret_values())
+        data_dir = str(paths.data_home)
+        # Skills live in the agent dot-home (ADR-0028); the one-time migration
+        # from the legacy XDG state skills dir happens inside the bootstrap helper.
+        skills_dir_abs, results_dir_abs = _bootstrap_dot_home(agent_name, nsjail_state_dir)
+
+        # Frozen three-tier path policy (ADR-0026) — constructed once at startup;
+        # invalid [security] config fails startup (fail closed, no fallback).
+        try:
+            path_policy = PathPolicy.create(
+                agent_name=agent_name,
+                workspace_dir=workspace_dir,
+                downloads_dir=downloads_dir,
+                tmp_dir=tmp_dir,
+                skills_dir=skills_dir_abs,
+                results_dir=results_dir_abs,
+                data_home=str(paths.data_home),
+                state_home=str(paths.state_home),
+                config_home=str(paths.config_home),
+                vault_path=vault_file,
+                config_path=str(paths.config_file),
+                prohibited_dirs=app_cfg.security.prohibited_dirs,
+                allowed_dirs=app_cfg.security.allowed_dirs,
+            )
+        except ConfigError as exc:
+            logger.error("Invalid [security] configuration: %s", exc)
+            sys.exit(1)
+
+        # Separate step cap for scheduled/background agents (chat sessions use max_iterations)
+        _raw_sched_max = app_cfg.agent.scheduled_max_iterations
+        scheduled_max_iter = min(_raw_sched_max, 500) if _raw_sched_max > 0 else 500
+
+        executor_paths = _build_executor_paths(
+            cfg, paths, data_dir, skills_dir_abs, tmp_dir, downloads_dir, workspace_dir,
+            nsjail_state_dir, nsjail_session_tmpdir,
+            vault_file, vault_secrets, log_store_path,
+            results_dir=results_dir_abs,
+            secret_registry=secret_registry,
+            vault=vault,
+        )
+
+        logger.info("Initialising components...")
+
+        # Root-owned model services are closed on every exit of _run — normal,
+        # exceptional, and setup failures after allocation: the one explicit root
+        # embedding client and the discovery HTTP clients. One bounded exception:
+        # when graph worker termination is unconfirmed (GraphMemoryStopError), the
+        # root embedding client the worker may still use is left open; discovery
+        # clients still close. There is no standing chat client; ordinary runs
+        # build their own pinned client per admission.
+        retain_graph_dependencies = False
+
+        def close_root_embedding() -> None:
+            """Close the root embedding unless a live graph worker may still use it."""
+            if not retain_graph_dependencies:
+                root_embedding.close()
+
         root_embedding = EmbeddingClient(
-            app_cfg.embeddings, vault_file=vault_file,
+            app_cfg.embeddings, vault_file=vault_file, vault=vault,
         )
         root_resources.callback(close_root_embedding)
         if not root_embedding.available:
-            logger.warning(
-                "Embeddings unavailable (%s); tool search and results recall run degraded.",
+            _warn_embeddings_unavailable(
                 app_cfg.embeddings.unavailable_reason or root_embedding.unavailable_reason,
+                "" if app_cfg.embeddings.unavailable_reason else root_embedding.unavailable_error_type,
             )
         discovery_http = root_resources.enter_context(
             httpx.Client(follow_redirects=False, trust_env=False)
@@ -753,7 +811,7 @@ def _run(
             app_cfg.providers,
             ModelCache(paths.models_cache_file),
             ModelDiscovery(discovery_http),
-            functools.partial(resolve_provider_connection, vault_file=vault_file),
+            functools.partial(resolve_provider_connection, vault=vault),
             selector_redactor=selector_redactor,
             preference=ModelPreference(paths.model_selection_file),
             # Separate per-model effort intent; loaded at construction, never auto-written.
@@ -779,6 +837,7 @@ def _run(
                 data_dir=data_dir,
                 skills_dir_abs=skills_dir_abs,
                 vault_file=vault_file,
+                vault=vault,
                 path_policy=path_policy,
                 executor_paths=executor_paths,
                 scheduled_max_iter=scheduled_max_iter,
@@ -815,6 +874,19 @@ def _cancel_runs_after_stop(
     return guarded
 
 
+def _warn_embeddings_unavailable(reason: str, error_type: str) -> None:
+    """Log degraded embeddings with ``error_type`` and the fixed, value-free reason.
+
+    ``error_type`` is the settings failure's class; a config-level reason
+    (from parsing ``[embeddings]``) has none and is logged as ``config_error``.
+    """
+    agent_logging.log_failure(
+        __name__,
+        "Embeddings unavailable; tool search and results recall run degraded",
+        agent_logging.FailureInfo(error_type or "config_error", None, reason),
+    )
+
+
 def _refresh_model_catalog(model_registry: ModelRegistry, cache_file: Path) -> None:
     """Select the startup Main: the saved selection, else the first cached candidate.
 
@@ -830,12 +902,7 @@ def _refresh_model_catalog(model_registry: ModelRegistry, cache_file: Path) -> N
     """
     if model_registry.needs_first_start_discovery:
         report = model_registry.refresh()
-        for provider_id, code in report.error_codes:
-            if provider_id in report.stale_provider_ids:
-                logger.warning(
-                    "Model catalog refresh failed for provider %s (%s); keeping last-good entries as stale.",
-                    provider_id, code,
-                )
+        log_refresh_failures(report, __name__)
         if not report.persisted:
             logger.warning(
                 "Model cache could not be saved to %s; continuing with this session's discovery. "
@@ -879,6 +946,7 @@ def _run_with_model_services(
     data_dir: str,
     skills_dir_abs: str,
     vault_file: str,
+    vault: VaultSnapshot,
     path_policy: PathPolicy,
     executor_paths: ExecutorPaths,
     scheduled_max_iter: int,
@@ -932,7 +1000,10 @@ def _run_with_model_services(
     mcp_server_cfgs = cfg.get("mcp_servers", [])
     if mcp_server_cfgs and _startup_phase(shutdown, "MCP connect"):
         logger.info("Initialising %d MCP server(s)...", len(mcp_server_cfgs))
-        mcp_manager = MCPManager(mcp_server_cfgs, mcp_tokens_dir=paths.mcp_tokens_dir)
+        mcp_manager = MCPManager(
+            mcp_server_cfgs, mcp_tokens_dir=paths.mcp_tokens_dir,
+            secret_registry=executor_paths.secret_registry,
+        )
         try:
             mcp_manager.connect_all()
             mcp_tools = mcp_manager.get_tools()
@@ -1057,7 +1128,7 @@ def _run_with_model_services(
     # register_run, not by the runtime. Each runner owns its embedding client.
     agent_runtime = AgentRuntime(
         agent_cfg=app_cfg.agent,
-        embedding_factory=_make_embedding_factory(app_cfg, vault_file),
+        embedding_factory=_make_embedding_factory(app_cfg, vault_file, vault),
         paths=executor_paths,
         tool_index=index,
         base_memory=memory,
@@ -1094,7 +1165,7 @@ def _run_with_model_services(
     # it consults neither the model catalog nor Main.
     _embedder_fn = _build_embedder(root_embedding)
     graph_memory_store, graph_memory_writer = (
-        _build_graph_memory(app_cfg, paths, agent, builtin, vault_file, _embedder_fn)
+        _build_graph_memory(app_cfg, paths, agent, builtin, vault_file, _embedder_fn, vault)
         if _startup_phase(shutdown, "graph memory start")
         else (None, None)
     )

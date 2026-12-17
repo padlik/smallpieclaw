@@ -2,10 +2,21 @@
 
 ### Requirement: Failure records carry a classified cause
 
-Every failure record — TOOL_FAILED, LLM_FAILED, and every WARNING or ERROR record emitted for a handled failure — MUST carry `error_type` and, when an HTTP status is known, `http_status`. `error_type` MUST be determined as follows: a failed result's non-empty `error_type`; otherwise an exception's `code` attribute when it is a lowercase snake_case string; otherwise the exception class name; a failed result without any `error_type` is `tool_error`. `http_status` MUST come from the result's `http_status`, the exception's `http_status`, or the exception's `response.status_code`, in that order.
+Every failure record — TOOL_FAILED, LLM_FAILED, and every WARNING or ERROR record emitted for a handled failure — MUST carry `error_type` and, when an HTTP status is known, `http_status`.
 
 Feature: Log error cause capture
 Rule: A reader can group, count and filter failures by cause with an equality predicate, without parsing message text.
+
+#### Scenario: Grouping failures by cause
+- **GIVEN** the store holds TOOL_FAILED records for the last day
+- **WHEN** a reader groups them by `error_type`
+- **THEN** every TOOL_FAILED record falls in a non-NULL group
+
+### Requirement: Failure cause fields are derived in a fixed order
+
+`error_type` MUST be determined as follows: a failed result's non-empty `error_type`; otherwise an exception's `code` attribute when it is a lowercase snake_case string; otherwise the exception class name; a failed result without any `error_type` is `tool_error`. `http_status` MUST come from the result's `http_status`, the exception's `http_status`, or the exception's `response.status_code`, in that order.
+
+Feature: Log error cause capture
 
 #### Scenario: Error code from an application exception
 - **GIVEN** a provider's model list request is answered with HTTP status 401 and model discovery raises its error with code `provider_request_failed`
@@ -32,10 +43,10 @@ Rule: A reader can group, count and filter failures by cause with an equality pr
 - **WHEN** the TOOL_FAILED record is written
 - **THEN** it carries `error_type = "tool_error"`
 
-#### Scenario: Grouping failures by cause
-- **GIVEN** the store holds TOOL_FAILED records for the last day
-- **WHEN** a reader groups them by `error_type`
-- **THEN** every TOOL_FAILED record falls in a non-NULL group
+#### Scenario: Class-free sites override the derivation order
+- **GIVEN** a failure at one of the two sites of "Class-free failure sites carry a fixed cause"
+- **WHEN** the failure is logged
+- **THEN** that requirement overrides this derivation order and the record carries the site's fixed `error_type`
 
 ### Requirement: A specific failure code is never collapsed silently
 
@@ -79,6 +90,39 @@ Feature: Log error cause capture
 - **GIVEN** a component whose contract forbids retaining an HTTP exception's message
 - **WHEN** it logs a handled failure
 - **THEN** the record carries `error_type`, `http_status` and the cause class, and no exception message
+
+#### Scenario: Class-free sites override the withheld-message cause rule
+- **GIVEN** a handled failure at one of the two sites of "Class-free failure sites carry a fixed cause"
+- **WHEN** it is logged without the message
+- **THEN** that requirement overrides the cause-class rule and the record carries no cause class or `http_status`
+
+### Requirement: Class-free failure sites carry a fixed cause
+
+A site whose contract forbids logging anything derived from the exception MUST log a fixed `error_type` and no message, class, `http_status` or traceback. This overrides "Failure cause fields are derived in a fixed order" and the withheld-message cause rule of "Handled failures that continue work are explained" for exactly two sites: a scheduled-job spawn exception (`launch_failed`) and a Telegram `/models` refresh exception (`catalog_refresh_failed`).
+
+Feature: Log error cause capture
+
+#### Scenario: Class-free spawn failure carries a fixed cause
+- **GIVEN** the scheduler's spawn call for job `nightly` raises an unexpected exception
+- **WHEN** the scheduler logs the handled failure
+- **THEN** an ERROR carries `job = "nightly"` and `error_type = "launch_failed"`
+- **AND** it carries no exception message, class or traceback
+
+#### Scenario: Unexpected /models refresh exception carries a fixed cause
+- **GIVEN** the model registry's refresh raises an unexpected exception during `/models`
+- **WHEN** the handler logs the handled failure and shows the last known catalog
+- **THEN** a WARNING carries `error_type = "catalog_refresh_failed"` and no exception message or class
+
+### Requirement: Class-only records name the cause class
+
+Where a record withholds the message and its `error_type` is a code rather than the exception class name, the record MUST carry the exception class as `cause`.
+
+Feature: Log error cause capture
+
+#### Scenario: Registry code with a different class
+- **GIVEN** a Telegram handler catches a model registry error with code `credential_resolution_failed`
+- **WHEN** it logs the handled failure without the message
+- **THEN** the record carries `error_type = "credential_resolution_failed"` and `cause = "ModelRegistryError"`
 
 ### Requirement: Steps that end without an accepted action are recorded
 

@@ -86,10 +86,24 @@ def chat(
     if error is not None:
         raise_provider_api_error(error)
 
-    usage = data.get("usage") or {}
-    if isinstance(usage, dict):
-        ctx.track_usage(usage.get("prompt_tokens", 0), usage.get("completion_tokens", 0))
+    report_usage_and_finish(ctx, data)
     return parse_chat_response(data, tools=tools is not None)
+
+
+def report_usage_and_finish(ctx: ProviderContext, data: dict[str, Any]) -> None:
+    """Report usage and the first choice's finish reason, when the reply has them.
+
+    OpenAI-compatible services may omit either; nothing is reported then, so
+    LLM_END carries only values the provider actually returned.
+    """
+    usage = data.get("usage")
+    if isinstance(usage, dict) and usage:
+        ctx.track_usage(usage.get("prompt_tokens", 0), usage.get("completion_tokens", 0))
+    choices = data.get("choices")
+    if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+        reason = choices[0].get("finish_reason")
+        if isinstance(reason, str) and reason:
+            ctx.track_finish(reason)
 
 
 def parse_chat_response(data: dict[str, Any], *, tools: bool) -> str | ChatResponse:
