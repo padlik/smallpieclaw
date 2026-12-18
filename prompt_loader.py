@@ -367,6 +367,10 @@ class PromptLoader:
 # High-level builder
 # ---------------------------------------------------------------------------
 
+#: Explicit template families accepted by :func:`build_system_prompt`.
+TEMPLATE_FAMILIES = frozenset({"system", "sub-agent"})
+
+
 def build_system_prompt(
     *,
     tool_index,
@@ -388,6 +392,7 @@ def build_system_prompt(
     prompts_dir: Optional[str] = None,
     parent_context_section: str = "",
     model_catalog_view: CatalogView | None = None,
+    template_family: Optional[str] = None,
 ) -> tuple[str, int]:
     """Build the full system prompt for the ReAct agent.
 
@@ -401,9 +406,25 @@ def build_system_prompt(
     ``model_catalog_view`` (optional) is forwarded to ``format_models`` and
     ``format_tools`` on every path, including the legacy fallback.
 
+    ``template_family`` (optional, ``"system"`` or ``"sub-agent"``) selects
+    the Markdown directory independently of ``mode``, which only filters
+    sections. When omitted, the legacy inference applies: ``mode ==
+    "sub-agent"`` selects the child directory, any other mode the system one.
+    New runtime callers should pass the family explicitly.
+    A missing ``prompts/system`` always takes the legacy Python path; a
+    missing child directory falls back to system Markdown with ``mode``.
+
     Returns:
         ``(prompt_text, estimated_tokens)``.
+
+    Raises:
+        ValueError: If ``template_family`` is given but unsupported.
     """
+    if template_family is not None and template_family not in TEMPLATE_FAMILIES:
+        raise ValueError(
+            f"Unsupported template_family {template_family!r}; "
+            f"expected one of {sorted(TEMPLATE_FAMILIES)}"
+        )
     if prompts_dir is None:
         prompts_dir = os.path.join(os.path.dirname(__file__), "prompts")
 
@@ -436,8 +457,12 @@ def build_system_prompt(
             model_catalog_view=model_catalog_view,
         )
 
-    # Choose variant directory: sub-agent prompts live under prompts/sub-agent
-    variant = mode if mode == "sub-agent" else "system"
+    # Choose variant directory: explicit family wins; otherwise legacy
+    # inference (sub-agent prompts live under prompts/sub-agent).
+    if template_family is not None:
+        variant = template_family
+    else:
+        variant = "sub-agent" if mode == "sub-agent" else "system"
     variant_dir = Path(prompts_dir) / variant
     if not variant_dir.exists():
         # Graceful fallback to system prompts when the requested variant is missing

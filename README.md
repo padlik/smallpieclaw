@@ -49,6 +49,13 @@ pip install -r requirements.txt
 
 ## Configure Basics
 
+### Upgrade note: prompt template selection
+
+If you set `[agent].creativity_mode = "sub-agent"`, Main (including `/resume`),
+on-demand, scheduled, and diagnostic runs now use the system prompt templates.
+The setting still controls section filtering; only plan steps use the sub-agent
+templates. No configuration change is needed.
+
 ### Secrets & environment references
 
 Any **string** value in `config.toml` can reference a secret or environment variable:

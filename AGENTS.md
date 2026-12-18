@@ -229,7 +229,7 @@ Run a single test: `pytest tests/test_react_loop.py::TestExtractJsonCandidates::
 | `token_usage.py` | Per-model daily prompt/completion counters; thread-safe registry |
 | `execution_plan.py` | DAG-based plan generation and execution with parallel/sequential orchestration |
 | `strategy_memory.py` | Learned task-type-to-approach persistence and context injection |
-| `prompt_loader.py` | Jinja2-based prompt section management with validation and mode filtering |
+| `prompt_loader.py` | Jinja2-based prompt section management with validation and mode filtering. `build_system_prompt` takes an optional `template_family` (`system` or `sub-agent`; anything else raises `ValueError`) that selects the Markdown directory independently of `mode`, which only filters sections; when omitted, direct callers keep legacy inference (`mode == "sub-agent"` → child directory). Live assembly (`react_loop._assemble_system_prompt`) always passes it: Main (incl. `/resume`), on-demand, scheduled and diagnostic runs use `system` filtered by the configured `creativity_mode` (even when it is named `sub-agent`); only plan steps (depth-gated `prompt_variant == "sub-agent"`) use `sub-agent` with `sub-agent` filtering and render their parent summary. Other depth-1 variants (e.g. `planner`) change filtering only. Fallbacks: missing `prompts/system` → legacy Python template (even if the child directory exists); missing child directory → system Markdown with the original mode |
 | `error_registry.py` | Error type registry with retry policies for agent recovery |
 
 ## Testing

@@ -1083,6 +1083,10 @@ def _assemble_system_prompt(
 
     parent_context_section = _format_parent_context(ctx)
     _sub_agent_prompt_variant = ctx._prompt_variant if ctx.depth >= 1 else None
+    # Template family is chosen explicitly so a creativity mode that happens
+    # to be named "sub-agent" never selects the child Markdown: only the
+    # depth-gated plan-step override does. Section filtering stays on mode.
+    template_family = "sub-agent" if _sub_agent_prompt_variant == "sub-agent" else "system"
     # Absent view keeps the legacy builder call shape exactly.
     view_kwargs = {} if view is None else {"model_catalog_view": view}
 
@@ -1106,6 +1110,7 @@ def _assemble_system_prompt(
         results_top_k=0 if _graph_context_section else 2,
         parent_context_section=parent_context_section,
         mode=_sub_agent_prompt_variant or ctx.creativity_mode,
+        template_family=template_family,
         **view_kwargs,
     )
     return system

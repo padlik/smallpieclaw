@@ -487,3 +487,253 @@ class TestReactContextPropagation:
         assert result == "done"
         assert captured["context_payload"] == {"parent_goal": "check disk"}
         assert captured["prompt_variant"] == "sub-agent"
+
+
+# ---------------------------------------------------------------------------
+# Live route template family vs. section mode
+# (decouple-prompt-routing-from-creativity)
+# ---------------------------------------------------------------------------
+
+from functools import partial  # noqa: E402
+
+from config_schema import AgentConfig  # noqa: E402
+from prompt_loader import build_system_prompt as _real_build_system_prompt  # noqa: E402
+from tests.test_agent_runtime_characterization import (  # noqa: E402,F401
+    make_runner,
+    pin_a,
+    registry,
+)
+
+
+@pytest.fixture
+def child_runner(make_runner):  # noqa: F811 - delegates to imported fixture
+    """Real ``SubAgentRunner`` factory on an admitted pin (characterization fixture)."""
+    return make_runner
+
+_SYSTEM_MARKER = "You are a home-server management agent."
+_CHILD_MARKER = "You are a focused sub-agent"
+_ONDEMAND_SENTINEL = "PARENT-SENTINEL-ONDEMAND-7f3a"
+_PLAN_SENTINEL = "PARENT-SENTINEL-PLANSTEP-91c2"
+
+
+def _render_live(ctx, goal: str = "route goal", prompts_dir=None) -> str:
+    """Render *ctx* through ``react_loop._assemble_system_prompt``.
+
+    Uses the real Markdown loader (the repository ``prompts/`` tree unless a
+    fixture *prompts_dir* is supplied); only dynamic collaborator formatting
+    is stubbed.
+    """
+    from react_loop import _assemble_system_prompt
+
+    builder = (
+        _real_build_system_prompt if prompts_dir is None
+        else partial(_real_build_system_prompt, prompts_dir=str(prompts_dir))
+    )
+    with patch("react_loop._build_system_prompt", builder), \
+         patch("prompt_builder.format_tools", return_value="No tools."), \
+         patch("prompt_builder.format_skills", return_value=""), \
+         patch("prompt_builder.format_models", return_value=""), \
+         patch("prompt_builder.format_log_section", return_value="Log."):
+        return _assemble_system_prompt(ctx, goal, model_catalog_view=None)
+
+
+def _capture_run_ctx(run):
+    """Invoke *run* with the ReAct loop replaced; return the built context."""
+    captured: dict = {}
+
+    def _fake_loop(ctx, *_a, **_k):
+        captured["ctx"] = ctx
+        return "ok"
+
+    with patch("agent_controller.react_loop", side_effect=_fake_loop):
+        run()
+    return captured["ctx"]
+
+
+def _main_ctx(make_agent_controller, mode: str):
+    ctrl = make_agent_controller(agent_cfg=AgentConfig(creativity_mode=mode))
+    return _capture_run_ctx(lambda: ctrl.run("main goal"))
+
+
+def _main_resume_ctx(make_agent_controller, tmp_path, mode: str):
+    from call_attempt_state import CallAttemptState
+    from checkpoint_store import CheckpointStore
+
+    store = CheckpointStore(str(tmp_path))
+    store.save("r-0a1b2c3d", {
+        "format_version": 2,
+        "trace_id": "r-0a1b2c3d",
+        "user_goal": "main goal",
+        "messages": [{"role": "user", "content": "main goal"}],
+        "step": 1, "goal_idx": 0, "max_steps": 8, "json_fail_streak": 0,
+        "model_id": "canonical-test-id",
+        "attempt_state": CallAttemptState().to_dict(),
+        "error_info": {"type": "timeout", "message": "t", "retryable": True, "detail": ""},
+        "created_at": "2026-12-18T10:00:00Z",
+    })
+    llm = MagicMock()
+    llm._active_idx = 0
+    llm.llm_cfg = {"id": "canonical-test-id", "model": "upstream"}
+    ctrl = make_agent_controller(
+        llm=llm, checkpoint_store=store,
+        agent_cfg=AgentConfig(creativity_mode=mode),
+    )
+    ctx = _capture_run_ctx(lambda: ctrl.run("main goal", resume_from="r-0a1b2c3d"))
+    assert ctx.trace_id == "r-0a1b2c3d"
+    return ctx
+
+
+def _child_ctx(child_runner, mode: str, *, payload=None, variant=None, label="on-demand"):
+    runner = child_runner(
+        agent_cfg=AgentConfig(creativity_mode=mode),
+        context_payload=payload,
+        prompt_variant=variant,
+        label=label,
+    )
+    return _capture_run_ctx(lambda: runner.run("child task"))
+
+
+def _mode_fixture(root):
+    """Family-marked, mode-specific Markdown sections for filtering checks.
+
+    Like the real templates, only the child family references
+    ``{{ parent_context }}``.
+    """
+    for family in ("system", "sub-agent"):
+        d = root / family
+        d.mkdir()
+        parent_ref = "{{ parent_context }}" if family == "sub-agent" else ""
+        (d / "marker.md").write_text(
+            f"---\nsection: marker\norder: 1\nmode: all\n---\nFAMILY={family}\n"
+            + parent_ref
+        )
+        for order, mode in enumerate(("sub-agent", "default", "planner"), start=2):
+            (d / f"{mode}.md").write_text(
+                f"---\nsection: only-{mode}\norder: {order}\nmode: {mode}\n---\n"
+                f"SECTION={mode}\n"
+            )
+
+
+class TestLiveRouteFamilyRealMarkdown:
+    """Real ``prompts/`` Markdown through the live assembly path."""
+
+    @pytest.mark.parametrize("mode", ["default", "sub-agent"])
+    def test_main_uses_system_markdown(self, make_agent_controller, mode):
+        prompt = _render_live(_main_ctx(make_agent_controller, mode))
+        assert _SYSTEM_MARKER in prompt
+        assert _CHILD_MARKER not in prompt
+
+    @pytest.mark.parametrize("mode", ["default", "sub-agent"])
+    def test_main_resume_uses_system_markdown(
+        self, make_agent_controller, tmp_path, mode,
+    ):
+        prompt = _render_live(_main_resume_ctx(make_agent_controller, tmp_path, mode))
+        assert _SYSTEM_MARKER in prompt
+        assert _CHILD_MARKER not in prompt
+
+    @pytest.mark.parametrize("mode", ["default", "sub-agent"])
+    def test_on_demand_uses_system_markdown_without_parent_payload(
+        self, child_runner, mode,
+    ):
+        ctx = _child_ctx(
+            child_runner, mode, payload={"parent_goal": _ONDEMAND_SENTINEL},
+        )
+        assert ctx.depth == 1
+        prompt = _render_live(ctx)
+        assert _SYSTEM_MARKER in prompt
+        assert _CHILD_MARKER not in prompt
+        assert _ONDEMAND_SENTINEL not in prompt
+
+    @pytest.mark.parametrize("mode", ["default", "sub-agent"])
+    def test_diagnostic_uses_system_markdown(self, child_runner, mode):
+        # Diagnostic construction passes neither payload nor prompt variant.
+        prompt = _render_live(_child_ctx(child_runner, mode, label="diagnose-s1"))
+        assert _SYSTEM_MARKER in prompt
+        assert _CHILD_MARKER not in prompt
+
+    @pytest.mark.parametrize("mode", ["default", "sub-agent"])
+    def test_plan_step_uses_child_markdown_with_parent_summary(self, child_runner, mode):
+        ctx = _child_ctx(
+            child_runner, mode,
+            payload={"parent_working_summary": _PLAN_SENTINEL},
+            variant="sub-agent", label="plan-s1",
+        )
+        prompt = _render_live(ctx)
+        assert _CHILD_MARKER in prompt
+        assert _SYSTEM_MARKER not in prompt
+        assert _PLAN_SENTINEL in prompt
+        assert "PARENT CONTEXT (injected by parent agent):" in prompt
+
+
+@pytest.mark.parametrize("trigger", ["cron", "once", "run_now"])
+@pytest.mark.parametrize("mode", ["default", "sub-agent"])
+def test_scheduled_route_uses_system_markdown_without_operator_context(
+    trigger, mode, make_builtin_executor, tmp_path, monkeypatch,
+):
+    from tests.test_agent_runtime_characterization import drive_scheduled_trigger
+
+    ctx, _operator = drive_scheduled_trigger(
+        trigger, make_builtin_executor, tmp_path, monkeypatch, creativity_mode=mode,
+    )
+    assert ctx.creativity_mode == mode
+    prompt = _render_live(ctx, "compile the nightly report")
+    assert _SYSTEM_MARKER in prompt
+    assert _CHILD_MARKER not in prompt
+    assert [m for m in _OPERATOR_MARKERS if m in prompt] == []
+    assert "PARENT CONTEXT" not in prompt
+
+
+class TestLiveRouteSectionFiltering:
+    """Fixture Markdown with mode-specific sections through the live path."""
+
+    def test_main_sub_agent_creativity_filters_system_markdown(
+        self, make_agent_controller, tmp_path,
+    ):
+        _mode_fixture(tmp_path)
+        prompt = _render_live(_main_ctx(make_agent_controller, "sub-agent"), prompts_dir=tmp_path)
+        assert "FAMILY=system" in prompt
+        assert "SECTION=sub-agent" in prompt
+        assert "SECTION=default" not in prompt
+
+    def test_main_default_creativity(self, make_agent_controller, tmp_path):
+        _mode_fixture(tmp_path)
+        prompt = _render_live(_main_ctx(make_agent_controller, "default"), prompts_dir=tmp_path)
+        assert "FAMILY=system" in prompt
+        assert "SECTION=default" in prompt
+        assert "SECTION=sub-agent" not in prompt
+
+    def test_on_demand_sub_agent_creativity(self, child_runner, tmp_path):
+        _mode_fixture(tmp_path)
+        ctx = _child_ctx(child_runner, "sub-agent", payload={"parent_goal": _ONDEMAND_SENTINEL})
+        prompt = _render_live(ctx, prompts_dir=tmp_path)
+        assert "FAMILY=system" in prompt
+        assert "SECTION=sub-agent" in prompt
+        assert _ONDEMAND_SENTINEL not in prompt
+
+    def test_planner_override_filters_system_markdown(self, child_runner, tmp_path):
+        _mode_fixture(tmp_path)
+        ctx = _child_ctx(child_runner, "default", variant="planner")
+        prompt = _render_live(ctx, prompts_dir=tmp_path)
+        assert "FAMILY=system" in prompt
+        assert "SECTION=planner" in prompt
+        assert "SECTION=default" not in prompt
+
+    def test_plan_step_filters_child_markdown_in_sub_agent_mode(self, child_runner, tmp_path):
+        _mode_fixture(tmp_path)
+        ctx = _child_ctx(
+            child_runner, "default",
+            payload={"parent_working_summary": _PLAN_SENTINEL}, variant="sub-agent",
+        )
+        prompt = _render_live(ctx, prompts_dir=tmp_path)
+        assert "FAMILY=sub-agent" in prompt
+        assert "SECTION=sub-agent" in prompt
+        assert "SECTION=default" not in prompt
+        assert _PLAN_SENTINEL in prompt
+
+    def test_depth_zero_ignores_variant_override(self, make_agent_controller, tmp_path):
+        _mode_fixture(tmp_path)
+        ctx = _main_ctx(make_agent_controller, "default")
+        ctx._prompt_variant = "sub-agent"
+        prompt = _render_live(ctx, prompts_dir=tmp_path)
+        assert "FAMILY=system" in prompt
+        assert "SECTION=default" in prompt

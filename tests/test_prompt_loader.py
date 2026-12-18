@@ -795,3 +795,147 @@ class TestRuntimePromptAdvertisedContent:
         assert test_workspace in sub_agent_prompt, (
             "workspace_dir missing from sub-agent prompt"
         )
+
+
+# ---------------------------------------------------------------------------
+# Explicit template family (decouple-prompt-routing-from-creativity)
+# ---------------------------------------------------------------------------
+
+def _family_fixture(root, *, system: bool = True, child: bool = True):
+    """Create mode-specific family-marked sections under *root*."""
+    if system:
+        sd = root / "system"
+        sd.mkdir(exist_ok=True)
+        (sd / "marker.md").write_text(
+            "---\nsection: marker\norder: 1\nmode: all\n---\nFAMILY=system\n"
+            "{{ parent_context }}"
+        )
+        (sd / "sub_only.md").write_text(
+            "---\nsection: sub_only\norder: 2\nmode: sub-agent\n---\nSECTION=sub-agent\n"
+        )
+        (sd / "default_only.md").write_text(
+            "---\nsection: default_only\norder: 3\nmode: default\n---\nSECTION=default\n"
+        )
+        (sd / "planner_only.md").write_text(
+            "---\nsection: planner_only\norder: 4\nmode: planner\n---\nSECTION=planner\n"
+        )
+    if child:
+        cd = root / "sub-agent"
+        cd.mkdir(exist_ok=True)
+        (cd / "marker.md").write_text(
+            "---\nsection: marker\norder: 1\nmode: all\n---\nFAMILY=sub-agent\n"
+            "{{ parent_context }}"
+        )
+        (cd / "sub_only.md").write_text(
+            "---\nsection: sub_only\norder: 2\nmode: sub-agent\n---\nSECTION=sub-agent\n"
+        )
+        (cd / "default_only.md").write_text(
+            "---\nsection: default_only\norder: 3\nmode: default\n---\nSECTION=default\n"
+        )
+
+
+def _render_family(root, **kwargs) -> str:
+    """Render ``build_system_prompt`` against *root* with stub collaborators."""
+    tool_index = MagicMock()
+    tool_index.search.return_value = []
+    memory = MagicMock()
+    memory.as_prompt_text.return_value = "No memory."
+    llm = MagicMock()
+    llm._models = []
+    llm.llm_cfg = {}
+    with patch("prompt_builder.format_tools", return_value="No tools."), \
+         patch("prompt_builder.format_skills", return_value=""), \
+         patch("prompt_builder.format_models", return_value=""), \
+         patch("prompt_builder.format_log_section", return_value="Log section."):
+        prompt, _ = build_system_prompt(
+            tool_index=tool_index,
+            memory=memory,
+            results=None,
+            skill_registry=None,
+            llm=llm,
+            tmp_dir="/tmp/agent",
+            downloads_dir="downloads",
+            log_file="agent.log",
+            log_backup_count=30,
+            top_tools=3,
+            user_goal="goal",
+            prompts_dir=str(root),
+            **kwargs,
+        )
+    return prompt
+
+
+class TestExplicitTemplateFamily:
+    """``template_family`` selects the directory; ``mode`` filters sections."""
+
+    def test_explicit_system_overrides_sub_agent_mode(self, tmp_path):
+        _family_fixture(tmp_path)
+        prompt = _render_family(tmp_path, mode="sub-agent", template_family="system")
+        assert "FAMILY=system" in prompt
+        assert "FAMILY=sub-agent" not in prompt
+        assert "SECTION=sub-agent" in prompt
+        assert "SECTION=default" not in prompt
+
+    def test_explicit_sub_agent_overrides_default_mode(self, tmp_path):
+        _family_fixture(tmp_path)
+        prompt = _render_family(tmp_path, mode="default", template_family="sub-agent")
+        assert "FAMILY=sub-agent" in prompt
+        assert "SECTION=default" in prompt
+        assert "SECTION=sub-agent" not in prompt
+
+    def test_explicit_system_filters_planner_mode(self, tmp_path):
+        _family_fixture(tmp_path)
+        prompt = _render_family(tmp_path, mode="planner", template_family="system")
+        assert "FAMILY=system" in prompt
+        assert "SECTION=planner" in prompt
+        assert "SECTION=default" not in prompt
+        assert "SECTION=sub-agent" not in prompt
+
+    def test_omitted_family_infers_sub_agent_from_mode(self, tmp_path):
+        _family_fixture(tmp_path)
+        prompt = _render_family(tmp_path, mode="sub-agent")
+        assert "FAMILY=sub-agent" in prompt
+        assert "SECTION=sub-agent" in prompt
+
+    def test_omitted_family_infers_system_for_other_modes(self, tmp_path):
+        _family_fixture(tmp_path)
+        prompt = _render_family(tmp_path, mode="default")
+        assert "FAMILY=system" in prompt
+        assert "SECTION=default" in prompt
+
+    @pytest.mark.parametrize("bad", ["planner", "default", "../system", "", "Sub-Agent"])
+    def test_invalid_explicit_family_rejected(self, tmp_path, bad):
+        _family_fixture(tmp_path)
+        with pytest.raises(ValueError):
+            _render_family(tmp_path, mode="default", template_family=bad)
+
+    def test_missing_child_dir_falls_back_to_system_with_original_mode(self, tmp_path):
+        _family_fixture(tmp_path, child=False)
+        prompt = _render_family(tmp_path, mode="default", template_family="sub-agent")
+        assert "FAMILY=system" in prompt
+        assert "SECTION=default" in prompt
+        assert "SECTION=sub-agent" not in prompt
+
+    def test_missing_system_dir_uses_legacy_even_if_child_exists(self, tmp_path):
+        _family_fixture(tmp_path, system=False)
+        prompt = _render_family(
+            tmp_path,
+            mode="sub-agent",
+            template_family="sub-agent",
+            parent_context_section="PARENT-SENTINEL-LEGACY",
+        )
+        assert "FAMILY=sub-agent" not in prompt
+        assert "RESPONSE FORMAT" in prompt
+        # Legacy builder keeps injecting parent context before memory.
+        assert "PARENT-SENTINEL-LEGACY\n\nPERSISTENT MEMORY" in prompt
+
+    def test_missing_system_dir_legacy_for_system_family(self, tmp_path):
+        _family_fixture(tmp_path, system=False)
+        prompt = _render_family(
+            tmp_path,
+            mode="default",
+            template_family="system",
+            parent_context_section="PARENT-SENTINEL-LEGACY",
+        )
+        assert "RESPONSE FORMAT" in prompt
+        assert "PARENT-SENTINEL-LEGACY\n\nPERSISTENT MEMORY" in prompt

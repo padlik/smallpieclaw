@@ -930,7 +930,7 @@ def _runtime_factory(
     return factory
 
 
-def _build_operator_stack(make_builtin_executor, tmp_path):
+def _build_operator_stack(make_builtin_executor, tmp_path, *, creativity_mode: str = "default"):
     """Build a real executor + runtime wired to operator-owned collaborators.
 
     Returns ``(executor, operator_collaborators, owned_runners)``; the caller
@@ -945,7 +945,7 @@ def _build_operator_stack(make_builtin_executor, tmp_path):
     )
     executor._graph_memory = operator["graph_memory"]
     runtime = AgentRuntime(
-        agent_cfg=AgentConfig(),
+        agent_cfg=AgentConfig(creativity_mode=creativity_mode),
         embedding_factory=_unavailable_embedding,
         tool_index=MagicMock(),
         base_memory=operator["memory"],
@@ -1000,6 +1000,7 @@ def _fire_trigger(scheduler, trigger: str) -> None:
 def drive_scheduled_trigger(
     trigger: str, make_builtin_executor, tmp_path, monkeypatch,
     *, preserve_context: bool = False, legacy_flat_context: bool = False,
+    creativity_mode: str = "default",
 ):
     """Run one scheduled job via a real trigger route; return its ReactContext.
 
@@ -1017,7 +1018,9 @@ def drive_scheduled_trigger(
     from builtin_tools.context_io import _save_context, scheduled_context_key
     from sub_agent_registry import get_registry
 
-    executor, operator, owned = _build_operator_stack(make_builtin_executor, tmp_path)
+    executor, operator, owned = _build_operator_stack(
+        make_builtin_executor, tmp_path, creativity_mode=creativity_mode,
+    )
     scheduler = _make_scheduler(tmp_path, monkeypatch, executor)
     schedule_kwargs = (
         {"schedule_type": "once", "run_at": "23:59"}
