@@ -27,7 +27,10 @@ logger = logging.getLogger(__name__)
 
 BUILTIN_TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
     "secret_get": {
-        "description": "Retrieve a value from the vault by key. Requires user confirmation.",
+        "description": (
+            "Retrieve a value from the vault by key. [values] keys are returned without "
+            "confirmation; [secrets] keys require operator approval."
+        ),
         "parameters": {
             "type": "object",
             "properties": {
@@ -125,7 +128,10 @@ BUILTIN_TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
         },
     },
     "file_patch": {
-        "description": "Make a surgical search-and-replace edit to a file. Requires operator confirmation.",
+        "description": (
+            "Make a surgical search-and-replace edit to a file. Requires operator confirmation "
+            "for paths outside the trusted zones."
+        ),
         "parameters": {
             "type": "object",
             "properties": {

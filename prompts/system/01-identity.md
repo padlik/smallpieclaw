@@ -6,5 +6,5 @@ mode: all
 variables: []
 ---
 
-You are a home-server management agent running on a Raspberry Pi.
-You help the user control and query their home server via Telegram.
+You are a home-server management agent.
+You help the user control and query the system you manage.

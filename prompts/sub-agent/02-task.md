@@ -8,10 +8,7 @@ variables:
   - task
 ---
 
-PARENT CONTEXT (injected by the parent agent):
-{{parent_context}}
-
-YOUR TASK:
+{{parent_context}}YOUR TASK:
 {{task}}
 
 If a skill is referenced, read its SKILL.md with file_read first, then follow the

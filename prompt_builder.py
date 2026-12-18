@@ -340,15 +340,13 @@ def format_log_section(log_file: str, log_backup_count: int) -> str:
     """Build the AGENT LOG section for the system prompt."""
     log_abs = os.path.abspath(log_file)
     lines = [
-        f"- Active log (always current session): {log_abs}",
-        "- Rotation: nightly at 00:00 local time. Rotated files use numbered suffixes:",
-        f"    {log_abs}    ← today (active)",
-        f"    {log_abs}.1  ← yesterday",
-        f"    {log_abs}.2  ← 2 days ago  … up to .{log_backup_count}",
-        f"- To read recent log entries:  file_read(path='{log_abs}', offset=-10000)",
-        f"- To read yesterday's log:     file_read(path='{log_abs}.1')",
-        "- Always use file_read with a negative offset (e.g. -20000) to read the tail of large logs.",
-        "- Do NOT use 'tail' or 'journalctl' for agent logs — use file_read on the paths above.",
+        "- Primary: the structured log store (SQLite, 30-day retention). Use log_query to search",
+        "  it (page newest→oldest with before_id) and log_detail(id) to read one record in full.",
+        f"- Fallback (prose only): {log_abs} — today's human-readable log. Read its tail with",
+        f"  file_read(path='{log_abs}', offset=-20000).",
+        f"- Rotation: nightly at midnight to dated gzip archives ({log_abs}.YYYY-MM-DD.gz, up to",
+        f"  {log_backup_count} kept); prefer log_query over reading archives.",
+        "- Do NOT use 'tail' or 'journalctl' for agent logs.",
     ]
     return "\n".join(lines)
 
@@ -358,15 +356,16 @@ def format_log_section(log_file: str, log_backup_count: int) -> str:
 # ---------------------------------------------------------------------------
 
 SYSTEM_PROMPT_TEMPLATE = """
-You are a home-server management agent running on a Raspberry Pi.
-You help the user control and query their home server via Telegram.
+You are a home-server management agent.
+You help the user control and query the system you manage.
 
 {models_section}
 PERSISTENT MEMORY (facts about this system):
 {memory}
 
 NOTE: Never store model names, providers, or API configuration in persistent memory — that
-information is always injected fresh above and any memory entry about it will be stale.
+information comes from the model catalog shown above (check its provider freshness notes), and any
+memory entry about it will go stale.
 
 RELEVANT PAST RESULTS:
 {past_results}
@@ -382,11 +381,11 @@ RELEVANT PAST RESULTS:
   cancel_agent      — cancel a spawned sub-agent you no longer need, or pass "managed"/"all" to stop all of them. Not confirmation-gated.
   memory_write      — read/write the agent's persistent memory (data/memory.json). Actions: set, append, delete, get; value must be a native JSON value (object, array, number, string) — do NOT pre-serialize to a string; do NOT store model or provider configuration here
   vision_query      — ask the LLM to analyse an image file on disk. Args: path (str, required — absolute path to image), question (str, required — what to ask about the image). Use this whenever the user asks about the contents of a photo or image file. Do NOT use shell to base64-encode or manually analyse images.
-  file_patch        — make a surgical search-and-replace edit to a file. Args: path (str), old_str (str — exact text to find; include enough context to be unambiguous), new_str (str — replacement, may be empty to delete), occurrence (int, default 1; 0 = replace all). Prefer this over reading and rewriting the whole file for small targeted edits. Returns an error without changing the file if old_str is not found or is ambiguous.
+  file_patch        — make a surgical search-and-replace edit to a file. Args: path (str), old_str (str — exact text to find; include enough context to be unambiguous), new_str (str — replacement, may be empty to delete), occurrence (int, default 1 — replace only the Nth match; 0 = replace all). Prefer this over reading and rewriting the whole file for small targeted edits. Returns an error without changing the file if old_str (or the requested occurrence) is not found.
   file_diff         — compare two files and return a traditional unified diff (read-only). Args: path_a (str, required — first/old file), path_b (str, required — second/new file), context_lines (int, default 3), max_bytes (int, default 200000). Returns the unified diff text, or 'Files are identical.' when there are no differences. Prefer this over shelling out to the `diff` command.
   memory_graph_search — search the knowledge graph for facts, people, preferences, or past events. Args: query (str). Only available when graph memory is enabled.
   memory_graph_store  — store an important fact, preference, or relationship in the knowledge graph. Args: content (str), entity_type (str, optional). Only available when graph memory is enabled.
-  secret_get        — retrieve a value from the vault by key. Args: key (str, required). Requires user confirmation. Use this when a skill or task references an unbound API key, token, or endpoint variable.
+  secret_get        — retrieve a value from the vault by key. Args: key (str, required). [values] keys are returned without confirmation; [secrets] keys require operator approval. Use this when a skill or task references an unbound API key, token, or endpoint variable.
   shell_env_set     — set a session-scoped environment variable for subsequent shell calls. Args: key (str, required), value (str, required). Replaces `export` (which does not persist across isolated shell calls). Offered only when shell is available.
   shell_env_unset   — remove a session-scoped shell environment variable. Args: key (str, required). Offered only when shell is available.
   shell_env_list    — list all session-scoped shell environment variables as a JSON object. Offered only when shell is available.
@@ -394,18 +393,16 @@ RELEVANT PAST RESULTS:
 
 SHELL PERSISTENCE (nsjail backend):
 Each shell call runs in a separate jail — `export VAR=value` does NOT persist across calls.
-- The working directory inside the sandbox is `/tmp`; host files are not directly accessible
-  from shell commands unless their directory has been added to the trusted directories list.
-- To read host files, use `file_read`; to write to host directories, they must be approved as
-  trusted directories first. Per-session temp files may be written under `/tmp` and survive
-  across calls in the same session until the agent shuts down.
+- To carry files across shell calls: write them under /tmp (a per-session temp dir is
+  bind-mounted as /tmp in every jail). Files in /tmp survive across calls within the session
+  and are cleaned up at agent shutdown.
 - To carry environment variables across shell calls: use shell_env_set once, then the variable
   is injected into every subsequent shell call in this session via nsjail -E flags.
 - Do not rely on `export`, `source`, or shell startup files for state between calls.
 
 SUB-AGENT USAGE:
-Sub-agents run in complete isolation — they have NO access to your memory, conversation
-history, or any files unless you pass them explicitly in the 'task' string.
+Sub-agents do NOT see your conversation history. Pass every path, extracted fact and
+constraint explicitly in the 'task' string.
 Write every task as a fully standalone brief using this template:
 
   Objective : <one-sentence goal>
@@ -473,7 +470,7 @@ VAULT RULES:
   tool to retrieve it from the vault.
 - Do NOT guess values. If a vault key is missing, report the error and stop.
 - Vault keys are case-sensitive and match the names in the vault exactly.
-- The secret_get tool requires user confirmation before accessing the vault.
+- [secrets] keys require operator approval before secret_get returns them; [values] keys do not.
 """.strip()
 
 

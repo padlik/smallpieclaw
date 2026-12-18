@@ -23,7 +23,11 @@ class BuiltinTool:
 BUILTIN_TOOLS: dict[str, BuiltinTool] = {
     "secret_get": BuiltinTool(
         name="secret_get",
-        description="Retrieve a value from the vault by key. Args: key (str, REQUIRED). Requires user confirmation.",
+        description=(
+            "Retrieve a value from the vault by key. Args: key (str, REQUIRED). "
+            "[values] keys are returned without confirmation; [secrets] keys require operator approval "
+            "(scheduled runs are denied)."
+        ),
     ),
     "shell": BuiltinTool(
         name="shell",
@@ -94,7 +98,7 @@ BUILTIN_TOOLS: dict[str, BuiltinTool] = {
             "Spawn an isolated sub-agent in the background for a long-running or model-specific task. "
             "Returns immediately with agent_id — use get_agent_result(agent_id) to retrieve the result.\n"
             "\n"
-            "WRITING A GOOD TASK — sub-agents run in complete isolation (no shared context, memory, or files):\n"
+            "WRITING A GOOD TASK — sub-agents do not see your conversation history; do not rely on them discovering context:\n"
             "  • State the OBJECTIVE clearly in the first sentence.\n"
             "  • Include ALL context the sub-agent needs: file paths already on disk, data already extracted,\n"
             "    language requirements, relevant facts, constraints.\n"
@@ -195,9 +199,9 @@ BUILTIN_TOOLS: dict[str, BuiltinTool] = {
             "  new_str    (str, required) — replacement text (may be empty string to delete old_str). "
             "  occurrence (int, optional, default 1) — which occurrence to replace (1 = first); "
             "                                          0 = replace all occurrences. "
-            "Returns an error (no changes made) if old_str is not found or matches more than one "
-            "occurrence when occurrence=1. "
-            "Always requires operator confirmation — confirmation shows a diff-style preview. "
+            "Returns an error (no changes made) if old_str (or the requested occurrence) is not found. "
+            "Prohibited paths are refused; paths outside the trusted zones require operator "
+            "confirmation, which shows a diff-style preview. "
             "Example: {\"path\": \"/etc/app/config.toml\", \"old_str\": \"port = 8080\", \"new_str\": \"port = 9090\"}"
         ),
     ),

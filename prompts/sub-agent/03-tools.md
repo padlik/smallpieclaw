@@ -15,14 +15,14 @@ variables:
 FILE STORAGE:
 {{file_storage}}
 
-You may also use these built-in tools directly without asking permission:
+Built-in tools (access-policy and confirmation rules below still apply):
   shell               — execute a shell command inside an isolated nsjail sandbox (offered only when the sandbox is available; never runs on the host)
   file_read           — read a file from the filesystem
   file_write          — write content to a file
-  file_patch          — surgical search-and-replace edit to a file
+  file_patch          — surgical search-and-replace edit to a file. Args: path, old_str, new_str, occurrence (int, default 1 — replace only the Nth match; 0 = replace all)
   file_diff           — compare two files and return a unified diff
   vision_query        — analyse an image file on disk by absolute path and question
-  secret_get          — retrieve a value from the vault by key. Args: key (str, required). Requires user confirmation.
+  secret_get          — retrieve a value from the vault by key. Args: key (str, required). [values] keys are returned without confirmation; [secrets] keys need operator approval via a Telegram prompt (denied if the prompt cannot be sent, is refused or times out).
   memory_write        — read/write the agent's persistent memory (data/memory.json). Actions: set, append, delete, get; value must be a native JSON value (object, array, number, string) — do NOT pre-serialize to a string; do NOT store model or provider configuration here
   memory_graph_search — search the knowledge graph for facts, people, preferences, or past events. Args: query (str). Only available when graph memory is enabled.
   memory_graph_store  — store an important fact, preference, or relationship in the knowledge graph. Args: content (str), entity_type (str, optional). Only available when graph memory is enabled.
@@ -44,7 +44,7 @@ Each shell call runs in a separate jail — `export VAR=value` does NOT persist 
 - Do not rely on `export`, `source`, or shell startup files for state between calls.
 - Large shell outputs are saved to a path readable by both file_read and shell.
   The [full output saved to: <path>] notice in the tool result gives the path.
-  Sub-agents share the main conversation's session_logs folder.
+  Oversized outputs are kept under the run's results directory (results/<trace>/).
 
 Rules:
 - Use shell for one-off or task-specific scripts.
@@ -64,7 +64,7 @@ VAULT RULES:
 - When a skill or the task references an unbound API key, token, or endpoint (e.g.
   "set WL_JIRA_TOKEN" or "use your API_KEY"), FIRST try to retrieve it with secret_get
   before asking anyone to export an environment variable.
-- secret_get requires user confirmation and returns the value to you. Use that value
+- [secrets] keys require operator approval; [values] keys do not. secret_get returns the value to you. Use that value
   directly in the command you construct — PREFER an inline assignment (VAR='<value>'
   <command>), which keeps the secret out of the world-readable process arguments. Fall back
   to a CLI argument (--token '<value>') only if there is no other option, and note that a

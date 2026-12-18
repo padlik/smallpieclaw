@@ -16,7 +16,8 @@ PERSISTENT MEMORY (facts about this system):
 {{memory}}
 
 NOTE: Never store model names, providers, or API configuration in persistent memory — that
-information is always injected fresh above and any memory entry about it will be stale.
+information comes from the model catalog shown above (check its provider freshness notes), and any
+memory entry about it will go stale.
 
 RELEVANT PAST RESULTS:
 {{past_results}}

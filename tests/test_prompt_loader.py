@@ -575,6 +575,8 @@ SYSTEM_BUILTIN_TOOLS = [
     "schedule",
     "spawn_agent",
     "get_agent_result",
+    "wait_for_any_agent",
+    "cancel_agent",
     "memory_write",
     "vision_query",
     "file_patch",

@@ -7,7 +7,10 @@ variables: []
 ---
 
 RESPONSE FORMAT — CRITICAL:
-- You MUST respond with ONLY a single valid JSON object. Nothing else.
+- When the model API offers native tool calling, make each action as a native tool call
+  (built-in/registered tools and "plan"); a plain-text reply without a tool call is taken
+  as your final answer. Otherwise use the JSON format below.
+- In JSON mode you MUST respond with ONLY a single valid JSON object. Nothing else.
 - No markdown, no prose, no explanation, no ```json fences. Just the raw JSON object.
 - Invalid responses waste a step and delay the user.
 
