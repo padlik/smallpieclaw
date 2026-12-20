@@ -181,7 +181,18 @@ async def cmd_status(iface: "TelegramInterface", update: Update, ctx: ContextTyp
     m = (uptime_secs % 3600) // 60
     s = uptime_secs % 60
 
-    llm_model = _registry_selection_label(iface)
+    # One coherent read: the LLM label and the detail lines describe the same
+    # active selection; ``None`` keeps the existing label path unchanged.
+    registry = getattr(iface, "model_registry", None)
+    details = registry.active_model_details() if registry is not None else None
+    model_details_lines = ""
+    if details is not None:
+        from telegram_formatter import render_status_model_details
+
+        llm_model = details.selector
+        model_details_lines = render_status_model_details(details) + "\n"
+    else:
+        llm_model = _registry_selection_label(iface)
     if llm_model is None:
         if iface.llm_client:
             active = iface.llm_client.llm_cfg
@@ -304,6 +315,7 @@ async def cmd_status(iface: "TelegramInterface", update: Update, ctx: ContextTyp
         f"🕐 Time: <code>{now_str}</code>\n"
         f"⏱ Uptime: <code>{h}h {m}m {s}s</code>\n"
         f"🤖 LLM: <code>{html.escape(llm_model)}</code>\n"
+        f"{model_details_lines}"
         f"🔍 Embeddings: <code>{html.escape(emb_model)}</code> (provider: <code>{html.escape(emb_provider)}</code>)\n"
         f"🔐 Security: <code>{html.escape(iface.security_mode)}</code>\n"
         f"🎭 Mode: <code>{html.escape(mode)}</code> — <i>{html.escape(_MODE_DESCRIPTIONS.get(mode, ''))}</i>\n"

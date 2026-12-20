@@ -467,3 +467,60 @@ class TestFormatJobsListRedactor:
 
         assert "malformed (not a string)" in result
         assert "inherit" in result
+
+
+# --- /status model details (add-status-model-details, design D3) ------------
+
+from model_effort import NamedEffort  # noqa: E402
+from model_registry import ActiveModelDetails, ModelMetadata  # noqa: E402
+from telegram_formatter import render_status_model_details  # noqa: E402
+
+
+def _status_details(effort=None, **meta) -> str:
+    """Render the two /status detail lines for one projection."""
+    return render_status_model_details(ActiveModelDetails("p/m", ModelMetadata(**meta), effort))
+
+
+def _caps(**meta) -> str:
+    """Return the capabilities segment of the second line."""
+    return _status_details(**meta).splitlines()[1].split(" · ")[0].strip()
+
+
+def _ctx(value) -> str:
+    """Return the context segment of the second line."""
+    return _status_details(context_tokens=value).splitlines()[1].split(" · ")[1]
+
+
+class TestRenderStatusModelDetails:
+    def test_default_effort(self):
+        assert _status_details().splitlines()[0].strip() == "Effort (new runs): <code>default</code>"
+
+    def test_named_effort(self):
+        assert "Effort (new runs): <code>medium</code>" in _status_details(NamedEffort("medium"))
+
+    def test_all_capabilities_true(self):
+        assert _caps(reasoning=True, tool_calling=True, vision=True) == (
+            "Capabilities: reasoning, tools, image input"
+        )
+
+    def test_only_true_capabilities_listed(self):
+        assert _caps(reasoning=False, tool_calling=True, vision=None) == "Capabilities: tools"
+
+    def test_all_capabilities_false_is_none(self):
+        assert _caps(reasoning=False, tool_calling=False, vision=False) == "Capabilities: none"
+
+    def test_no_true_capability_with_unknown_is_unknown(self):
+        assert _caps(reasoning=False, tool_calling=None, vision=False) == "Capabilities: unknown"
+
+    @pytest.mark.parametrize(("value", "text"), [(128000, "128,000 tokens"), (1048576, "1,048,576 tokens")])
+    def test_context_is_exact_comma_grouped(self, value, text):
+        assert _ctx(value) == f"Context: {text}"
+
+    @pytest.mark.parametrize("value", [None, 0, -5, True, 1.5, "128000"])
+    def test_invalid_context_is_unknown(self, value):
+        assert _ctx(value) == "Context: unknown"
+
+    def test_effort_value_is_html_escaped(self):
+        text = _status_details(NamedEffort("<b>&x"))
+        assert "<b>&x" not in text
+        assert _html.escape("<b>&x") in text

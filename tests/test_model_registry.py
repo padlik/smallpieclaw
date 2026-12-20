@@ -31,7 +31,7 @@ from models_dev_cache import ModelsDevCache
 from models_dev_catalog import ModelsDevCatalog
 from models_dev_fetch import FetchResult, PreviousSnapshot
 from models_dev_schema import PublicCatalog, PublicModelMetadata, PublicProvider
-from tests.model_stores import ModelStores
+from tests.model_stores import ModelStores, make_active_selection_unroutable
 from config_schema import ProviderConfig, ResolvedProviderConnection
 
 
@@ -2771,3 +2771,123 @@ def test_public_catalog_refresh_failure_records_cause_class(tmp_path: Path) -> N
         registry.refresh()
     (record,) = _registry_failures(logs, "models.dev catalog refresh failed unexpectedly")
     _assert_class_only(record, "RuntimeError", "secret-detail")
+
+
+# --- active_model_details (add-status-model-details, design D1) -------------
+
+
+def _details_registry(
+    tmp_path: Path,
+    *,
+    cached: tuple[ModelRecord, ...] = (),
+    public: ModelMetadata | None = None,
+    resolver: Callable[..., object] = resolve,
+):
+    """Real registry over openai connection ``c`` with a seeded public entry for ``m``."""
+    from types import MappingProxyType
+
+    from model_effort import ModelEffortStore
+    from models_dev_cache import CachedSnapshot
+    from models_dev_schema import ReasoningControls
+
+    controls = ReasoningControls(toggle=False, effort_values=("low", "high"))
+    meta = PublicModelMetadata(
+        context_tokens=128000, reasoning=True, tool_calling=True, reasoning_controls=controls,
+    )
+    catalog = PublicCatalog(
+        MappingProxyType({"openai": PublicProvider("openai", MappingProxyType({"m": meta}), None)})
+    )
+    cache = ModelsDevCache(tmp_path / "models-dev.json")
+    assert cache.write(CachedSnapshot(catalog, 1.0, None))
+    public_service = ModelsDevCatalog(cache, fetch=lambda previous: FetchResult("failed", None, None))
+    stores = ModelStores.at(tmp_path)
+    connection = FakeProviderConfig("c", "openai", "env:FAKE_KEY", None)  # type: ignore[arg-type]
+    if cached:
+        stores.seed(CatalogDocument(
+            1, 2, (ProviderState("c", "openai", "2026-09-01T00:00:00Z", "fresh"),), cached,
+        ))
+    effort_store = ModelEffortStore(tmp_path / "model-effort.toml")
+    registry = stores.registry(
+        {"c": connection}, FakeDiscovery(), resolver, public_catalog=public_service, effort_store=effort_store,
+    )
+    return registry, stores, effort_store
+
+
+def test_active_model_details_is_none_without_selection(tmp_path: Path) -> None:
+    """No active selection yields no projection."""
+    registry, _, _ = _details_registry(tmp_path)
+    assert registry.active_model_details() is None
+
+
+def test_active_model_details_returns_cached_effective_metadata(tmp_path: Path) -> None:
+    """A cached record is enriched from the public snapshot."""
+    cached = ModelRecord("c/m", "c", "m", "m", ModelMetadata(64000, None, None, True, None, None))
+    registry, _, _ = _details_registry(tmp_path, cached=(cached,))
+    registry.select("c/m")
+    details = registry.active_model_details()
+    assert details is not None
+    assert details.selector == "c/m"
+    assert (details.metadata.context_tokens, details.metadata.vision, details.metadata.tool_calling) == (
+        64000, True, True,
+    )
+
+
+def test_active_model_details_enriches_uncached_selector(tmp_path: Path) -> None:
+    """An uncached active selector gets public-snapshot metadata."""
+    registry, _, _ = _details_registry(tmp_path)
+    registry.select("c/m")
+    details = registry.active_model_details()
+    assert details is not None
+    assert (details.metadata.context_tokens, details.metadata.reasoning) == (128000, True)
+
+
+def test_active_model_details_effort_is_saved_encodable_override(tmp_path: Path) -> None:
+    """A saved encodable override is the effective effort."""
+    from model_effort import NamedEffort
+
+    registry, _, _ = _details_registry(tmp_path)
+    registry.select("c/m")
+    registry.set_effort("c/m", "high")
+    details = registry.active_model_details()
+    assert details is not None and details.effective_effort == NamedEffort("high")
+
+
+def test_active_model_details_effort_defaults_without_override(tmp_path: Path) -> None:
+    """No saved override is default (``None``)."""
+    registry, _, _ = _details_registry(tmp_path)
+    registry.select("c/m")
+    details = registry.active_model_details()
+    assert details is not None and details.effective_effort is None
+
+
+def test_active_model_details_effort_defaults_when_override_not_encodable(tmp_path: Path) -> None:
+    """A saved override that is no longer a current choice is default."""
+    from model_effort import NamedEffort
+
+    registry, _, effort_store = _details_registry(tmp_path)
+    # c/x has no public reasoning controls, so only default is encodable for it.
+    assert effort_store.set("c/x", NamedEffort("high")).status == "saved"
+    registry.select("c/x")
+    details = registry.active_model_details()
+    assert details is not None and details.effective_effort is None
+
+
+def test_active_model_details_is_none_when_route_fails(tmp_path: Path) -> None:
+    """An active id whose connection is no longer configured yields no projection."""
+    registry, _, _ = _details_registry(tmp_path)
+    registry.select("c/m")
+    make_active_selection_unroutable(registry)
+    assert registry.active_model_details() is None
+
+
+def test_active_model_details_never_resolves_credentials_or_writes(tmp_path: Path) -> None:
+    """The projection resolves no credential and writes no store."""
+    def refuse(_config: object) -> object:
+        raise AssertionError("credential resolution is admission")
+
+    registry, stores, effort_store = _details_registry(tmp_path, resolver=refuse)
+    registry.select("c/m")
+    registry.set_effort("c/m", "high")
+    before = (stores.snapshot(), effort_store.path.read_bytes())
+    assert registry.active_model_details() is not None
+    assert (stores.snapshot(), effort_store.path.read_bytes()) == before

@@ -59,3 +59,13 @@ class ModelStores:
     def selected(self) -> str | None:
         """Return the saved selector as re-read from disk (``None`` if missing/corrupt)."""
         return self.preference.load().model
+
+
+def make_active_selection_unroutable(registry: ModelRegistry) -> None:
+    """Simulate the active id's connection disappearing from configuration.
+
+    Centralizes the one private-state edit needed to reach the otherwise
+    unreachable "active but unroutable" state, so tests never touch registry
+    internals themselves.
+    """
+    registry._connections = {}  # type: ignore[assignment]

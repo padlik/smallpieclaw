@@ -294,7 +294,7 @@ systemctl --user enable --now telegram-agent
 |---------|-------------|
 | `/start` | Introduction and usage examples |
 | `/help` | Full command reference |
-| `/status` | Uptime, model, tools, scheduler state, graph memory health, per-model token usage |
+| `/status` | Uptime, model (with effort, capabilities and context for new runs), tools, scheduler state, graph memory health, per-model token usage |
 | `/context` | Estimated input tokens by category (system prompt, chat history, tool definitions), the compaction threshold, and the per-MCP-server tool-def breakdown |
 | `/tools` | List all built-in and MCP tools |
 | `/skills` | List available agent skills |

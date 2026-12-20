@@ -1799,3 +1799,82 @@ class TestOrdinaryRequestErrorPresentation:
         assert edits[-1] == telegram_interface._md_to_html(f"❌ Error: {error}")[:4096]
         assert "/models" not in edits[-1]
         assert prompt_status == "failed"
+
+
+class TestStatusModelDetails:
+    """/status shows effort and capabilities/context for an active routable selection."""
+
+    _DETAIL_MARKERS = ("Effort (new runs)", "Capabilities:")
+
+    @staticmethod
+    def _registry_with(details):
+        """Registry double: only the read-only projection and the legacy view are used."""
+        registry = MagicMock()
+        registry.active_model_details.return_value = details
+        return registry
+
+    def test_details_sit_directly_below_llm_line(self):
+        from model_effort import NamedEffort
+        from model_registry import ActiveModelDetails, ModelMetadata
+        from telegram_commands import cmd_status
+
+        details = ActiveModelDetails(
+            "openai/gpt-5",
+            ModelMetadata(128000, None, None, True, True, True),
+            NamedEffort("medium"),
+        )
+        iface = _make_iface()
+        iface.model_registry = self._registry_with(details)
+
+        lines = _run_registry_command(cmd_status, iface).splitlines()
+        index = next(i for i, line in enumerate(lines) if "🤖 LLM:" in line)
+
+        assert lines[index] == "🤖 LLM: <code>openai/gpt-5</code>"
+        assert lines[index + 1].strip() == "Effort (new runs): <code>medium</code>"
+        assert lines[index + 2].strip() == (
+            "Capabilities: reasoning, tools, image input · Context: 128,000 tokens"
+        )
+        iface.model_registry.view.assert_not_called()
+
+    @pytest.mark.parametrize("state", ["no_selection", "saved_selection_unavailable"])
+    def test_inactive_registry_keeps_label_without_details(self, tmp_path, state):
+        from telegram_commands import cmd_status
+
+        registry, _ = _selection_registry(tmp_path, state)
+        iface = _make_iface()
+        iface.model_registry = registry
+
+        text = _run_registry_command(cmd_status, iface)
+
+        for fragment in _SEL_EXPECTED[state]:
+            assert fragment in _line_with(text, "LLM")
+        assert not any(marker in text for marker in self._DETAIL_MARKERS)
+
+    def test_unroutable_active_selection_keeps_label_without_details(self, tmp_path):
+        from telegram_commands import cmd_status
+        from tests.model_stores import make_active_selection_unroutable
+
+        registry, _ = _selection_registry(tmp_path, "active")
+        make_active_selection_unroutable(registry)
+        iface = _make_iface()
+        iface.model_registry = registry
+
+        text = _run_registry_command(cmd_status, iface)
+
+        assert _SEL_ACTIVE_ID in _line_with(text, "LLM")
+        assert not any(marker in text for marker in self._DETAIL_MARKERS)
+
+    @pytest.mark.parametrize(
+        ("client", "label"), [(_LegacyClient(), "legacy / legacy-model"), (None, "N/A")],
+        ids=["llm_client", "no_client"],
+    )
+    def test_no_registry_keeps_label_without_details(self, client, label):
+        from telegram_commands import cmd_status
+
+        iface = _make_iface()
+        iface.llm_client = client
+
+        text = _run_registry_command(cmd_status, iface)
+
+        assert f"<code>{label}</code>" in _line_with(text, "LLM")
+        assert not any(marker in text for marker in self._DETAIL_MARKERS)

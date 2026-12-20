@@ -281,6 +281,19 @@ class EffortState:
 
 
 @dataclass(frozen=True)
+class ActiveModelDetails:
+    """Read-only projection of the active selection for display surfaces.
+
+    Read under one registry lock: the selector, its effective metadata and the
+    effort a new run would be pinned with (``None`` is default).
+    """
+
+    selector: str
+    metadata: ModelMetadata
+    effective_effort: EffortIntent | None
+
+
+@dataclass(frozen=True)
 class CatalogView:
     """Sanitized immutable catalog state for authorized presentation surfaces."""
 
@@ -603,6 +616,24 @@ class ModelRegistry:
             choices = effort_choices(_adapter(config), model.metadata)
             saved = self._saved_effort(model.id)
             return EffortState(model.id, saved, _match(saved, choices), choices, self._selection_revision)
+
+    def active_model_details(self) -> ActiveModelDetails | None:
+        """Return the active selection's effective metadata and effort, or ``None``.
+
+        One lock acquisition; never admits, resolves credentials, refreshes or
+        writes. ``None`` when nothing is active or the active selector can no
+        longer be routed (for example, its connection was removed).
+        """
+        with self._lock:
+            active_id = self._active_model_id
+            if active_id is None:
+                return None
+            try:
+                model, config = self._route(active_id)
+                effort = self._effective_effort(model, config)
+            except ModelRegistryError:
+                return None
+            return ActiveModelDetails(model.id, model.metadata, effort)
 
     def set_effort(
         self, selector: str, choice: str, *, expected_selection_revision: int | None = None

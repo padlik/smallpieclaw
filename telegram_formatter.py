@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, Callable
 from catalog_presentation import budget_bound_text, capped, quote_name
 from model_effort import EffortIntent, ToggleEffort
 from models_dev_schema import ReasoningControls
-from model_registry import DEFAULT_EFFORT_CHOICE, EffortState, bounded_selector_evidence
+from model_registry import ActiveModelDetails, DEFAULT_EFFORT_CHOICE, EffortState, ModelMetadata, bounded_selector_evidence
 from model_registry import effort_choice_key  # exact rendered-key rule, no copy
 
 if TYPE_CHECKING:
@@ -930,6 +930,36 @@ def _effort_label(intent: EffortIntent | None) -> str:
 def _effort_code(value: str) -> str:
     """Bound raw text first, then escape, then wrap in ``<code>``."""
     return f"<code>{html.escape(_bound_catalog_text(value, _EFFORT_TOKEN_BOUND))}</code>"
+
+
+#: Fixed-order capability flags shown by ``/status`` (only ``True`` flags are listed).
+_STATUS_CAPABILITY_LABELS = (("reasoning", "reasoning"), ("tool_calling", "tools"), ("vision", "image input"))
+
+
+def _status_capabilities(metadata: ModelMetadata) -> str:
+    """Known-true capabilities in fixed order; ``none`` if all false, else ``unknown``."""
+    flags = [(getattr(metadata, field), label) for field, label in _STATUS_CAPABILITY_LABELS]
+    true_labels = [label for value, label in flags if value is True]
+    if true_labels:
+        return ", ".join(true_labels)
+    return "none" if all(value is False for value, _ in flags) else "unknown"
+
+
+def _status_context(value: object) -> str:
+    """Exact comma-grouped positive context size plus `` tokens``, else ``unknown``."""
+    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+        return f"{value:,} tokens"
+    return "unknown"
+
+
+def render_status_model_details(details: ActiveModelDetails) -> str:
+    """Render the ``/status`` effort and capabilities/context lines (HTML)."""
+    capabilities = html.escape(_status_capabilities(details.metadata))
+    context = html.escape(_status_context(details.metadata.context_tokens))
+    return (
+        f"   Effort (new runs): {_effort_code(_effort_label(details.effective_effort))}\n"
+        f"   Capabilities: {capabilities} · Context: {context}"
+    )
 
 
 _EFFORT_NO_SNAPSHOT_NOTICE = (
