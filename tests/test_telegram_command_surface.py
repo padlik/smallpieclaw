@@ -1850,6 +1850,71 @@ class TestStatusModelDetails:
             assert fragment in _line_with(text, "LLM")
         assert not any(marker in text for marker in self._DETAIL_MARKERS)
 
+    def test_concurrent_selection_change_cannot_split_label_and_details(self, tmp_path):
+        """A real selection change after capture, before render, never mixes selections."""
+        import threading
+
+        from telegram_commands import cmd_status
+        from tests.test_model_registry import _details_registry
+
+        wait_s = 5.0  # generous bound: each wait is released by an explicit event
+        # c/m: public effort controls + 128,000 context; c/x: no public entry.
+        registry, _, _ = _details_registry(tmp_path)
+        registry.select("c/m")
+        registry.set_effort("c/m", "high")
+        captured, selected = threading.Event(), threading.Event()
+        worker_errors: list[BaseException] = []
+        capture = registry.active_model_details
+
+        def capture_then_yield():
+            """Capture the old projection, then let the real selection change land."""
+            details = capture()
+            captured.set()
+            assert selected.wait(wait_s), "selection change never completed"
+            return details
+
+        def change_selection() -> None:
+            """Real selection change once /status holds the old projection."""
+            try:
+                assert captured.wait(wait_s), "/status never captured its projection"
+                registry.select("c/x")
+            except BaseException as exc:  # propagated to the test thread below
+                worker_errors.append(exc)
+            finally:
+                selected.set()
+
+        registry.active_model_details = capture_then_yield
+        iface = _make_iface()
+        iface.model_registry = registry
+        worker = threading.Thread(target=change_selection, daemon=True)
+        worker.start()
+
+        first = _run_registry_command(cmd_status, iface)
+        worker.join(wait_s)
+        assert not worker.is_alive(), "selection worker did not finish"
+        if worker_errors:
+            raise worker_errors[0]
+        assert registry.view().active_model_id == "c/x"  # the change landed mid-flight
+        del registry.active_model_details
+        second = _run_registry_command(cmd_status, iface)
+
+        def model_block(text: str) -> list[str]:
+            """The LLM line and the two detail lines directly below it."""
+            lines = text.splitlines()
+            index = next(i for i, line in enumerate(lines) if "🤖 LLM:" in line)
+            return [line.strip() for line in lines[index:index + 3]]
+
+        assert model_block(first) == [
+            "🤖 LLM: <code>c/m</code>",
+            "Effort (new runs): <code>high</code>",
+            "Capabilities: reasoning, tools · Context: 128,000 tokens",
+        ]
+        assert model_block(second) == [
+            "🤖 LLM: <code>c/x</code>",
+            "Effort (new runs): <code>default</code>",
+            "Capabilities: unknown · Context: unknown",
+        ]
+
     def test_unroutable_active_selection_keeps_label_without_details(self, tmp_path):
         from telegram_commands import cmd_status
         from tests.model_stores import make_active_selection_unroutable
