@@ -57,6 +57,16 @@ from builtin_tools.patterns import (
 from builtin_tools.schedule import exec_schedule
 from builtin_tools.secrets_log import LogQueryTools, SecretsTools
 from builtin_tools.shell import ShellTools
+from builtin_tools.skills import (
+    CHECKED_FILE_KEY,
+    CHECKED_PATH_KEY,
+    SKILL_LOAD_DENIED_KEY,
+    exec_skill_load,
+    file_identity,
+    full_load_description,
+    is_skill_load_pending,
+    run_full_load,
+)
 
 from vault import VaultSnapshot
 from xdg import xdg_paths
@@ -64,6 +74,7 @@ from builtin_tools.shell_env import ShellEnvTools
 from config_schema import AgentConfig, ExecutorPaths
 from nsjail_config import NsjailConfigBuilder
 from outcome_utils import with_execution
+from path_policy import PathVerdict
 from builtin_tools.text_utils import (
     _truncate_output,  # noqa: F401  re-exported for tests
     _truncate_tail,  # noqa: F401  re-exported for tests
@@ -467,6 +478,7 @@ class BuiltinExecutor:
             "shell_env_list": lambda a, ctx: self._shell_env_tools.shell_env_list(a),
             "shell_env_get": lambda a, ctx: self._shell_env_tools.shell_env_get(a),
             "context_profile": lambda a, ctx: exec_context_profile(self._context_monitor),
+            "skill_load": lambda a, ctx: exec_skill_load(a, self.skill_registry),
         }
 
     def _build_run_table(self) -> dict[str, Callable[[dict, _CallContext], dict]]:
@@ -482,6 +494,10 @@ class BuiltinExecutor:
             "file_send": lambda a, ctx: self._files._run_file_send(a, caller_tag=ctx.caller_tag),
             "memory_graph_store": lambda a, ctx: self._memory_tools._run_memory_graph_store(a, caller_tag=ctx.caller_tag),
             "secret_get": lambda a, ctx: self._secrets._run_secret_get(a, caller_tag=ctx.caller_tag),
+            "skill_load": lambda a, ctx: run_full_load(
+                str(a.get("id", "")), str(a.get("call_id", "")), self.skill_registry,
+                str(a.get(CHECKED_PATH_KEY) or ""), a.get(CHECKED_FILE_KEY),
+            ),
         }
 
     def _init_nsjail(self) -> None:
@@ -648,6 +664,15 @@ class BuiltinExecutor:
                 dur_ms = int((time.perf_counter() - start) * 1000)
                 self._emit_tool_lifecycle_error(tool_name, args, exc, dur_ms)
                 raise
+            if is_skill_load_pending(result):
+                # Deferred skill_load: stage the call's identity (as
+                # PendingConfirmations.stage does) so phase 2 can close the
+                # still-open span with this call_id/step; TOOL_END is deferred.
+                return {
+                    **result,
+                    "skill_load_log_context": agent_logging.capture_call_context(),
+                    "skill_load_t0": start,
+                }
             dur_ms = int((time.perf_counter() - start) * 1000)
             self._emit_tool_lifecycle_end(tool_name, args, result, dur_ms)
             return result
@@ -752,8 +777,89 @@ class BuiltinExecutor:
         )
         return handler(args, ctx)
 
+    def resolve_skill_load(self, skill_id: str, call_id: str, *, caller_depth: int = 0,
+                           caller_tag: str = "", scheduled: bool = False) -> dict:
+        """Authorize and perform a phase-2 FULL skill_load (design D2).
+
+        Authorizes ``realpath(skill_md_path)`` for ``read`` through the same
+        gate as ``file_read`` (keyed ``skill_load``, with the realpath as the
+        zone so grant buttons apply). Returns the FULL result, a refusal, or a
+        ``requires_confirmation`` outcome the caller drives through the shared
+        confirmation lifecycle. Lifecycle records are not emitted here.
+        """
+        registry = self.skill_registry
+        skill = registry.get(skill_id) if registry is not None else None
+        if skill is None:
+            return with_execution(
+                {"success": False, "output": "", "error": f"Unknown skill id `{skill_id}`.", "exit_code": -1},
+                "refused",
+            )
+        if self.path_policy is None:
+            logger.error("PathPolicy not wired — refusing skill_load")
+            return self._files._policy_none_error()
+        real = os.path.realpath(skill.skill_md_path)
+        # The read (immediate or after confirmation) is bound to this checked path.
+        checked_file = file_identity(real)
+        args = {"id": skill_id, "call_id": call_id, CHECKED_PATH_KEY: real, CHECKED_FILE_KEY: checked_file}
+        gated = self._files._gate(
+            real, "read", "skill_load", args, full_load_description(skill_id, os.path.dirname(real)),
+            caller_depth=caller_depth, caller_tag=caller_tag, scheduled=scheduled,
+        )
+        if gated is not None:
+            return gated
+        return run_full_load(skill_id, call_id, registry, real, checked_file)
+
+    def close_skill_load_span(self, skill_id: str, result: dict, t0: float, *,
+                              cancelled: bool = False) -> None:
+        """Close a deferred skill_load's TOOL_START span exactly once (design D6).
+
+        The caller restores the dispatch log context first, so the record
+        carries the dispatch ``call_id``/``step``. ``dur_ms`` spans deferral
+        to close. A cancelled close is the cancelled TOOL_END that ``cancel``
+        emits; otherwise TOOL_END on success or TOOL_FAILED on failure.
+        """
+        args = {"id": skill_id}
+        dur_ms = max(0, int((time.perf_counter() - t0) * 1000))
+        if not cancelled:
+            self._emit_tool_lifecycle_end("skill_load", args, result, dur_ms)
+            return
+        agent_logging.log_event(
+            agent_logging.LogEvent.TOOL_END,
+            "tool cancelled: skill_load",
+            level=logging.INFO,
+            logger=slog,
+            tool="skill_load",
+            args=self._log_args("skill_load", args),
+            dur_ms=dur_ms,
+            exit_code=-1,
+            cancelled=True,
+        )
+
+    def skill_load_reuse_allowed(self, skill_id: str, *, caller_depth: int = 0,
+                                 caller_tag: str = "", scheduled: bool = False) -> bool:
+        """Non-prompting re-check for a SHORT skill_load answer (design D3).
+
+        True only when a fresh full load would proceed without confirmation:
+        the SKILL.md realpath classifies ALLOWED for ``read``, or UNRECOGNISED
+        in a non-scheduled run with a covering ``skill_load`` grant. Never
+        prompts, stages a token or reads the file.
+        """
+        registry = self.skill_registry
+        skill = registry.get(skill_id) if registry is not None else None
+        policy = self.path_policy
+        if skill is None or policy is None:
+            return False
+        real = os.path.realpath(skill.skill_md_path)
+        verdict, _reason = policy.classify(real, "read")
+        if verdict == PathVerdict.ALLOWED:
+            return True
+        if verdict == PathVerdict.UNRECOGNISED and not scheduled:
+            return self._files._check_grant("skill_load", real, caller_depth, caller_tag)
+        return False
+
     def confirm(self, token: str, chunk_callback: Optional[Callable[[str], None]] = None,
-                *, _emit_lifecycle: bool = True) -> dict:
+                *, _emit_lifecycle: bool = True,
+                on_closed: Optional[Callable[[], None]] = None) -> dict:
         """Execute a previously staged dangerous operation after user confirmation.
 
         chunk_callback is accepted for interface compatibility only; it is
@@ -766,7 +872,9 @@ class BuiltinExecutor:
         headless bridge, whose own execute() wrapper still owns the span and
         would otherwise double-log the completion. The run and its records
         carry the identity captured at staging (``call_id``, ``step``, run),
-        even when confirmation arrives on another thread.
+        even when confirmation arrives on another thread. ``on_closed`` is
+        called right after the completion record was actually emitted (also
+        when the run raised); never for an expired token or a suppressed span.
         """
         approved_zone_paths = self._pending_confirmations.zone_paths(token)
         scope_owner = self._pending_confirmations.scope(token)
@@ -780,13 +888,14 @@ class BuiltinExecutor:
         with agent_logging.restore_call_context(log_context):
             return self._run_confirmed(
                 entry, token, approved_zone_paths, scope_owner, chunk_callback,
-                emit_lifecycle=_emit_lifecycle,
+                emit_lifecycle=_emit_lifecycle, on_closed=on_closed,
             )
 
     def _run_confirmed(self, entry: tuple[str, dict], token: str,
                        approved_zone_paths: tuple[str, ...], scope_owner: Optional[str],
                        chunk_callback: Optional[Callable[[str], None]], *,
-                       emit_lifecycle: bool) -> dict:
+                       emit_lifecycle: bool,
+                       on_closed: Optional[Callable[[], None]] = None) -> dict:
         """Run a confirmed operation and close its span (see :meth:`confirm`)."""
         tool_name, args = entry
         logger.info("Executing confirmed built-in '%s' (token %s)", tool_name, token[:8])
@@ -802,13 +911,17 @@ class BuiltinExecutor:
             if emit_lifecycle:
                 dur_ms = int((time.perf_counter() - start) * 1000)
                 self._emit_tool_lifecycle_error(tool_name, args, exc, dur_ms)
+                if on_closed is not None:
+                    on_closed()
             raise
         if emit_lifecycle:
             dur_ms = int((time.perf_counter() - start) * 1000)
             self._emit_tool_lifecycle_end(tool_name, args, result, dur_ms)
+            if on_closed is not None:
+                on_closed()
         return result
 
-    def cancel(self, token: str) -> None:
+    def cancel(self, token: str, *, on_closed: Optional[Callable[[], None]] = None) -> None:
         """Discard a pending confirmation.
 
         Closes the TOOL_START span left open when execute() deferred the
@@ -816,6 +929,7 @@ class BuiltinExecutor:
         token was still pending, with the identity captured at staging.
         Like other cancelled results it carries ``exit_code = -1``; ``dur_ms``
         spans staging to cancellation. An unknown/expired token is a no-op.
+        ``on_closed`` is called only after the cancelled TOOL_END was emitted.
         """
         log_context = self._pending_confirmations.log_context(token)
         staged_at = self._pending_confirmations.staged_at(token)
@@ -838,6 +952,8 @@ class BuiltinExecutor:
                 exit_code=-1,
                 cancelled=True,
             )
+        if on_closed is not None:
+            on_closed()
 
     # ------------------------------------------------------------------
     # Internals
@@ -997,7 +1113,7 @@ class BuiltinExecutor:
         if not approved:
             self._pending_confirmations.discard(token)
             logger.info("Headless sub-agent: operator denied/timed-out %s (token=%s)", tool_name, token[:8])
-            return with_execution({
+            denied = {
                 "success": False,
                 "output": "",
                 "error": (
@@ -1005,7 +1121,12 @@ class BuiltinExecutor:
                     f"('{tool_name}', {self._coordinator.default_headless_timeout}s)."
                 ),
                 "exit_code": -1,
-            }, "refused")
+            }
+            if tool_name == "skill_load":
+                # Private marker: the loop closes this deferred span as a
+                # cancelled TOOL_END (operator denial/timeout) and strips it.
+                denied[SKILL_LOAD_DENIED_KEY] = True
+            return with_execution(denied, "refused")
 
         logger.info("Headless sub-agent: operator approved %s (token=%s) — executing", tool_name, token[:8])
         # vision_query is executed by the ReAct loop, not by this executor's
@@ -1151,4 +1272,18 @@ class ScheduledToolDispatch:
         return self._executor.execute(
             tool_name, args, caller_depth=caller_depth, caller_tag=caller_tag,
             chunk_callback=chunk_callback, trace_id=trace_id, scheduled=True,
+        )
+
+    def resolve_skill_load(self, skill_id: str, call_id: str, *, caller_depth: int = 0,
+                           caller_tag: str = "") -> dict:
+        """Run a phase-2 full skill_load on the shared executor under the scheduled policy."""
+        return self._executor.resolve_skill_load(
+            skill_id, call_id, caller_depth=caller_depth, caller_tag=caller_tag, scheduled=True,
+        )
+
+    def skill_load_reuse_allowed(self, skill_id: str, *, caller_depth: int = 0,
+                                 caller_tag: str = "") -> bool:
+        """Run the skill_load reuse re-check under the scheduled policy (never grant-based)."""
+        return self._executor.skill_load_reuse_allowed(
+            skill_id, caller_depth=caller_depth, caller_tag=caller_tag, scheduled=True,
         )

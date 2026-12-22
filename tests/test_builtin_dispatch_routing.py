@@ -4,8 +4,8 @@ Change: split-builtin-executor-modules. These white-box tests guard the
 dispatch *framework* against table drift as tool bodies move into the
 ``builtin_tools`` package across later phases:
 
-  * the frozen 23-tool built-in set,
-  * the 22-entry ``_exec_table`` (every tool except ``vision_query``),
+  * the frozen 24-tool built-in set,
+  * the 23-entry ``_exec_table`` (every tool except ``vision_query``),
   * the confirmation-capable ``_run_table`` (shell/file/graph/secret),
   * the ``vision_query`` seam (declared built-in, no dispatch handler), and
   * total dispatch: an unknown tool name yields an error result, never raises.
@@ -39,6 +39,7 @@ _FROZEN_TOOLS = frozenset({
     "shell_env_list",
     "shell_env_get",
     "context_profile",
+    "skill_load",
 })
 
 _CONFIRMATION_TOOLS = frozenset({
@@ -50,6 +51,7 @@ _CONFIRMATION_TOOLS = frozenset({
     "file_send",
     "memory_graph_store",
     "secret_get",
+    "skill_load",
 })
 
 
@@ -58,20 +60,21 @@ def _executor(make_builtin_executor) -> BuiltinExecutor:
     return make_builtin_executor()
 
 
-def test_builtin_set_is_frozen_twenty_three(make_builtin_executor):
-    assert len(_FROZEN_TOOLS) == 23
+def test_builtin_set_is_frozen_twenty_four(make_builtin_executor):
+    assert len(_FROZEN_TOOLS) == 24
     assert set(BUILTIN_TOOLS) == set(_FROZEN_TOOLS)
 
 
 def test_exec_table_covers_every_non_vision_tool(make_builtin_executor):
     ex = _executor(make_builtin_executor)
     assert set(ex._exec_table) == set(_FROZEN_TOOLS) - {"vision_query"}
-    assert len(ex._exec_table) == 22
+    assert len(ex._exec_table) == 23
 
 
 def test_run_table_contains_only_confirmation_capable_tools(make_builtin_executor):
     ex = _executor(make_builtin_executor)
     assert set(ex._run_table) == set(_CONFIRMATION_TOOLS)
+    assert len(_CONFIRMATION_TOOLS) == 9
     # The two new sub-agent control tools are explicitly not confirmation-gated.
     assert "wait_for_any_agent" not in ex._run_table
     assert "cancel_agent" not in ex._run_table

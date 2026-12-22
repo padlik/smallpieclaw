@@ -492,6 +492,16 @@ BUILTIN_TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
             "required": [],
         },
     },
+    "skill_load": {
+        "description": "Activate a registered skill by its exact id and return its instructions.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "id": {"type": "string", "description": "Exact skill id from AVAILABLE SKILLS."},
+            },
+            "required": ["id"],
+        },
+    },
 }
 
 

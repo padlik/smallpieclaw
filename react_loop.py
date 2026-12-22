@@ -14,6 +14,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import sys
 import threading
 import time
@@ -24,6 +25,7 @@ from typing import TYPE_CHECKING, Any, Callable, Optional
 import httpx
 
 import agent_logging
+from builtin_tools.skills import SKILL_LOAD_DENIED_KEY, SKILL_LOAD_FULL_KEY, is_skill_load_pending
 from builtin_tools.schemas import (
     build_tool_definitions,
     builtin_tool_names,
@@ -34,6 +36,7 @@ from confirmation import ConfirmationManager
 from context_manager import (
     CompactionFailedError,
     _active_model,
+    _partition_compaction,
     log_threshold_exceeded,
     maybe_compact,
     validate_native_history,
@@ -57,6 +60,7 @@ from outcome_utils import (
     fail_outcome,
     is_mcp_uncertain,
     mcp_uncertain_result,
+    read_execution,
     with_execution,
 )
 from prompt_loader import build_system_prompt as _build_system_prompt
@@ -710,6 +714,33 @@ _DOOM_LOOP_LIMIT = 3
 _ABSOLUTE_PLAN_CEILING = 200
 
 
+# Internal stand-in for a deferred skill_load result. It is resolved (or
+# finalized) before any model request, compaction summary or checkpoint.
+_SKILL_LOAD_PLACEHOLDER = "[skill_load pending resolution]"
+# Fixed texts written into placeholders on an exit before resolution (design D6).
+_SKILL_LOAD_CANCELLED_TEXT = "skill_load cancelled before completion."
+_SKILL_LOAD_NOT_COMPLETED_TEXT = "skill_load not completed; call skill_load again if still needed."
+
+
+@dataclass
+class _PendingLoad:
+    """A dispatched skill_load awaiting phase-2 resolution (design D4)."""
+    skill_id: str
+    call_id: str
+    result_ref: dict  # the sunk result message; resolution rewrites its content
+    log_context: dict  # dispatch call identity, used to close the open span
+    t0: float  # time.perf_counter() at dispatch
+    span_closed: bool = False  # the dispatch span was closed (never close twice)
+
+
+@dataclass
+class _Activation:
+    """A complete skill_load result inserted into history (design D4)."""
+    call_id: str
+    result_ref: dict
+    expected_content: str
+
+
 @dataclass
 class _LoopState:
     """Mutable per-run loop state."""
@@ -744,6 +775,15 @@ class _LoopState:
     finished: bool = False
     # The context-size compaction warning is logged at most once per run (D9).
     compaction_warned: bool = False
+    # skill_load state (design D4): in memory for this run only. Never
+    # serialized — _save_recovery_checkpoint builds its dict from named fields.
+    pending_skill_loads: list[_PendingLoad] = field(default_factory=list)
+    skill_activations: dict[str, _Activation] = field(default_factory=dict)
+    # Activations answered SHORT this step; the send gate re-verifies them (D5).
+    skill_short_refs: list[_Activation] = field(default_factory=list)
+    # The history list the activation records belong to (identity). Any other
+    # reassignment of ``messages`` drops every record (design D4, fail-closed).
+    skill_messages_list: Optional[list] = None
 
     def count_tool_call(self, success: bool) -> None:
         """Count one finished tool call (or plan) for RUN_END."""
@@ -906,6 +946,32 @@ def _save_recovery_checkpoint(
         return False
 
 
+def _finalize_pending_skill_loads(
+    ctx: ReactContext, state: _LoopState, *, cancelled: bool,
+) -> None:
+    """Write a fixed text into every unresolved placeholder and clear the list (D6).
+
+    Cancelled exits (operator denial or stop, run cancellation) get the
+    cancelled text; other incomplete exits get the not-completed text. No
+    activation is recorded. Only message content changes, so native pairing
+    holds. Each dispatch span closes once: cancelled TOOL_END or TOOL_FAILED.
+    """
+    pending_loads, state.pending_skill_loads = state.pending_skill_loads, []
+    text = _SKILL_LOAD_CANCELLED_TEXT if cancelled else _SKILL_LOAD_NOT_COMPLETED_TEXT
+    failed = {
+        "success": False, "output": "", "error": text, "exit_code": -1,
+        "error_type": "skill_load_not_completed",
+    }
+    for pending in pending_loads:  # no I/O: every placeholder is replaced first
+        pending.result_ref["content"] = text
+    for pending in pending_loads:
+        try:
+            with agent_logging.restore_call_context(pending.log_context):
+                _close_skill_load_span(ctx, pending, failed, cancelled=cancelled)
+        except Exception as exc:  # noqa: BLE001 - instrumentation must not break exit paths
+            _log_handled("skill_load span close failed", exc, call_id=pending.call_id)
+
+
 def _handle_llm_error(
     ctx: ReactContext,
     state: _LoopState,
@@ -925,6 +991,8 @@ def _handle_llm_error(
     Always returns an error string (never ``None``).
     """
     del progress  # no live card; kept for the stable call signature
+    # No checkpoint may contain a placeholder: finalize before any save (D6).
+    _finalize_pending_skill_loads(ctx, state, cancelled=ctx.cancel_event.is_set())
     if ctx.cancel_event.is_set():
         return "[Cancelled]"
     if not error_info.retryable or not ctx.checkpoint_recovery_eligible:
@@ -1382,7 +1450,33 @@ def _prepare_request(
     if compacted is not state.messages:
         if ctx.cancel_event.is_set():  # cancelled before publication: publish nothing
             raise LLMCancelledError("cancelled")
-        state.messages, state.goal_idx = compacted, goal_idx
+        _publish_compacted_messages(state, compacted, goal_idx)
+
+
+class _SkillSendInvariantError(AssertionError):
+    """The skill_load send gate failed (design D5); a programmer error, never an LLM failure."""
+
+
+def _assert_skill_send_invariant(
+    state: _LoopState, outgoing: list[dict], *, native: bool,
+) -> None:
+    """Send gate for skill_load (design D5): nothing pending, every SHORT still intact.
+
+    *outgoing* is the exact list about to be sent: ``state.messages`` for a
+    native send, its linearization for JSON mode or the native fallback. A
+    failure is a programmer error and fails the run without a send.
+    """
+    if state.pending_skill_loads:
+        raise _SkillSendInvariantError("skill_load result still pending at the model send")
+    for record in state.skill_short_refs:
+        intact = (
+            _activation_intact(state.messages, record) if native
+            else _activation_intact_in_outgoing(state.messages, outgoing, record)
+        )
+        if not intact:
+            raise _SkillSendInvariantError(
+                f"skill_load short answer references a broken activation (call {record.call_id})"
+            )
 
 
 def _request_turn(
@@ -1450,6 +1544,7 @@ def _request_turn(
         try:
             with binding:
                 if native:
+                    _assert_skill_send_invariant(state, state.messages, native=True)
                     attempts_before = attempt.outbound_attempts
                     try:
                         response = ctx.llm.chat_with_tools(
@@ -1480,6 +1575,7 @@ def _request_turn(
                     return _Turn(tool_calls, raw, text_from_native, None, linearized_messages)
                 if linearized_messages is None:
                     linearized_messages = _linearize_native_turns(state.messages)
+                _assert_skill_send_invariant(state, linearized_messages, native=False)
                 state.llm_calls += 1
                 raw = ctx.llm.chat(
                     linearized_messages, system=system, progress_cb=progress, json_mode=True,
@@ -1504,6 +1600,11 @@ def _request_turn(
         except NotImplementedError:
             # A native implementation that reports unsupported after sending is
             # not eligible for protocol conversion.
+            raise
+        except _SkillSendInvariantError:
+            # The skill_load send gate (design D5) is a programmer-error check:
+            # it fails the run without a send and is never treated as an LLM
+            # failure (no retry, no recovery checkpoint).
             raise
         except (LLMError, httpx.HTTPError, LLMEmptyResponseError) as exc:
             if ctx.cancel_event.is_set():
@@ -1557,6 +1658,394 @@ def _result_sink(
     if tc is not None:
         return lambda content: _append_native_tool_result(state.messages, tc, content)
     return lambda content: state.messages.append({"role": "user", "content": content})
+
+
+def _record_tool_outcome(
+    ctx: ReactContext,
+    state: _LoopState,
+    tool_name: str,
+    args: dict,
+    outcome: dict,
+    duration_ms: float,
+    progress: Callable[[str], None],
+    write: Callable[[str], None],
+) -> dict:
+    """Record one finished tool outcome and write its formatted result.
+
+    Consumes the execution disposition, counts the call, emits the tool trace,
+    updates working memory, forwards a ``send_file`` and the ``__TOOL_END__``
+    progress line, then passes the formatted result to *write* (the sink, or a
+    deferred result's message). Returns the outcome without the disposition.
+    """
+    outcome, disposition = consume_execution(outcome)
+    state.count_tool_call(bool(outcome.get("success", False)))
+    _emit_tool_trace(
+        ctx, tool_name, args, success=outcome.get("success", False),
+        duration_ms=duration_ms,
+        error=outcome.get("error", "") if not outcome.get("success", False) else "",
+        execution_disposition=disposition,
+    )
+    if ctx.working:
+        ctx.working.add_step("tool", {"tool": tool_name, "args": args, "success": outcome.get("success", False)})
+    if outcome.get("send_file"):
+        path_b64 = base64.b64encode(outcome["send_file"].encode()).decode()
+        caption_b64 = base64.b64encode(outcome.get("caption", "").encode()).decode()
+        progress(f"__FILE__:{path_b64}:{caption_b64}")
+    tool_result = format_tool_result(tool_name, outcome)
+    _end_status = "ok" if outcome.get("success") else "fail"
+    progress(f"__TOOL_END__:{_end_status}:{tool_name}\n{fmt_tool_result_progress(tool_name, args, outcome)}")
+    write(tool_result)
+    return outcome
+
+
+def _check_doom_loop(
+    state: _LoopState, tool_name: str, outcome: dict, progress: Callable[[str], None],
+) -> Optional[str]:
+    """Doom-loop detection (T2): return an abort message on a repeated identical failure.
+
+    The same tool failing with the same error ``_DOOM_LOOP_LIMIT`` times in a
+    row self-terminates the run. Any success (or a different failure key)
+    resets the streak. Returns ``None`` when the run may continue.
+    """
+    if outcome.get("success") is False:
+        error_text = (outcome.get("error", "") or "").strip()
+        key = f"{tool_name}:{error_text[:200]}"
+        if state._last_tool_fail_key == key:
+            state._tool_fail_repeat += 1
+        else:
+            state._tool_fail_repeat = 1
+        state._last_tool_fail_key = key
+        if state._tool_fail_repeat >= _DOOM_LOOP_LIMIT:
+            logger.error(
+                "Doom loop: tool '%s' failed identically %d times — aborting",
+                tool_name, state._tool_fail_repeat,
+            )
+            abort_msg = (
+                f"❌ Agent stuck: `{tool_name}` failed with the same error "
+                f"{state._tool_fail_repeat} times in a row "
+                "— stopping to avoid wasting budget. "
+                f"Last error: {error_text[:200]}"
+            )
+            progress(abort_msg)
+            return abort_msg
+    else:
+        state._tool_fail_repeat = 0
+        state._last_tool_fail_key = ""
+    return None
+
+
+def _index_by_identity(messages: list[dict], target: dict) -> int:
+    """Return the index of *target* in *messages* by identity, or ``-1``."""
+    return next((i for i, m in enumerate(messages) if m is target), -1)
+
+
+def _activation_intact(messages: list[dict], record: _Activation) -> bool:
+    """Native intact check: the very result message is present and unchanged (D4)."""
+    return (
+        _index_by_identity(messages, record.result_ref) >= 0
+        and record.result_ref.get("content") == record.expected_content
+    )
+
+
+def _activation_intact_in_outgoing(
+    messages: list[dict], outgoing: list[dict], record: _Activation,
+) -> bool:
+    """Intact check in a converted outgoing list (JSON-mode linearization, D5).
+
+    The record's message must be at the same index of *outgoing* with equal
+    content and the converted role (``tool``/``user`` become ``user``).
+    """
+    index = _index_by_identity(messages, record.result_ref)
+    if index < 0 or index >= len(outgoing) or len(outgoing) != len(messages):
+        return False
+    converted = outgoing[index]
+    return (
+        converted.get("content") == record.expected_content
+        and converted.get("role") == "user"
+        and record.result_ref.get("role") in ("tool", "user")
+    )
+
+
+def _prune_skill_activations(state: _LoopState) -> None:
+    """Drop activation records that are no longer intact (design D4).
+
+    Records belong to one history list. If ``state.messages`` was reassigned
+    other than through compaction publication or linearization adoption, all
+    records are dropped; otherwise records whose message is absent (summarized
+    or replaced) or whose content changed are removed.
+    """
+    if state.skill_activations and state.skill_messages_list is not state.messages:
+        state.skill_activations.clear()
+    for skill_id, record in list(state.skill_activations.items()):
+        if not _activation_intact(state.messages, record):
+            del state.skill_activations[skill_id]
+    state.skill_messages_list = state.messages
+
+
+def _publish_compacted_messages(
+    state: _LoopState, compacted: list[dict], goal_idx: int,
+) -> None:
+    """Publish a compacted history and prune summarized activation records.
+
+    Compaction republishes retained entries as the same dict objects, so their
+    records stay valid; records whose message was summarized are pruned.
+    """
+    owned = state.skill_messages_list is state.messages
+    state.messages, state.goal_idx = compacted, goal_idx
+    if owned:
+        state.skill_messages_list = compacted
+    _prune_skill_activations(state)
+
+
+def _adopt_linearized_messages(state: _LoopState, linearized: list[dict]) -> None:
+    """Replace history with its JSON-mode linearization, remapping activations.
+
+    Each record moves to the message at the same index only when the content is
+    equal and the role is the converted form (``tool``/``user`` -> ``user``);
+    otherwise it is dropped. A length change drops every record.
+    """
+    old = state.messages
+    owned = state.skill_messages_list is old and len(linearized) == len(old)
+    state.messages = linearized
+    if not owned:
+        state.skill_activations.clear()
+    for skill_id, record in list(state.skill_activations.items()):
+        index = _index_by_identity(old, record.result_ref)
+        converted = linearized[index] if index >= 0 else None
+        if (
+            converted is None
+            or converted.get("content") != old[index].get("content")
+            or converted.get("role") != "user"
+            or old[index].get("role") not in ("tool", "user")
+        ):
+            del state.skill_activations[skill_id]
+            continue
+        record.result_ref = converted
+    state.skill_messages_list = linearized
+    _prune_skill_activations(state)
+
+
+def _skill_reuse_allowed(ctx: ReactContext, skill_id: str) -> bool:
+    """D3 non-prompting re-check through the executor (scheduled view forces its policy)."""
+    check = getattr(ctx.builtin_executor, "skill_load_reuse_allowed", None)
+    if check is None:
+        return False
+    return bool(check(skill_id, caller_depth=ctx.depth, caller_tag=ctx.caller_tag))
+
+
+def _finish_pending_skill_load(
+    ctx: ReactContext,
+    state: _LoopState,
+    pending: _PendingLoad,
+    outcome: dict,
+    progress: Callable[[str], None],
+) -> Optional[_StepResult]:
+    """Record a resolved load into its placeholder message; return a stop result if any.
+
+    Runs the shared outcome bookkeeping once, writes the final text into the
+    pending result message (never appends), records an activation only for a
+    complete FULL result whose inserted content equals the written text, then
+    applies the doom-loop check and operator-cancellation handling.
+    """
+    args = {"id": pending.skill_id}
+    written: list[str] = []
+
+    def write(text: str) -> None:
+        written.append(text)
+        pending.result_ref["content"] = text
+
+    duration_ms = max(0.0, (time.perf_counter() - pending.t0) * 1000)
+    outcome = _record_tool_outcome(
+        ctx, state, "skill_load", args, outcome, duration_ms, progress, write,
+    )
+    if (
+        outcome.get("success")
+        and outcome.get(SKILL_LOAD_FULL_KEY) is True
+        and written
+        and pending.result_ref.get("content") == written[-1]
+    ):
+        _prune_skill_activations(state)
+        state.skill_activations[pending.skill_id] = _Activation(
+            call_id=pending.call_id, result_ref=pending.result_ref, expected_content=written[-1],
+        )
+    abort_msg = _check_doom_loop(state, "skill_load", outcome, progress)
+    if abort_msg is not None:
+        return _StepResult(early_return=abort_msg)
+    if outcome.get("_operator_cancelled") or ctx.cancel_event.is_set():
+        state.operator_cancelled = True
+        return _StepResult(should_continue=False)
+    return None
+
+
+def _close_skill_load_span(
+    ctx: ReactContext, pending: _PendingLoad, outcome: dict, *, cancelled: bool = False,
+) -> None:
+    """Close one pending load's dispatch span once via the executor (caller restores context)."""
+    if pending.span_closed:
+        return
+    pending.span_closed = True
+    close = getattr(ctx.builtin_executor, "close_skill_load_span", None)
+    if close is not None:
+        close(pending.skill_id, outcome, pending.t0, cancelled=cancelled)
+
+
+def _resolve_skill_load_full(
+    ctx: ReactContext, state: _LoopState, pending: _PendingLoad, progress: Callable[[str], None],
+) -> Optional[_StepResult]:
+    """Resolve one pending load FULL (design D2) under its dispatch log context."""
+    with agent_logging.restore_call_context(pending.log_context):
+        outcome = ctx.builtin_executor.resolve_skill_load(
+            pending.skill_id, pending.call_id,
+            caller_depth=ctx.depth, caller_tag=ctx.caller_tag,
+        )
+        # A depth-0 token's terminal is emitted by confirm()/cancel(), which
+        # report it through on_closed (also when the run or a later progress
+        # call raises). Every other path (allowed, granted, refused, headless,
+        # expired token) closes the dispatch span here; the close is idempotent.
+
+        def _mark_closed() -> None:
+            pending.span_closed = True
+
+        staged = bool(outcome.get("requires_confirmation"))
+        outcome = _await_tool_confirmation(
+            ctx, outcome, "skill_load", {"id": pending.skill_id}, progress,
+            on_closed=_mark_closed if staged else None,
+        )
+        if not pending.span_closed:
+            # Operator denial/timeout via the headless bridge, or a child
+            # cancelled while waiting, closes as a cancelled TOOL_END (spec).
+            denied = bool(outcome.pop(SKILL_LOAD_DENIED_KEY, False))
+            _close_skill_load_span(
+                ctx, pending, outcome,
+                cancelled=denied or read_execution(outcome) == "cancelled",
+            )
+        return _finish_pending_skill_load(ctx, state, pending, outcome, progress)
+
+
+def _resolve_skill_load_short(
+    ctx: ReactContext, state: _LoopState, pending: _PendingLoad,
+    record: _Activation, progress: Callable[[str], None],
+) -> Optional[_StepResult]:
+    """Resolve one pending load SHORT against an intact activation (no I/O, no prompt)."""
+    text = (
+        f"Skill `{pending.skill_id}` is already active in this conversation "
+        f"(loaded by call `{record.call_id}`); its instructions above still apply."
+    )
+    outcome = with_execution({"success": True, "output": text, "error": "", "exit_code": 0}, "executed")
+    state.skill_short_refs.append(record)
+    with agent_logging.restore_call_context(pending.log_context):
+        _close_skill_load_span(ctx, pending, outcome)
+        return _finish_pending_skill_load(ctx, state, pending, outcome, progress)
+
+
+def _reclaim_pending_loads(
+    state: _LoopState, in_flight: _PendingLoad, later: list[_PendingLoad],
+) -> None:
+    """Return unresolved loads to the pending list after an unexpected exception.
+
+    The in-flight entry is kept only while its placeholder is still unwritten;
+    later entries are kept in dispatch order. The run-exit finalizer then
+    writes their fixed text and closes any span not yet closed.
+    """
+    if in_flight.result_ref.get("content") == _SKILL_LOAD_PLACEHOLDER:
+        state.pending_skill_loads.append(in_flight)
+    state.pending_skill_loads.extend(later)
+
+
+def _resolve_skill_loads_pre(
+    ctx: ReactContext, state: _LoopState, progress: Callable[[str], None],
+) -> Optional[_StepResult]:
+    """Stage A: before compaction, resolve FULL every pending load that cannot be reused.
+
+    In dispatch order, a pending load whose result lies outside ADR-0043's
+    retained tail, or that has no intact same-ID activation, or whose D3
+    re-check fails, is resolved FULL now. The rest stay pending as SHORT
+    candidates for stage C.
+    """
+    state.skill_short_refs = []
+    _prune_skill_activations(state)
+    if not state.pending_skill_loads:
+        return None
+    _first, _middle, last = _partition_compaction(state.messages, state.goal_idx)
+    tail = set(last)
+    remaining: list[_PendingLoad] = []
+    pending_loads, state.pending_skill_loads = state.pending_skill_loads, remaining
+    for index, pending in enumerate(pending_loads):
+        try:
+            record = state.skill_activations.get(pending.skill_id)
+            reusable = (
+                _index_by_identity(state.messages, pending.result_ref) in tail
+                and record is not None
+                and _activation_intact(state.messages, record)
+                and _skill_reuse_allowed(ctx, pending.skill_id)
+            )
+            if reusable:
+                remaining.append(pending)
+                continue
+            stop = _resolve_skill_load_full(ctx, state, pending, progress)
+        except BaseException:
+            _reclaim_pending_loads(state, pending, pending_loads[index + 1:])
+            raise
+        if stop is not None:
+            remaining.extend(pending_loads[index + 1:])
+            return stop
+    return None
+
+
+def _resolve_skill_loads_post(
+    ctx: ReactContext, state: _LoopState, progress: Callable[[str], None],
+) -> Optional[_StepResult]:
+    """Stage C: after compaction, answer SHORT candidates or demote them to FULL.
+
+    A candidate is SHORT only when its same-ID activation is intact in both
+    wire forms (the native list and its linearization) and the D3 re-check
+    still passes; otherwise it is resolved FULL. Leaves no pending load.
+    """
+    _prune_skill_activations(state)
+    pending_loads, state.pending_skill_loads = state.pending_skill_loads, []
+    for index, pending in enumerate(pending_loads):
+        try:
+            record = state.skill_activations.get(pending.skill_id)
+            short = (
+                record is not None
+                and _activation_intact(state.messages, record)
+                and _activation_intact_in_outgoing(
+                    state.messages, _linearize_native_turns(state.messages), record,
+                )
+                and _skill_reuse_allowed(ctx, pending.skill_id)
+            )
+            if short and record is not None:
+                stop = _resolve_skill_load_short(ctx, state, pending, record, progress)
+            else:
+                stop = _resolve_skill_load_full(ctx, state, pending, progress)
+        except BaseException:
+            _reclaim_pending_loads(state, pending, pending_loads[index + 1:])
+            raise
+        if stop is not None:
+            state.pending_skill_loads = pending_loads[index + 1:]
+            return stop
+    return None
+
+
+def _defer_skill_load(
+    state: _LoopState, sink: Callable[[str], None], outcome: dict,
+) -> None:
+    """Sink the placeholder for a deferred skill_load and record a ``_PendingLoad``.
+
+    The placeholder goes through the normal sink so native call/result pairing
+    exists; the call ID is the native ``tool_call_id`` or a generated ``sk_<hex>``.
+    """
+    sink(_SKILL_LOAD_PLACEHOLDER)
+    result_ref = state.messages[-1]
+    call_id = result_ref.get("tool_call_id") or f"sk_{secrets.token_hex(4)}"
+    state.pending_skill_loads.append(_PendingLoad(
+        skill_id=outcome["skill_id"],
+        call_id=call_id,
+        result_ref=result_ref,
+        log_context=dict(outcome.get("skill_load_log_context") or {}),
+        t0=float(outcome.get("skill_load_t0", time.perf_counter())),
+    ))
+    state.action_accepted = True
 
 
 def _dispatch_action(
@@ -1617,25 +2106,14 @@ def _dispatch_action(
             outcome = _run_vision_query(ctx, args, progress)
         else:
             outcome = _dispatch_tool(ctx, action_obj, progress)
+        if is_skill_load_pending(outcome):
+            # Phase 1 only: outcome bookkeeping runs when phase 2 resolves it.
+            _defer_skill_load(state, sink, outcome)
+            return None
         _duration_ms = (time.time() - _t0) * 1000
-        outcome, disposition = consume_execution(outcome)
-        state.count_tool_call(bool(outcome.get("success", False)))
-        _emit_tool_trace(
-            ctx, tool_name, args, success=outcome.get("success", False),
-            duration_ms=_duration_ms,
-            error=outcome.get("error", "") if not outcome.get("success", False) else "",
-            execution_disposition=disposition,
+        outcome = _record_tool_outcome(
+            ctx, state, tool_name, args, outcome, _duration_ms, progress, sink,
         )
-        if ctx.working:
-            ctx.working.add_step("tool", {"tool": tool_name, "args": args, "success": outcome.get("success", False)})
-        if outcome.get("send_file"):
-            path_b64 = base64.b64encode(outcome["send_file"].encode()).decode()
-            caption_b64 = base64.b64encode(outcome.get("caption", "").encode()).decode()
-            progress(f"__FILE__:{path_b64}:{caption_b64}")
-        tool_result = format_tool_result(tool_name, outcome)
-        _end_status = "ok" if outcome.get("success") else "fail"
-        progress(f"__TOOL_END__:{_end_status}:{tool_name}\n{fmt_tool_result_progress(tool_name, args, outcome)}")
-        sink(tool_result)
         state.action_accepted = True
 
         if tool_name in ("get_agent_result", "wait_for_any_agent"):
@@ -1660,30 +2138,9 @@ def _dispatch_action(
         # with the same error repeatedly. Runs at the vision_query/normal-tool
         # merge point — the only place the outcome dict is in scope. Any
         # success (or a different failure key) resets the streak.
-        if outcome.get("success") is False:
-            error_text = (outcome.get("error", "") or "").strip()
-            key = f"{tool_name}:{error_text[:200]}"
-            if state._last_tool_fail_key == key:
-                state._tool_fail_repeat += 1
-            else:
-                state._tool_fail_repeat = 1
-            state._last_tool_fail_key = key
-            if state._tool_fail_repeat >= _DOOM_LOOP_LIMIT:
-                logger.error(
-                    "Doom loop: tool '%s' failed identically %d times — aborting",
-                    tool_name, state._tool_fail_repeat,
-                )
-                abort_msg = (
-                    f"❌ Agent stuck: `{tool_name}` failed with the same error "
-                    f"{state._tool_fail_repeat} times in a row "
-                    "— stopping to avoid wasting budget. "
-                    f"Last error: {error_text[:200]}"
-                )
-                progress(abort_msg)
-                return abort_msg
-        else:
-            state._tool_fail_repeat = 0
-            state._last_tool_fail_key = ""
+        abort_msg = _check_doom_loop(state, tool_name, outcome, progress)
+        if abort_msg is not None:
+            return abort_msg
 
         if outcome.get("_operator_cancelled") or ctx.cancel_event.is_set():
             state.operator_cancelled = True
@@ -1800,6 +2257,11 @@ def _run_single_step(
     _tool_defs_tokens = ctx._tool_defs_tokens
     if state.attempt_state is None:
         state.attempt_state = CallAttemptState(ctx.max_retries, ctx.retry_delay)
+    # Stage A (design D5): resolve FULL every pending skill_load that cannot be
+    # reused, so compaction never sees a placeholder outside the retained tail.
+    stop = _resolve_skill_loads_pre(ctx, state, progress)
+    if stop is not None:
+        return stop
     while True:
         try:
             _prepare_request(ctx, state, system, _tool_defs_tokens)
@@ -1820,6 +2282,12 @@ def _run_single_step(
                 ctx, state, _classify_llm_error(exc), progress, _get_user_goal(state),
             ))
 
+    # Stage C (design D5): answer SHORT candidates on the post-compaction
+    # history, or demote them to FULL. No pending load survives to the send.
+    stop = _resolve_skill_loads_post(ctx, state, progress)
+    if stop is not None:
+        return stop
+
     turn = _request_turn(
         ctx, state, system, progress,
         supports_native=supports_native,
@@ -1831,7 +2299,7 @@ def _run_single_step(
             return _StepResult(early_return=mcp_uncertain_result())
         return _StepResult(early_return=turn.early_return)
     if turn.linearized_messages is not None:
-        state.messages = turn.linearized_messages
+        _adopt_linearized_messages(state, turn.linearized_messages)
 
     try:
         action_obj, sink = _action_from_turn(turn, state, ctx=ctx)
@@ -2075,6 +2543,17 @@ def _react_loop_owned(
         ctx.memory.record_event("Task cancelled by operator")
         return "⚠️ Task stopped by operator."
     finally:
+        if state is not None:
+            # Every exit (operator stop, cancellation, latch, failure, unexpected
+            # exception) finalizes unresolved skill_load placeholders (D6). A
+            # failure here never masks the original exception nor skips the
+            # checkpoint cleanup and child drain below.
+            try:
+                _finalize_pending_skill_loads(
+                    ctx, state, cancelled=ctx.cancel_event.is_set() or state.operator_cancelled,
+                )
+            except Exception as exc:  # noqa: BLE001
+                _log_handled("skill_load finalization failed", exc, level=logging.ERROR)
         if (
             ctx.cancel_event.is_set()
             and not cancelled_before_request
@@ -2495,6 +2974,49 @@ def _tool_span(
             span.outcome = final
 
 
+def _await_tool_confirmation(
+    ctx: ReactContext,
+    outcome: dict,
+    tool_name: str,
+    args: dict,
+    progress: Callable[[str], None],
+    *,
+    on_closed: Optional[Callable[[], None]] = None,
+) -> dict:
+    """Drive a ``requires_confirmation`` outcome through the operator lifecycle.
+
+    Requests confirmation for the staged token; on approval returns the
+    ``confirm(token)`` result, on denial or timeout cancels the token and
+    returns the operator-cancelled outcome. Other outcomes pass through.
+    ``on_closed`` (skill_load only) is forwarded to ``confirm``/``cancel``,
+    which call it once they actually emitted the span's terminal record.
+    """
+    closer = {} if on_closed is None else {"on_closed": on_closed}
+    if not outcome.get("requires_confirmation"):
+        return outcome
+    token = outcome["token"]
+    description = outcome.get("description", tool_name)
+
+    result_confirmed = ctx.confirmation.request_confirmation(
+        token, tool_name, description, progress,
+    )
+
+    if result_confirmed:
+        outcome = ctx.builtin_executor.confirm(token, **closer)
+        progress(f"✅ Confirmed — executing `{tool_name}`\n{fmt_tool_call(tool_name, args)}")
+    else:
+        ctx.builtin_executor.cancel(token, **closer)
+        outcome = fail_outcome(
+            "Operation cancelled by the operator. "
+            "Do not retry this operation via any other tool or method. "
+            "Respond with a finish action now.",
+        )
+        outcome["_operator_cancelled"] = True
+        outcome = with_execution(outcome, "cancelled")
+        progress("❌ Cancelled by operator — stopping task.")
+    return outcome
+
+
 def _dispatch_tool(
     ctx: ReactContext,
     action_obj: dict,
@@ -2545,28 +3067,7 @@ def _dispatch_tool(
             trace_id=ctx.trace_id,
         )
 
-        if outcome.get("requires_confirmation"):
-            token = outcome["token"]
-            description = outcome.get("description", tool_name)
-
-            result_confirmed = ctx.confirmation.request_confirmation(
-                token, tool_name, description, _progress,
-            )
-
-            if result_confirmed:
-                outcome = ctx.builtin_executor.confirm(token)
-                _progress(f"✅ Confirmed — executing `{tool_name}`\n{fmt_tool_call(tool_name, args)}")
-            else:
-                ctx.builtin_executor.cancel(token)
-                outcome = fail_outcome(
-                    "Operation cancelled by the operator. "
-                    "Do not retry this operation via any other tool or method. "
-                    "Respond with a finish action now.",
-                )
-                outcome["_operator_cancelled"] = True
-                outcome = with_execution(outcome, "cancelled")
-                _progress("❌ Cancelled by operator — stopping task.")
-        return outcome
+        return _await_tool_confirmation(ctx, outcome, tool_name, args, _progress)
 
     # MCP tools — wrap dispatch with TOOL_* lifecycle events so MCP calls are
     # visible to log_query. They bypass both executors (which emit these events

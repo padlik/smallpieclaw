@@ -86,13 +86,13 @@ def test_native_tool_definition_payload_is_not_projected_or_duplicated() -> None
 # Task 5.2: full definition surface, provider-native wire, consumer, cache, protocol
 # ---------------------------------------------------------------------------
 
-# The 23 existing built-ins, in the order BUILTIN_TOOL_SCHEMAS defines them.
-_BUILTIN_23 = (
+# The 24 existing built-ins, in the order BUILTIN_TOOL_SCHEMAS defines them.
+_BUILTIN_24 = (
     "secret_get", "shell", "file_read", "file_write", "file_diff", "file_patch", "file_send",
     "spawn_agent", "get_agent_result", "wait_for_any_agent", "cancel_agent", "memory_write",
     "memory_graph_search", "memory_graph_store", "schedule", "log_query", "log_detail",
     "vision_query", "shell_env_set", "shell_env_unset", "shell_env_list", "shell_env_get",
-    "context_profile",
+    "context_profile", "skill_load",
 )
 _MCP_LOOKUP_SCHEMA = {
     "type": "object",
@@ -138,9 +138,9 @@ def _mcp_manager() -> SimpleNamespace:
 
 
 def _expected_definitions() -> list[dict[str, Any]]:
-    """The established function schemas: 23 built-ins, ``plan``, then the MCP inputs."""
+    """The established function schemas: 24 built-ins, ``plan``, then the MCP inputs."""
     return [
-        *({"type": "function", "function": {"name": name, **BUILTIN_TOOL_SCHEMAS[name]}} for name in _BUILTIN_23),
+        *({"type": "function", "function": {"name": name, **BUILTIN_TOOL_SCHEMAS[name]}} for name in _BUILTIN_24),
         {"type": "function", "function": {"name": "plan", **PSEUDO_TOOL_SCHEMAS["plan"]}},
         {"type": "function", "function": {
             "name": "mcp_lookup", "description": "Look things up", "parameters": _MCP_LOOKUP_SCHEMA,
@@ -180,14 +180,14 @@ def _openai_text(text: str) -> httpx.Response:
 
 
 def test_assembled_definitions_are_exactly_builtins_plan_and_mcp_inputs() -> None:
-    """The builder emits the 23 established built-in schemas, only ``plan``, and each MCP
+    """The builder emits the 24 established built-in schemas, only ``plan``, and each MCP
     ``input_schema`` unprojected; names are unique and a colliding MCP tool is dropped.
 
     Script exclusion is structural: the only sources are these three (the builder
     takes an MCP manager and a catalog view; ``ToolRegistry`` has no script source).
     """
     lookup_before = copy.deepcopy(_MCP_LOOKUP_SCHEMA)
-    assert tuple(BUILTIN_TOOL_SCHEMAS) == _BUILTIN_23
+    assert tuple(BUILTIN_TOOL_SCHEMAS) == _BUILTIN_24
     assert tuple(PSEUDO_TOOL_SCHEMAS) == ("plan",)
     assert list(inspect.signature(build_tool_definitions).parameters) == ["mcp_manager", "model_catalog_view"]
 
@@ -195,7 +195,7 @@ def test_assembled_definitions_are_exactly_builtins_plan_and_mcp_inputs() -> Non
 
     assert definitions == _expected_definitions()
     names = [d["function"]["name"] for d in definitions]
-    assert names == [*_BUILTIN_23, "plan", "mcp_lookup", "mcp_archive"]
+    assert names == [*_BUILTIN_24, "plan", "mcp_lookup", "mcp_archive"]
     assert len(names) == len(set(names))
     shell = next(d for d in definitions if d["function"]["name"] == "shell")
     assert shell["function"]["description"] == BUILTIN_TOOL_SCHEMAS["shell"]["description"]

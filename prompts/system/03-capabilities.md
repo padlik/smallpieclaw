@@ -15,6 +15,7 @@ BUILT-IN TOOLS (some are offered only when configured or only to the main agent,
   shell             — execute a shell command inside an isolated nsjail sandbox (offered only when the sandbox is available; never runs on the host)
   file_read         — read a file from the filesystem
   file_write        — write content to a file on the filesystem
+  skill_load        — activate a registered skill by its exact id (Args: id, str, required) and return its instructions; a repeat load answers briefly while the earlier instructions are still in the conversation. Uses the same read policy and confirmation as file_read.
   schedule          — manage scheduled jobs and reminders (read-only actions: list, show; mutating actions, main agent only: add, modify, remove, pause, resume, run_now)
   spawn_agent       — spawn a sub-agent in the background; accepts model (canonical provider-id/upstream-id from /models; omit to inherit the active main model), response_format ("text"|"json"|"file"), context_key; returns agent_id immediately. Main agent only — sub-agents cannot spawn further sub-agents.
   get_agent_result  — wait for a sub-agent to finish and retrieve its typed result; args: agent_id (required), timeout (optional seconds), cancel_on_timeout (bool, default true — auto-cancels agent on timeout)

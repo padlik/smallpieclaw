@@ -1278,3 +1278,89 @@ class TestOnDemandApprovalUnchanged:
         _runner_execute(runner, "file_read", {"path": os.path.join(ungranted, "x.txt")})
 
         ex._subagent_confirm_prompt_fn.assert_called_once()
+
+
+class TestSkillLoadGrants:
+    """skill_load full loads use the shared grant lifecycle keyed ``("skill_load", dir)``."""
+
+    @staticmethod
+    def _unrecognised_skill(executor, tmp_path) -> str:
+        """Wire a real policy and a registry outside it; return the SKILL.md directory."""
+        import os
+
+        from skill_registry import SkillRegistry
+        from tests.test_file_tools_zone import _make_policy
+
+        executor.path_policy = _make_policy(str(tmp_path))
+        skill_dir = tmp_path / "ext_skills" / "deploy"
+        skill_dir.mkdir(parents=True)
+        (skill_dir / "SKILL.md").write_text("---\nname: deploy\ndescription: d\n---\nbody\n")
+        executor.skill_registry = SkillRegistry(str(tmp_path / "ext_skills"))
+        return os.path.realpath(str(skill_dir))
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("action,lifetime", [
+        ("confirm_yes", GrantLifetime.PROMPT),
+        ("confirm_till_reset", GrantLifetime.SESSION),
+    ])
+    async def test_main_approval_records_a_skill_load_grant(self, executor, iface, tmp_path, action, lifetime):
+        iface.agent.resume = MagicMock()
+        executor._coordinator = iface.agent._confirmation
+        directory = self._unrecognised_skill(executor, tmp_path)
+        staged = executor.resolve_skill_load("deploy", "c1")
+        await cb_confirm(iface, _FakeUpdate(_MockQuery(f"{action}:{staged['token']}")), MagicMock())
+        ledger = iface.agent._confirmation.grant_ledger
+        assert ledger.check("skill_load", directory) is True
+        assert ledger.check("skill_load", directory, scope_owner="sa-other") is (lifetime is GrantLifetime.SESSION)
+
+    @pytest.mark.asyncio
+    async def test_main_approval_records_no_file_read_grant(self, executor, iface, tmp_path):
+        iface.agent.resume = MagicMock()
+        executor._coordinator = iface.agent._confirmation
+        directory = self._unrecognised_skill(executor, tmp_path)
+        staged = executor.resolve_skill_load("deploy", "c1")
+        await cb_confirm(iface, _FakeUpdate(_MockQuery(f"confirm_till_reset:{staged['token']}")), MagicMock())
+        assert iface.agent._confirmation.grant_ledger.check("file_read", directory) is False
+
+    @pytest.mark.asyncio
+    async def test_sub_agent_till_reset_records_a_session_skill_load_grant(self, executor, iface, tmp_path):
+        coordinator = iface.agent._confirmation
+        executor._coordinator = coordinator
+        directory = self._unrecognised_skill(executor, tmp_path)
+        loop = asyncio.get_running_loop()
+
+        def prompt(token, _tool, _description, _tag):
+            query = _MockQuery(f"subconfirm_till_reset:{token}")
+            asyncio.run_coroutine_threadsafe(cb_subagent_confirm(iface, _FakeUpdate(query), MagicMock()), loop)
+
+        executor._subagent_confirm_prompt_fn = prompt
+        result = await asyncio.to_thread(
+            executor.resolve_skill_load, "deploy", "c1", caller_depth=1, caller_tag="sa-1",
+        )
+        assert result["success"] is True
+        assert coordinator.grant_ledger.check("skill_load", directory, scope_owner=None) is True
+
+    @pytest.mark.asyncio
+    async def test_main_prompt_offers_confirm_till_reset_and_deny(self, executor, iface, tmp_path):
+        from unittest.mock import AsyncMock
+
+        from telegram_interface import TelegramInterface
+
+        executor._coordinator = iface.agent._confirmation
+        self._unrecognised_skill(executor, tmp_path)
+        staged = executor.resolve_skill_load("deploy", "c1")
+        message = MagicMock()
+        message.reply_text = AsyncMock()
+        await TelegramInterface._send_confirmation_prompt(
+            MagicMock(), message, staged["token"], "skill_load", staged["description"],
+            zone_path=executor._zone_paths.get(staged["token"], ""),
+        )
+        keyboard = message.reply_text.call_args.kwargs["reply_markup"]
+        texts = [button.text for button in keyboard.inline_keyboard[0]]
+        assert texts == ["✅ Confirm", "✅✅ Till /reset", "❌ Deny"]
+
+    def test_sub_agent_prompt_offers_approve_till_reset_and_deny(self, executor):
+        executor._coordinator = ConfirmationManager()
+        keyboard = TestGrantButtonRenders()._capture_keyboard(executor, executor._coordinator, "skill_load")
+        texts = [button.text for button in keyboard.inline_keyboard[0]]
+        assert texts == ["✅ Approve", "✅✅ Till /reset", "❌ Deny"]

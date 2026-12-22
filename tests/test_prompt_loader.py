@@ -572,6 +572,7 @@ SYSTEM_BUILTIN_TOOLS = [
     "shell",
     "file_read",
     "file_write",
+    "skill_load",
     "schedule",
     "spawn_agent",
     "get_agent_result",
@@ -602,6 +603,7 @@ SYSTEM_RULES_HEADINGS = [
 SUB_AGENT_BUILTIN_TOOLS = [
     "shell",
     "file_read",
+    "skill_load",
     "file_write",
     "file_patch",
     "file_diff",

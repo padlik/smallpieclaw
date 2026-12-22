@@ -226,3 +226,76 @@ class TestRunFileReadSkillMdIntercept:
             assert result["success"] is True
             assert f"{os.path.realpath(skill_dir)}/scripts/fetch.py" in result["output"]
             assert "./" not in result["output"]
+
+
+# ---------------------------------------------------------------------------
+# skill_load full-load output (add-dedicated-skill-loading, group 4)
+# ---------------------------------------------------------------------------
+
+_SKILL_TEXT = (
+    "---\nname: deploy\ndescription: d\n---\n"
+    "Run ./scripts/fetch.py first.\n"
+    "See the scripts/ folder in prose.\n"
+    "```\npython scripts/run.py\n```\n"
+)
+
+
+class TestSkillLoadSubstitution:
+    """skill_load output is path-substituted, rooted at the registry ``Skill.path``."""
+
+    @staticmethod
+    def _executor(make_builtin_executor, skills_root: str):
+        from skill_registry import SkillRegistry
+
+        ex = make_builtin_executor(path_policy=_make_policy(skills_root))
+        ex.skill_registry = SkillRegistry(skills_root)
+        return ex
+
+    @staticmethod
+    def _write(skills_root: str) -> None:
+        os.makedirs(os.path.join(skills_root, "deploy"))
+        with open(os.path.join(skills_root, "deploy", "SKILL.md"), "w") as f:
+            f.write(_SKILL_TEXT)
+
+    def test_tier1_reference_is_rooted_at_skill_path(self, make_builtin_executor, tmp_path):
+        root = str(tmp_path / "skills")
+        self._write(root)
+        ex = self._executor(make_builtin_executor, root)
+        skill_dir = ex.skill_registry.get("deploy").path
+        output = ex.resolve_skill_load("deploy", "c1")["output"]
+        assert f"Run {skill_dir}/scripts/fetch.py first." in output
+
+    def test_tier2_reference_in_code_is_rooted_at_skill_path(self, make_builtin_executor, tmp_path):
+        root = str(tmp_path / "skills")
+        self._write(root)
+        ex = self._executor(make_builtin_executor, root)
+        skill_dir = ex.skill_registry.get("deploy").path
+        output = ex.resolve_skill_load("deploy", "c1")["output"]
+        assert f"python {skill_dir}/scripts/run.py" in output
+
+    def test_prose_is_left_unchanged(self, make_builtin_executor, tmp_path):
+        root = str(tmp_path / "skills")
+        self._write(root)
+        ex = self._executor(make_builtin_executor, root)
+        output = ex.resolve_skill_load("deploy", "c1")["output"]
+        assert "See the scripts/ folder in prose." in output
+
+    def test_symlinked_registry_directory_roots_at_skill_path(self, make_builtin_executor, tmp_path):
+        real_root = str(tmp_path / "real_skills")
+        self._write(real_root)
+        link_root = str(tmp_path / "skills")
+        os.symlink(real_root, link_root)
+        ex = self._executor(make_builtin_executor, link_root)
+        skill_dir = ex.skill_registry.get("deploy").path
+        output = ex.resolve_skill_load("deploy", "c1")["output"]
+        assert f"Run {skill_dir}/scripts/fetch.py first." in output
+        assert "./scripts" not in output
+
+    def test_file_read_of_skill_md_is_not_an_activation(self, make_builtin_executor, tmp_path):
+        root = str(tmp_path / "skills")
+        self._write(root)
+        ex = self._executor(make_builtin_executor, root)
+        md = ex.skill_registry.get("deploy").skill_md_path
+        result = ex.execute("file_read", {"path": md})
+        assert "skill_load_full" not in result
+        assert not result["output"].startswith("[skill ")

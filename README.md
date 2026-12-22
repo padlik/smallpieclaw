@@ -513,6 +513,8 @@ Instructions for the agent...
 
 Required frontmatter: `name` (must match directory name, lowercase + hyphens), `description`. List with `/skills`; trigger explicitly with *"use skill my-skill"*. Skills activate automatically when a task matches.
 
+The agent activates a skill with the built-in `skill_load(id)` tool, using the exact skill name. It returns the whole SKILL.md, with skill-relative paths (`./…`, and `scripts/`, `assets/`, `references/`, `tests/` in code) rewritten to absolute paths. Loading uses the same file access policy as `file_read`: skills outside the trusted directories need operator confirmation (Confirm / Till /reset / Deny), and `skill_load` grants are separate from `file_read` grants. Scheduled jobs are denied rather than prompted. A repeat `skill_load` of the same skill in one run returns a short "already active" note while the earlier instructions are still in the conversation. Active skills are not remembered across runs or `/resume`.
+
 ### MCP Servers
 
 Connect external tool servers via [Model Context Protocol](https://modelcontextprotocol.io):

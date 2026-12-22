@@ -18,6 +18,7 @@ FILE STORAGE:
 Built-in tools (access-policy and confirmation rules below still apply):
   shell               — execute a shell command inside an isolated nsjail sandbox (offered only when the sandbox is available; never runs on the host)
   file_read           — read a file from the filesystem
+  skill_load          — activate a registered skill by its exact id (Args: id, str, required) and return its instructions.
   file_write          — write content to a file
   file_patch          — surgical search-and-replace edit to a file. Args: path, old_str, new_str, occurrence (int, default 1 — replace only the Nth match; 0 = replace all)
   file_diff           — compare two files and return a unified diff

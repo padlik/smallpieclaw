@@ -332,4 +332,11 @@ BUILTIN_TOOLS: dict[str, BuiltinTool] = {
         name="context_profile",
         description="Return a JSON snapshot of the estimated input tokens: counts by category (system prompt, chat history, tool definitions) and their total, compaction_threshold, tool_defs_by_server (built-in and each MCP server, zero for servers with no tools), model_id, is_live and turn. No arguments.",
     ),
+    "skill_load": BuiltinTool(
+        name="skill_load",
+        description=(
+            "Activate a registered skill by its exact id and return its instructions. "
+            "Args: id (str, REQUIRED — exact skill id from AVAILABLE SKILLS)."
+        ),
+    ),
 }

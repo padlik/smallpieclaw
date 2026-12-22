@@ -88,12 +88,12 @@ def test_spawn_descriptor_example_uses_only_public_keys_and_no_legacy_alias() ->
 
 
 def test_builtin_and_plan_inventory_preserved() -> None:
-    assert len(BUILTIN_TOOLS) == 23
+    assert len(BUILTIN_TOOLS) == 24
     assert set(BUILTIN_TOOL_SCHEMAS) == set(BUILTIN_TOOLS)
     assert "plan" in PSEUDO_TOOL_SCHEMAS
     names = [t["function"]["name"] for t in build_tool_definitions()]
     assert set(names) == set(BUILTIN_TOOLS) | {"plan"}
-    assert len(names) == len(set(names)) == 24
+    assert len(names) == len(set(names)) == 25
 
 
 def test_built_definitions_expose_public_spawn_schema_and_keep_mcp_tools() -> None:
@@ -110,7 +110,7 @@ def test_built_definitions_expose_public_spawn_schema_and_keep_mcp_tools() -> No
     assert set(definitions["spawn_agent"]["parameters"]["properties"]) == SPAWN_PUBLIC_PROPERTIES
     # MCP definitions are opaque and untouched by the spawn migration.
     assert definitions["mcp_search"]["parameters"] == mcp_schema
-    assert len(definitions) == 25
+    assert len(definitions) == 26
 
 
 def test_spawn_public_metadata_has_no_trusted_source_marker() -> None:

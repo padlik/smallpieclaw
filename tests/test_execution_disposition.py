@@ -34,6 +34,7 @@ from outcome_utils import (
     with_execution,
 )
 from react_loop import ToolTrace
+from skill_registry import SkillRegistry
 from sub_agent_registry import (
     SOURCE_ON_DEMAND,
     SubAgentRecord,
@@ -204,9 +205,18 @@ def _executed_calls(w):
 class TestBuiltinProducerMatrix:
     def test_matrix_covers_every_registered_builtin(self, world):
         covered = set(_executed_calls(world))
-        assert covered | {"vision_query"} == set(BUILTIN_TOOLS)
+        # skill_load never executes at dispatch: a known ID is deferred (below).
+        assert covered | {"vision_query", "skill_load"} == set(BUILTIN_TOOLS)
 
-    @pytest.mark.parametrize("tool", sorted(set(BUILTIN_TOOLS) - {"vision_query"}))
+    def test_known_skill_load_is_deferred_at_dispatch(self, world, tmp_path):
+        skill_dir = tmp_path / "skills" / "deploy"
+        skill_dir.mkdir(parents=True)
+        (skill_dir / "SKILL.md").write_text("---\nname: deploy\ndescription: d\n---\nbody\n")
+        world.full.skill_registry = SkillRegistry(str(tmp_path / "skills"))
+        outcome = world.full.execute("skill_load", {"id": "deploy"})
+        assert read_execution(outcome) == "deferred"
+
+    @pytest.mark.parametrize("tool", sorted(set(BUILTIN_TOOLS) - {"vision_query", "skill_load"}))
     def test_attempted_operation_is_executed(self, world, tool):
         args, via_confirm = _executed_calls(world)[tool]
         ex = world.full

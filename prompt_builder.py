@@ -296,12 +296,9 @@ def format_skills(skill_registry) -> str:
     skills = skill_registry.all()
     if not skills:
         return ""
-    lines = ["AVAILABLE SKILLS (read SKILL.md via file_read to activate a skill):"]
+    lines = ["AVAILABLE SKILLS (Activate a skill with skill_load(id).):"]
     for s in skills:
-        lines.append(f"  {s.name}")
-        lines.append(f"    SKILL.md: {s.skill_md_path}")
-        lines.append(f"    Skill dir: {s.path}/")
-        lines.append(f"    {s.description}")
+        lines.append(f"  {s.name} — {s.description}")
     lines.append("")
     return "\n".join(lines)
 
@@ -374,6 +371,7 @@ RELEVANT PAST RESULTS:
   shell             — execute a shell command inside an isolated nsjail sandbox (offered only when the sandbox is available; never runs on the host)
   file_read         — read a file from the filesystem
   file_write        — write content to a file on the filesystem
+  skill_load        — activate a registered skill by its exact id (Args: id, str, required) and return its instructions; a repeat load answers briefly while the earlier instructions are still in the conversation. Uses the same read policy and confirmation as file_read.
   schedule          — manage scheduled jobs and reminders (actions: list, add, remove, pause, resume, run_now)
   spawn_agent       — spawn an isolated sub-agent in the background; accepts response_format ("text"|"json"|"file"); returns agent_id immediately
   get_agent_result  — wait for a sub-agent to finish and retrieve its typed result; args: agent_id (required), timeout (optional seconds), cancel_on_timeout (bool, default true — auto-cancels agent on timeout)
@@ -449,7 +447,7 @@ Possible actions:
    {{"action": "finish", "result": "<your answer>"}}
 
 Rules:
-- If the user says "use skill <name>" or the task clearly matches a listed skill, read its SKILL.md first using file_read, then follow the instructions inside.
+- If the user says "use skill <name>" or the task clearly matches a listed skill, activate it first with skill_load(id) using its exact id, then follow the instructions it returns.
 - SKILL.md files describe *how* to accomplish tasks using shell commands and other means. Any "tools" or sub-commands mentioned inside a SKILL.md are descriptions of functionality — they are NOT registered tools you can call. Do not call them with {{"action": "tool", ...}}. Use shell or file_read to implement the instructions described in the skill.
 - file_read automatically rewrites `./`-prefixed paths anywhere in SKILL.md content, and the standard `scripts/`, `assets/`, `references/`, `tests/` subdirs when they appear inside a fenced code block or inline code span, into absolute paths. Any other reference — a bare filename with no `./`, one of those subdirs mentioned only in prose (no backticks/fence), or a subdirectory outside that list — is NOT rewritten; resolve it yourself by joining it to the skill's own directory (`cd <skill_dir> && ...`) before running it.
 - Never include dangerous commands (rm -rf /, sudo, eval, reverse shells, etc.).

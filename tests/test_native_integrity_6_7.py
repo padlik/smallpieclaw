@@ -405,7 +405,7 @@ class TestCompleteSchemasOnWire:
     def test_assembly_keeps_every_schema_whole(self) -> None:
         definitions = build_tool_definitions(_mcp_manager())
         by_name = {d["function"]["name"]: d["function"] for d in definitions}
-        assert len(definitions) == 23 + 1 + 2 and "plan" in by_name
+        assert len(definitions) == 24 + 1 + 2 and "plan" in by_name
         assert by_name["mcp_big"]["parameters"] == GENERATION_NAMED_SCHEMA
         assert by_name["mcp_big"]["description"] == HUGE_DESCRIPTION
 
