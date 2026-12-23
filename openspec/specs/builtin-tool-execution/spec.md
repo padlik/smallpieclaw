@@ -32,7 +32,7 @@ and are unchanged by this behaviour.
 #### Scenario: The built-in set is enumerable and stable
 - **GIVEN** the built-in executor
 - **WHEN** a caller queries `is_builtin` for a name or lists `all_tools`
-- **THEN** the same fixed set of 23 built-in tools is enumerated by `is_builtin` and `all_tools`
+- **THEN** the same fixed set of 24 built-in tools is enumerated by `is_builtin` and `all_tools`
 
 #### Scenario: Dispatch result is independent of which internal module implements a handler
 - **GIVEN** the built-in executor
@@ -44,21 +44,21 @@ and are unchanged by this behaviour.
 
 ### Requirement: Dangerous and sensitive tools gate without overriding isolation
 
-A built-in call that requires confirmation MUST NOT perform its effect until approved. In interactive mode the first phase MUST stage a token and request confirmation; the second MUST execute only with approval and continued eligibility. Each tool's capability owns its confirmation criteria. Approval MUST NOT override shell isolation.
+A built-in call that requires confirmation MUST NOT perform its effect until approved. In interactive mode the call that first determines confirmation is required MUST stage a token and request confirmation. The effect MUST execute only with approval and continued eligibility. Each tool's capability owns its confirmation criteria. Approval MUST NOT override shell isolation.
 
 #### Scenario: Interactive confirmation is staged before any effect
-- **GIVEN** a caller at interactive depth invokes a confirmation-capable built-in that requires confirmation
+- **GIVEN** a caller at interactive depth invokes a non-deferred built-in call that requires confirmation
 - **WHEN** `execute` is called
 - **THEN** the result indicates `requires_confirmation = True` with a confirmation token
 - **AND** the tool's effect has not yet been performed
 
 #### Scenario: Confirming a staged token performs the effect
-- **GIVEN** a staged confirmation token from a prior `execute` and the operation remains eligible
+- **GIVEN** a staged confirmation token from the staging call and the operation remains eligible
 - **WHEN** the caller calls `confirm` with that token
 - **THEN** the staged operation executes and returns its normal result
 
 #### Scenario: Cancelling a staged token performs no effect
-- **GIVEN** a staged confirmation token from a prior `execute`
+- **GIVEN** a staged confirmation token from the staging call
 - **WHEN** the caller calls `cancel` with that token
 - **THEN** the staged operation is discarded and its effect is never performed
 
@@ -71,7 +71,7 @@ A built-in call that requires confirmation MUST NOT perform its effect until app
 #### Scenario: The set of confirmation-capable built-ins is fixed
 - **GIVEN** the built-in executor
 - **WHEN** the built-ins that gate through confirmation are enumerated
-- **THEN** exactly eight built-ins gate: `shell`, `file_read`, `file_write`, `file_patch`, `file_diff`, `file_send`, `memory_graph_store`, and `secret_get`
+- **THEN** exactly nine built-ins gate: `shell`, `file_read`, `file_write`, `file_patch`, `file_diff`, `file_send`, `memory_graph_store`, `secret_get`, and `skill_load`
 
 ### Requirement: Eligible isolated shell calls retain confirmation modes
 
@@ -147,7 +147,7 @@ The built-in executor MUST register `shell_env_set`, `shell_env_unset`, `shell_e
 They are not confirmation-capable.
 
 Feature: Builtin tool execution
-Rule: The built-in set grows from 17 to 21 tools. The confirmation-capable set stays at 8.
+Rule: The built-in set grows from 17 to 21 tools. These tools are not confirmation-capable.
 
 #### Scenario: shell_env_set is enumerated as a built-in
 - **GIVEN** the built-in executor
@@ -172,7 +172,7 @@ Rule: The built-in set grows from 17 to 21 tools. The confirmation-capable set s
 #### Scenario: shell env tools are not confirmation-capable
 - **GIVEN** the built-in executor
 - **WHEN** the confirmation-capable built-ins are enumerated
-- **THEN** exactly eight built-ins gate: `shell`, `file_read`, `file_write`, `file_patch`, `file_diff`, `file_send`, `memory_graph_store`, and `secret_get`
+- **THEN** exactly nine built-ins gate: `shell`, `file_read`, `file_write`, `file_patch`, `file_diff`, `file_send`, `memory_graph_store`, `secret_get`, and `skill_load`
 - **AND** `shell_env_set`, `shell_env_unset`, `shell_env_list`, and `shell_env_get` are not in the confirmation-capable set
 
 ### Requirement: `vision_query` is a declared built-in executed by the ReAct loop
@@ -294,7 +294,7 @@ Rule: The coordinator owns Event lifecycle and the depth-0 `GrantLedger`; the ex
 The built-in executor SHALL register `wait_for_any_agent` and `cancel_agent` as built-in tools, routed by name to their handlers in `builtin_tools/agents.py`. They are not confirmation-capable.
 
 Feature: Builtin tool execution
-Rule: The built-in set grows from 15 to 17 tools. The confirmation-capable set stays at 8 (shell, file_read, file_write, file_patch, file_diff, file_send, memory_graph_store, secret_get) — the new tools are not confirmation-capable.
+Rule: The built-in set grows from 15 to 17 tools. The new tools are not confirmation-capable.
 
 #### Scenario: wait_for_any_agent is enumerated as a built-in
 - **GIVEN** the built-in executor
@@ -309,7 +309,7 @@ Rule: The built-in set grows from 15 to 17 tools. The confirmation-capable set s
 #### Scenario: New tools are not confirmation-capable
 - **GIVEN** the built-in executor
 - **WHEN** the confirmation-capable built-ins are enumerated
-- **THEN** exactly eight built-ins gate: `shell`, `file_read`, `file_write`, `file_patch`, `file_diff`, `file_send`, `memory_graph_store`, and `secret_get`
+- **THEN** exactly nine built-ins gate: `shell`, `file_read`, `file_write`, `file_patch`, `file_diff`, `file_send`, `memory_graph_store`, `secret_get`, and `skill_load`
 - **AND** `wait_for_any_agent` and `cancel_agent` are not in the confirmation-capable set
 
 #### Scenario: shell cannot hold a standing grant via any sub-agent confirmation path
@@ -323,7 +323,7 @@ Rule: The built-in set grows from 15 to 17 tools. The confirmation-capable set s
 The built-in executor SHALL register `context_profile` as a built-in tool, routed by name to its handler. The tool returns a JSON snapshot of the current context-window consumption from the `ContextMonitor`. It is not confirmation-capable and is executed by the built-in executor's dispatch (not by the ReAct loop).
 
 Feature: Builtin tool execution
-Rule: The built-in set grows from 21 to 22 tools. The confirmation-capable set stays at 8.
+Rule: The built-in set grows from 21 to 22 tools. This tool is not confirmation-capable.
 
 #### Scenario: context_profile is enumerated as a built-in
 - **GIVEN** the built-in executor
@@ -333,7 +333,7 @@ Rule: The built-in set grows from 21 to 22 tools. The confirmation-capable set s
 #### Scenario: context_profile is not confirmation-capable
 - **GIVEN** the built-in executor
 - **WHEN** the confirmation-capable built-ins are enumerated
-- **THEN** exactly eight built-ins gate: `shell`, `file_read`, `file_write`, `file_patch`, `file_diff`, `file_send`, `memory_graph_store`, and `secret_get`
+- **THEN** exactly nine built-ins gate: `shell`, `file_read`, `file_write`, `file_patch`, `file_diff`, `file_send`, `memory_graph_store`, `secret_get`, and `skill_load`
 - **AND** `context_profile` is not in the confirmation-capable set
 
 #### Scenario: context_profile returns context snapshot JSON
@@ -347,7 +347,7 @@ Rule: The built-in set grows from 21 to 22 tools. The confirmation-capable set s
 The built-in executor SHALL register `log_detail` as a built-in tool, routed by name to its handler in `builtin_tools/secrets_log.py` (beside the `log_query` handler). The tool returns one full log record by store `id`; its read semantics are owned by `runtime-log-introspection`. It is not confirmation-capable.
 
 Feature: Builtin tool execution
-Rule: The built-in set grows from 22 to 23 tools. The confirmation-capable set stays at 8 (shell, file_read, file_write, file_patch, file_diff, file_send, memory_graph_store, secret_get) — the new tool is not confirmation-capable.
+Rule: The built-in set grows from 22 to 23 tools. The new tool is not confirmation-capable.
 
 #### Scenario: log_detail is enumerated as a built-in
 - **GIVEN** the built-in executor
@@ -357,5 +357,37 @@ Rule: The built-in set grows from 22 to 23 tools. The confirmation-capable set s
 #### Scenario: log_detail is not confirmation-capable
 - **GIVEN** the built-in executor
 - **WHEN** the confirmation-capable built-ins are enumerated
-- **THEN** exactly eight built-ins gate: `shell`, `file_read`, `file_write`, `file_patch`, `file_diff`, `file_send`, `memory_graph_store`, and `secret_get`
+- **THEN** exactly nine built-ins gate: `shell`, `file_read`, `file_write`, `file_patch`, `file_diff`, `file_send`, `memory_graph_store`, `secret_get`, and `skill_load`
 - **AND** `log_detail` is not in the confirmation-capable set
+
+### Requirement: skill_load is a registered confirmation-capable built-in
+
+The built-in executor SHALL register `skill_load` as a built-in tool routed by name to its handler in `builtin_tools/`, with one required string argument `id`. `skill_load` is confirmation-capable and uses the existing staged-token, `confirm` and `cancel` lifecycle. Its activation and lifecycle-span semantics are owned by `skill-activation`.
+
+Feature: Builtin tool execution
+Rule: The built-in set grows from 23 to 24 tools. The confirmation-capable set grows from 8 to 9.
+
+#### Scenario: skill_load is enumerated as a built-in
+- **GIVEN** the built-in executor
+- **WHEN** a caller queries `is_builtin("skill_load")` or lists `all_tools`
+- **THEN** `skill_load` is reported as a built-in
+
+#### Scenario: skill_load is confirmation-capable
+- **GIVEN** the built-in executor
+- **WHEN** the confirmation-capable built-ins are enumerated
+- **THEN** `skill_load` is in the confirmation-capable set
+
+#### Scenario: Initial skill_load dispatch stages no token
+- **GIVEN** a caller invokes `execute` for `skill_load` with a registered ID
+- **WHEN** dispatch returns
+- **THEN** the result is deferred, not `requires_confirmation`, and no confirmation token is staged
+
+#### Scenario: A later full load stages and settles through the existing lifecycle
+- **GIVEN** a deferred `skill_load` whose later full load requires confirmation
+- **WHEN** the full load is attempted
+- **THEN** a token is staged at that time and settled only by `confirm` or `cancel`
+
+#### Scenario: Other confirmation-capable built-ins still stage immediately
+- **GIVEN** a caller invokes `execute` for `file_read` on a path that requires confirmation
+- **WHEN** dispatch returns
+- **THEN** the result is `requires_confirmation = True` with a staged token, unchanged by `skill_load`
