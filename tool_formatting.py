@@ -14,6 +14,7 @@ import os
 import re
 from typing import Callable
 
+from builtin_tools.skills import SKILL_LOAD_FULL_KEY, SKILL_LOAD_SHORT_KEY
 from builtin_tools.text_utils import redact_structure
 
 # Same placeholder as the write-time log redactor (agent_logging).
@@ -179,9 +180,16 @@ def _format_generic(tool_name: str, args: dict) -> str:
     return tool_name
 
 
+def _format_skill_load(tool_name: str, args: dict) -> str:
+    """Fixed brief: no ID or argument keys before a verified result."""
+    del args
+    return tool_name
+
+
 # Dispatch table from built-in tool name to its brief formatter.
 _BRIEF_FORMATTERS: dict[str, Callable[[str, dict], str]] = {
     "file_read": _format_path,
+    "skill_load": _format_skill_load,
     "file_send": _format_path,
     "vision_query": _format_path,
     "file_diff": _format_file_diff,
@@ -222,8 +230,34 @@ def fmt_tool_brief(tool_name: str, args: dict, is_mcp: bool = False, server_name
     return brief
 
 
+# Fixed progress text for any skill_load outcome that is not FULL or SHORT.
+SKILL_NOT_LOADED_TEXT = "Skill not loaded"
+# Label prefixes of the two verified results (FULL load, SHORT answer).
+SKILL_LOADED_PREFIX = "Skill loaded: "
+SKILL_ACTIVE_PREFIX = "Skill already active: "
+
+
+def _fmt_skill_load_progress(args: dict, outcome: dict) -> str:
+    """Format a resolved skill_load as one plain-text line (rendered literally).
+
+    Only an outcome explicitly marked FULL or SHORT names the registry ID;
+    every other outcome (refusal, denial, failure, unmarked) returns the fixed
+    :data:`SKILL_NOT_LOADED_TEXT`, so raw input, paths, bodies and error
+    detail are never shown.
+    """
+    skill_id = str(args.get("id", "?"))
+    if outcome.get("success", False):
+        if outcome.get(SKILL_LOAD_FULL_KEY) is True:
+            return f"{SKILL_LOADED_PREFIX}{skill_id}"
+        if outcome.get(SKILL_LOAD_SHORT_KEY) is True:
+            return f"{SKILL_ACTIVE_PREFIX}{skill_id}"
+    return SKILL_NOT_LOADED_TEXT
+
+
 def fmt_tool_result_progress(tool_name: str, args: dict, outcome: dict) -> str:
     """Format a tool result as a short progress update."""
+    if tool_name == "skill_load":
+        return _fmt_skill_load_progress(args, outcome)
     call = fmt_tool_call(tool_name, args)
     log_note = ""
     if outcome.get("full_log_path"):

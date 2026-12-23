@@ -22,6 +22,8 @@ if TYPE_CHECKING:
 SKILL_LOAD_PENDING_KEY = "skill_load_pending"
 # Outcome key marking a complete full-load result (the only activation source).
 SKILL_LOAD_FULL_KEY = "skill_load_full"
+# Outcome key marking a SHORT "already active" answer (progress wording only).
+SKILL_LOAD_SHORT_KEY = "skill_load_short"
 # Staged-argument key carrying the canonical SKILL.md path that was authorized.
 CHECKED_PATH_KEY = "_checked_path"
 # Staged-argument key carrying that file's (st_dev, st_ino) at authorization time.

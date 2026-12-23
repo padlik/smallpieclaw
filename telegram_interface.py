@@ -408,6 +408,9 @@ class _ProgressPanel:
         status, _, remainder = rest.partition(":")
         tool_name, _, verbose_payload = remainder.partition("\n")
         success = status == "ok"
+        if tool_name == "skill_load":
+            self._finish_skill_load_step(success, verbose_payload)
+            return
         # Find last TOOL_RUNNING step and merge ✅/❌ in place
         for i in reversed(range(len(self._steps))):
             if self._steps[i].tag == StepTag.TOOL_RUNNING:
@@ -430,6 +433,38 @@ class _ProgressPanel:
             self._interface._submit_send(self._interface._send_verbose_event(
                     self._ctx.bot, self._chat_id, verbose_payload
                 ))
+        self.flush_panel()
+
+    def _finish_skill_load_step(self, success: bool, label: str) -> None:
+        """Show a skill_load result as its plain-text label, escaped literally.
+
+        *label* comes from ``fmt_tool_result_progress`` (a FULL/SHORT label with
+        the registry ID, or the fixed failure text). It replaces the running
+        line, which is then untagged so it is final, and, in verbose mode, is
+        sent once as escaped HTML without Markdown parsing.
+        """
+        from react_loop import _tool_icon
+        from tool_formatting import SKILL_ACTIVE_PREFIX, SKILL_LOADED_PREFIX, SKILL_NOT_LOADED_TEXT
+        # One classification drives both marker and label: only an ok status
+        # with a FULL/SHORT label is a verified success; anything else is shown
+        # as the fixed failure (the execution outcome itself is untouched).
+        verified = success and label.startswith((SKILL_LOADED_PREFIX, SKILL_ACTIVE_PREFIX))
+        if not verified:
+            label = SKILL_NOT_LOADED_TEXT
+        marker = "✅" if verified else "❌"
+        step_html = f"{_tool_icon('skill_load')} {html.escape(label)} {marker}"
+        for step in reversed(self._steps):
+            if step.tag == StepTag.TOOL_RUNNING:
+                step.html = step_html
+                step.tag = None  # completed: later tool ends must not merge into it
+                break
+        else:
+            elapsed = time.monotonic() - self._task_start
+            self._steps.append(Step(elapsed, step_html, None))
+        if self._interface._verbose:
+            self._interface._submit_send(self._interface._send_verbose_event(
+                self._ctx.bot, self._chat_id, label, literal=True,
+            ))
         self.flush_panel()
 
     def _handle_drain_progress(self, msg: str) -> None:
@@ -1486,15 +1521,17 @@ class TelegramInterface:
                 "Could not send deferred prompt", exc, level=logging.WARNING, user_id=deferred.user_id
             )
 
-    async def _send_verbose_event(self, bot, chat_id: int, text: str) -> None:
+    async def _send_verbose_event(self, bot, chat_id: int, text: str, literal: bool = False) -> None:
         """Send a verbose progress event as a new top-level message (not a reply).
 
         The Markdown text is converted to HTML first (escaping <, >, & and
         rendering code fences / bold), then chunked via split_message() so no
         content is silently dropped.  Each chunk is a separate Telegram message.
+        With *literal* the text is only HTML-escaped (no Markdown parsing).
         """
+        import html as _html_mod
         from telegram_formatter import split_message as _split
-        chunks = _split(_md_to_html(text))
+        chunks = _split(_html_mod.escape(text) if literal else _md_to_html(text))
         for chunk in chunks:
             try:
                 await bot.send_message(

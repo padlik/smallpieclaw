@@ -25,7 +25,12 @@ from typing import TYPE_CHECKING, Any, Callable, Optional
 import httpx
 
 import agent_logging
-from builtin_tools.skills import SKILL_LOAD_DENIED_KEY, SKILL_LOAD_FULL_KEY, is_skill_load_pending
+from builtin_tools.skills import (
+    SKILL_LOAD_DENIED_KEY,
+    SKILL_LOAD_FULL_KEY,
+    SKILL_LOAD_SHORT_KEY,
+    is_skill_load_pending,
+)
 from builtin_tools.schemas import (
     build_tool_definitions,
     builtin_tool_names,
@@ -1931,7 +1936,10 @@ def _resolve_skill_load_short(
         f"Skill `{pending.skill_id}` is already active in this conversation "
         f"(loaded by call `{record.call_id}`); its instructions above still apply."
     )
-    outcome = with_execution({"success": True, "output": text, "error": "", "exit_code": 0}, "executed")
+    outcome = with_execution(
+        {"success": True, "output": text, "error": "", "exit_code": 0, SKILL_LOAD_SHORT_KEY: True},
+        "executed",
+    )
     state.skill_short_refs.append(record)
     with agent_logging.restore_call_context(pending.log_context):
         _close_skill_load_span(ctx, pending, outcome)
